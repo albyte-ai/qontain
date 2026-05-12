@@ -1,0 +1,317 @@
+use anyhow::Result;
+use bollard::Docker;
+use bollard::container::{
+    Config, CreateContainerOptions, ListContainersOptions, LogsOptions, RemoveContainerOptions,
+    StartContainerOptions, StopContainerOptions,
+};
+use bollard::models::{HostConfig, PortBinding, PortMap};
+use std::collections::HashMap;
+use tokio_stream::StreamExt;
+
+#[derive(Debug, Clone)]
+pub struct DockerContainerConfig {
+    pub name: String,
+    pub image: String,
+    pub command: Vec<String>,
+    pub env: Vec<String>,
+    pub ports: Vec<PortMapping>,
+    pub volumes: Vec<VolumeMount>,
+    pub memory_bytes: Option<i64>,
+    pub cpu_quota: Option<i64>,
+    pub network_mode: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PortMapping {
+    pub host_port: u16,
+    pub container_port: u16,
+    pub protocol: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct VolumeMount {
+    pub host_path: String,
+    pub container_path: String,
+    pub read_only: bool,
+}
+
+pub struct RunningContainer {
+    pub id: String,
+    pub name: String,
+}
+
+pub struct DockerBackend {
+    client: Docker,
+}
+
+impl DockerBackend {
+    pub async fn connect() -> Result<Self> {
+        let client = Docker::connect_with_local_defaults()
+            .map_err(|e| anyhow::anyhow!("Failed to connect to Docker: {}", e))?;
+
+        client
+            .ping()
+            .await
+            .map_err(|e| anyhow::anyhow!("Docker daemon not reachable: {}", e))?;
+
+        tracing::info!("Connected to Docker daemon");
+        Ok(Self { client })
+    }
+
+    pub async fn create_and_start(
+        &self,
+        config: &DockerContainerConfig,
+    ) -> Result<RunningContainer> {
+        let exposed_ports = self.build_exposed_ports(config);
+        let port_bindings = self.build_port_bindings(config);
+        let binds = self.build_binds(config);
+
+        let host_config = HostConfig {
+            port_bindings: Some(port_bindings),
+            binds: Some(binds),
+            memory: config.memory_bytes,
+            cpu_quota: config.cpu_quota,
+            network_mode: config.network_mode.clone(),
+            ..Default::default()
+        };
+
+        let container_config = Config {
+            image: Some(config.image.clone()),
+            cmd: if config.command.is_empty() {
+                None
+            } else {
+                Some(config.command.clone())
+            },
+            env: if config.env.is_empty() {
+                None
+            } else {
+                Some(config.env.clone())
+            },
+            exposed_ports: Some(exposed_ports),
+            host_config: Some(host_config),
+            ..Default::default()
+        };
+
+        let options = CreateContainerOptions {
+            name: &config.name,
+            platform: None,
+        };
+
+        let response = self
+            .client
+            .create_container(Some(options), container_config)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to create container '{}': {}", config.name, e))?;
+
+        self.client
+            .start_container(&response.id, None::<StartContainerOptions<String>>)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to start container '{}': {}", config.name, e))?;
+
+        tracing::info!(
+            name = %config.name,
+            id = %response.id,
+            image = %config.image,
+            "Container started"
+        );
+
+        Ok(RunningContainer {
+            id: response.id,
+            name: config.name.clone(),
+        })
+    }
+
+    pub async fn stop(&self, container_id: &str, timeout_secs: i64) -> Result<()> {
+        let options = StopContainerOptions { t: timeout_secs };
+
+        self.client
+            .stop_container(container_id, Some(options))
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to stop container: {}", e))?;
+
+        tracing::info!(id = %container_id, "Container stopped");
+        Ok(())
+    }
+
+    pub async fn remove(&self, container_id: &str, force: bool) -> Result<()> {
+        let options = RemoveContainerOptions {
+            force,
+            ..Default::default()
+        };
+
+        self.client
+            .remove_container(container_id, Some(options))
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to remove container: {}", e))?;
+
+        Ok(())
+    }
+
+    pub async fn kill(&self, container_id: &str) -> Result<()> {
+        self.client
+            .kill_container(
+                container_id,
+                None::<bollard::container::KillContainerOptions<String>>,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to kill container: {}", e))?;
+
+        Ok(())
+    }
+
+    pub async fn logs(&self, container_id: &str, tail: u64) -> Result<Vec<String>> {
+        let options = LogsOptions::<String> {
+            stdout: true,
+            stderr: true,
+            tail: tail.to_string(),
+            ..Default::default()
+        };
+
+        let mut stream = self.client.logs(container_id, Some(options));
+        let mut lines = Vec::new();
+
+        while let Some(Ok(output)) = stream.next().await {
+            lines.push(output.to_string());
+        }
+
+        Ok(lines)
+    }
+
+    pub async fn list_running(&self, label_filter: &str) -> Result<Vec<ContainerInfo>> {
+        let mut filters = HashMap::new();
+        filters.insert("status", vec!["running"]);
+        if !label_filter.is_empty() {
+            filters.insert("label", vec![label_filter]);
+        }
+
+        let options = ListContainersOptions {
+            filters,
+            ..Default::default()
+        };
+
+        let containers = self
+            .client
+            .list_containers(Some(options))
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to list containers: {}", e))?;
+
+        let mut result = Vec::new();
+        for c in containers {
+            result.push(ContainerInfo {
+                id: c.id.unwrap_or_default(),
+                name: c
+                    .names
+                    .and_then(|n| n.into_iter().next())
+                    .unwrap_or_default()
+                    .trim_start_matches('/')
+                    .to_string(),
+                image: c.image.unwrap_or_default(),
+                status: c.status.unwrap_or_default(),
+                state: c.state.unwrap_or_default(),
+            });
+        }
+
+        Ok(result)
+    }
+
+    pub async fn inspect_container(&self, container_id: &str) -> Result<ContainerInspect> {
+        let info = self
+            .client
+            .inspect_container(container_id, None)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to inspect container: {}", e))?;
+
+        let state = info.state.unwrap_or_default();
+        let config = info.config.unwrap_or_default();
+        let network = info.network_settings.unwrap_or_default();
+
+        Ok(ContainerInspect {
+            id: info.id.unwrap_or_default(),
+            name: info
+                .name
+                .unwrap_or_default()
+                .trim_start_matches('/')
+                .to_string(),
+            image: config.image.unwrap_or_default(),
+            status: state.status.map(|s| format!("{:?}", s)).unwrap_or_default(),
+            started_at: state.started_at.unwrap_or_default(),
+            ip_address: network
+                .networks
+                .and_then(|n| n.values().next().and_then(|v| v.ip_address.clone()))
+                .unwrap_or_default(),
+        })
+    }
+
+    pub async fn is_available() -> bool {
+        Docker::connect_with_local_defaults()
+            .ok()
+            .map(|client| {
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current()
+                        .block_on(client.ping())
+                        .is_ok()
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    fn build_exposed_ports(
+        &self,
+        config: &DockerContainerConfig,
+    ) -> HashMap<String, HashMap<(), ()>> {
+        let mut exposed = HashMap::new();
+        for port in &config.ports {
+            let key = format!("{}/{}", port.container_port, port.protocol);
+            exposed.insert(key, HashMap::new());
+        }
+        exposed
+    }
+
+    fn build_port_bindings(&self, config: &DockerContainerConfig) -> PortMap {
+        let mut bindings: PortMap = HashMap::new();
+        for port in &config.ports {
+            let key = format!("{}/{}", port.container_port, port.protocol);
+            bindings.insert(
+                key,
+                Some(vec![PortBinding {
+                    host_ip: Some("127.0.0.1".to_string()),
+                    host_port: Some(port.host_port.to_string()),
+                }]),
+            );
+        }
+        bindings
+    }
+
+    fn build_binds(&self, config: &DockerContainerConfig) -> Vec<String> {
+        config
+            .volumes
+            .iter()
+            .map(|v| {
+                if v.read_only {
+                    format!("{}:{}:ro", v.host_path, v.container_path)
+                } else {
+                    format!("{}:{}", v.host_path, v.container_path)
+                }
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ContainerInfo {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub status: String,
+    pub state: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ContainerInspect {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub status: String,
+    pub started_at: String,
+    pub ip_address: String,
+}

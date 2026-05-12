@@ -1,0 +1,64 @@
+name: my-agent
+version: "0.1.0"
+description: "An example AI agent running in qontain"
+
+runtime:
+  base: python:3.12-slim
+  isolation: microvm
+  resources:
+    memory: 512m
+    cpus: 1.0
+    gpu: false
+
+model: claude-sonnet-4-6
+
+tools:
+  - web-search
+  - file-editor
+  - terminal
+
+ports:
+  - host: 8080
+    container: 8080
+    protocol: http
+    label: agent-api
+  - host: 8081
+    container: 8081
+    protocol: grpc
+    label: tool-calls
+
+permissions:
+  network:
+    outbound:
+      - api.anthropic.com
+      - api.openai.com
+    deny_all_except_ports: true
+  filesystem:
+    read:
+      - /workspace
+    write:
+      - /workspace/output
+  tools_allowed:
+    - web-search
+    - file-editor
+
+budget:
+  max_tokens: 100000
+  max_cost_usd: 1.00
+  max_duration_secs: 3600
+  max_tool_calls: 500
+  on_exceed: stop
+
+env:
+  AGENT_MODE: production
+  LOG_LEVEL: info
+
+volumes:
+  - ./workspace:/workspace
+
+entrypoint: agent.py
+
+healthcheck:
+  endpoint: http://localhost:8080/health
+  interval_secs: 30
+  timeout_secs: 5

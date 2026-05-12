@@ -1,0 +1,63 @@
+version: "1"
+
+agents:
+  researcher:
+    image: researcher-agent:latest
+    ports:
+      - "8080:8080"
+    tools:
+      - web-search
+      - document-reader
+    budget:
+      max_tokens: 50000
+      max_cost_usd: 0.50
+      on_exceed: stop
+    networks:
+      - agent-net
+    env:
+      ROLE: researcher
+      TOPIC: "market analysis"
+
+  coder:
+    image: coder-agent:latest
+    ports:
+      - "8081:8080"
+    tools:
+      - file-editor
+      - terminal
+      - git
+    volumes:
+      - ./workspace:/code
+    depends_on:
+      - researcher
+    budget:
+      max_tokens: 200000
+      max_cost_usd: 2.00
+      on_exceed: pause
+    networks:
+      - agent-net
+    env:
+      ROLE: coder
+      WORKSPACE: /code
+
+  reviewer:
+    image: reviewer-agent:latest
+    ports:
+      - "8082:8080"
+    tools:
+      - file-editor
+    depends_on:
+      - coder
+    budget:
+      max_tokens: 50000
+      max_cost_usd: 0.50
+      on_exceed: stop
+    networks:
+      - agent-net
+    env:
+      ROLE: reviewer
+
+networks:
+  agent-net:
+    driver: bridge
+    internal: true

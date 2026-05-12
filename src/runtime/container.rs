@@ -1,0 +1,650 @@
+use crate::spec::AgentSpec;
+use anyhow::Result;
+use async_trait::async_trait;
+use serde::Serialize;
+
+#[derive(Debug, Clone)]
+pub struct StartConfig {
+    pub name: String,
+    pub ports: Vec<String>,
+    pub env: Vec<String>,
+    pub network: Option<String>,
+    pub detach: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentInstance {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub status: String,
+    pub ports: Vec<PortInfo>,
+    pub started_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PortInfo {
+    pub host_port: u16,
+    pub container_port: u16,
+    pub protocol: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentInspectInfo {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub status: String,
+    pub started_at: String,
+    pub ports: Vec<PortInfo>,
+    pub network_stats: NetworkStats,
+    pub token_usage: TokenUsage,
+    pub recent_tool_calls: Vec<ToolCallRecord>,
+    pub budget: Option<crate::spec::Budget>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NetworkStats {
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub active_connections: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TokenUsage {
+    pub total_tokens: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_cost: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolCallRecord {
+    pub timestamp: String,
+    pub tool_name: String,
+    pub status: String,
+}
+
+#[async_trait]
+pub trait Runtime: Send + Sync {
+    async fn start_agent(&self, spec: &AgentSpec, config: &StartConfig) -> Result<String>;
+    async fn stop_agent(&self, id_or_name: &str, force: bool, timeout: u64) -> Result<()>;
+    async fn list_agents(&self, include_stopped: bool) -> Result<Vec<AgentInstance>>;
+    async fn logs(
+        &self,
+        id_or_name: &str,
+        follow: bool,
+        tail: &str,
+        ports_only: bool,
+    ) -> Result<()>;
+    async fn inspect(&self, id_or_name: &str) -> Result<AgentInspectInfo>;
+    async fn attach(&self, container_id: &str) -> Result<()>;
+}
+
+impl AgentInstance {
+    pub fn ports_display(&self) -> String {
+        self.ports
+            .iter()
+            .map(|p| format!("{}:{}", p.host_port, p.container_port))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    pub fn format_table_row(&self) -> String {
+        format!(
+            "{:<12} {:<20} {:<10} {:<15} {:<20}",
+            &self.id[..self.id.len().min(12)],
+            self.name,
+            self.status,
+            self.ports_display(),
+            self.image,
+        )
+    }
+
+    pub fn table_header() -> String {
+        format!(
+            "{:<12} {:<20} {:<10} {:<15} {:<20}",
+            "ID", "NAME", "STATUS", "PORTS", "IMAGE"
+        )
+    }
+}
+
+impl AgentInspectInfo {
+    pub fn format_summary(&self) -> String {
+        format!(
+            "Agent: {}\nID: {}\nImage: {}\nStatus: {}\nStarted: {}",
+            self.name, self.id, self.image, self.status, self.started_at
+        )
+    }
+
+    pub fn format_network(&self) -> String {
+        format!(
+            "=== Network ===\n  Ports: {:?}\n  Bytes In: {}\n  Bytes Out: {}\n  Connections: {}",
+            self.ports,
+            self.network_stats.bytes_in,
+            self.network_stats.bytes_out,
+            self.network_stats.active_connections
+        )
+    }
+
+    pub fn format_usage(&self) -> String {
+        format!(
+            "=== Usage ===\n  Tokens Used: {}\n  Cost: ${:.4}\n  Budget Remaining: {}",
+            self.token_usage.total_tokens,
+            self.token_usage.total_cost,
+            self.budget_remaining_display()
+        )
+    }
+
+    pub fn format_tool_calls(&self) -> String {
+        let mut out = String::from("=== Tool Calls ===");
+        for call in &self.recent_tool_calls {
+            out.push_str(&format!(
+                "\n  [{}] {} -> {}",
+                call.timestamp, call.tool_name, call.status
+            ));
+        }
+        out
+    }
+
+    pub fn budget_remaining_display(&self) -> String {
+        match &self.budget {
+            Some(b) => {
+                let mut parts = Vec::new();
+                if let Some(max_tokens) = b.max_tokens {
+                    let remaining = max_tokens.saturating_sub(self.token_usage.total_tokens);
+                    parts.push(format!("{remaining} tokens"));
+                }
+                if let Some(max_cost) = b.max_cost_usd {
+                    let remaining = (max_cost - self.token_usage.total_cost).max(0.0);
+                    parts.push(format!("${remaining:.4}"));
+                }
+                if parts.is_empty() {
+                    "unlimited".to_string()
+                } else {
+                    parts.join(", ")
+                }
+            }
+            None => "unlimited".to_string(),
+        }
+    }
+}
+
+pub struct ContainerRuntime {
+    #[cfg(feature = "docker")]
+    docker: Option<qontain_docker::DockerBackend>,
+    state: crate::state::StateStore,
+}
+
+#[async_trait]
+impl Runtime for ContainerRuntime {
+    async fn start_agent(&self, spec: &AgentSpec, config: &StartConfig) -> Result<String> {
+        tracing::info!(agent = %config.name, "Starting agent");
+
+        #[cfg(feature = "docker")]
+        {
+            use crate::spec::agent::IsolationType;
+            if spec.runtime.isolation == IsolationType::Container {
+                return self.start_docker_agent(spec, config).await;
+            }
+        }
+
+        #[cfg(feature = "native")]
+        {
+            use crate::spec::agent::IsolationType;
+            if spec.runtime.isolation == IsolationType::MicroVM
+                || spec.runtime.isolation == IsolationType::Container
+            {
+                return self.start_native_agent(spec, config).await;
+            }
+        }
+
+        let _isolation = super::isolation::IsolationBackend::from_spec(spec)?;
+        let container_id = uuid::Uuid::new_v4().to_string();
+        tracing::info!(
+            "Agent container created (stub): agent={} id={}",
+            config.name,
+            container_id
+        );
+        Ok(container_id)
+    }
+
+    async fn stop_agent(&self, id_or_name: &str, force: bool, _timeout: u64) -> Result<()> {
+        tracing::info!(agent = %id_or_name, force, "Stopping agent");
+
+        if let Some(agent) = self.state.get_agent(id_or_name)? {
+            let pid = nix::unistd::Pid::from_raw(agent.pid as i32);
+            if force {
+                let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
+            } else {
+                let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
+            }
+            self.state.remove_agent(&agent.id)?;
+            return Ok(());
+        }
+
+        #[cfg(feature = "docker")]
+        if let Some(docker) = &self.docker {
+            if force {
+                docker.kill(id_or_name).await?;
+            } else {
+                docker.stop(id_or_name, _timeout as i64).await?;
+            }
+            return Ok(());
+        }
+
+        anyhow::bail!("Agent '{}' not found", id_or_name)
+    }
+
+    async fn list_agents(&self, _include_stopped: bool) -> Result<Vec<AgentInstance>> {
+        self.state.cleanup_dead_agents()?;
+        let agents = self.state.list_agents()?;
+
+        if !agents.is_empty() {
+            return Ok(agents
+                .into_iter()
+                .map(|a| AgentInstance {
+                    id: a.id,
+                    name: a.name,
+                    image: a.image,
+                    status: if self.state.is_agent_alive(a.pid) {
+                        "running".to_string()
+                    } else {
+                        "stopped".to_string()
+                    },
+                    ports: a
+                        .ports
+                        .iter()
+                        .map(|(h, c)| PortInfo {
+                            host_port: *h,
+                            container_port: *c,
+                            protocol: "tcp".to_string(),
+                        })
+                        .collect(),
+                    started_at: a.started_at,
+                })
+                .collect());
+        }
+
+        #[cfg(feature = "docker")]
+        if let Some(docker) = &self.docker {
+            let containers = docker.list_running("managed-by=qontain").await?;
+            return Ok(containers
+                .into_iter()
+                .map(|c| AgentInstance {
+                    id: c.id,
+                    name: c.name,
+                    image: c.image,
+                    status: c.status,
+                    ports: vec![],
+                    started_at: String::new(),
+                })
+                .collect());
+        }
+
+        Ok(Vec::new())
+    }
+
+    async fn logs(
+        &self,
+        _id_or_name: &str,
+        _follow: bool,
+        _tail: &str,
+        _ports_only: bool,
+    ) -> Result<()> {
+        #[cfg(feature = "docker")]
+        if let Some(docker) = &self.docker {
+            let tail_n = _tail.parse::<u64>().unwrap_or(100);
+            let lines = docker.logs(_id_or_name, tail_n).await?;
+            for line in lines {
+                println!("{}", line);
+            }
+            return Ok(());
+        }
+
+        println!("(no logs available - agent runtime not yet connected)");
+        Ok(())
+    }
+
+    async fn inspect(&self, id_or_name: &str) -> Result<AgentInspectInfo> {
+        if let Some(agent) = self.state.get_agent(id_or_name)? {
+            let status = if self.state.is_agent_alive(agent.pid) {
+                "running"
+            } else {
+                "stopped"
+            };
+            return Ok(AgentInspectInfo {
+                id: agent.id,
+                name: agent.name,
+                image: agent.image,
+                status: status.to_string(),
+                started_at: agent.started_at,
+                ports: agent
+                    .ports
+                    .iter()
+                    .map(|(h, c)| PortInfo {
+                        host_port: *h,
+                        container_port: *c,
+                        protocol: "tcp".to_string(),
+                    })
+                    .collect(),
+                network_stats: NetworkStats {
+                    bytes_in: 0,
+                    bytes_out: 0,
+                    active_connections: 0,
+                },
+                token_usage: TokenUsage {
+                    total_tokens: 0,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    total_cost: 0.0,
+                },
+                recent_tool_calls: vec![],
+                budget: None,
+            });
+        }
+
+        #[cfg(feature = "docker")]
+        if let Some(docker) = &self.docker {
+            let info = docker.inspect_container(id_or_name).await?;
+            return Ok(AgentInspectInfo {
+                id: info.id,
+                name: info.name,
+                image: info.image,
+                status: info.status,
+                started_at: info.started_at,
+                ports: vec![],
+                network_stats: NetworkStats {
+                    bytes_in: 0,
+                    bytes_out: 0,
+                    active_connections: 0,
+                },
+                token_usage: TokenUsage {
+                    total_tokens: 0,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    total_cost: 0.0,
+                },
+                recent_tool_calls: vec![],
+                budget: None,
+            });
+        }
+
+        anyhow::bail!("No running agent found")
+    }
+
+    async fn attach(&self, _container_id: &str) -> Result<()> {
+        println!("(attached - press Ctrl+C to detach)");
+        tokio::signal::ctrl_c().await?;
+        Ok(())
+    }
+}
+
+impl ContainerRuntime {
+    pub async fn new() -> Result<Self> {
+        let state = crate::state::StateStore::new()?;
+        let _ = state.cleanup_dead_agents();
+
+        #[cfg(feature = "docker")]
+        {
+            let docker = qontain_docker::DockerBackend::connect().await.ok();
+            if docker.is_some() {
+                tracing::info!("Docker backend connected");
+            }
+            Ok(Self { docker, state })
+        }
+
+        #[cfg(not(feature = "docker"))]
+        Ok(Self { state })
+    }
+
+    #[cfg(feature = "docker")]
+    async fn start_docker_agent(&self, spec: &AgentSpec, config: &StartConfig) -> Result<String> {
+        let docker = self
+            .docker
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Docker daemon not available"))?;
+
+        let image = format!("{}:{}", spec.runtime.base, "latest");
+
+        let ports: Vec<qontain_docker::PortMapping> = parse_port_args(&config.ports)?;
+
+        let volumes: Vec<qontain_docker::VolumeMount> = spec
+            .volumes
+            .iter()
+            .map(|v| {
+                let parts: Vec<&str> = v.splitn(2, ':').collect();
+                qontain_docker::VolumeMount {
+                    host_path: parts[0].to_string(),
+                    container_path: parts.get(1).unwrap_or(&parts[0]).to_string(),
+                    read_only: false,
+                }
+            })
+            .collect();
+
+        let mut env: Vec<String> = config.env.clone();
+        for (k, v) in &spec.env {
+            env.push(format!("{}={}", k, v));
+        }
+
+        let isolation = super::isolation::IsolationBackend::from_spec(spec)?;
+        let (memory_bytes, cpu_quota) = match &isolation {
+            super::isolation::IsolationBackend::Container(backend) => (
+                Some((backend.memory_mb as i64) * 1024 * 1024),
+                Some((backend.cpus * 100_000.0) as i64),
+            ),
+            _ => (None, None),
+        };
+
+        let docker_config = qontain_docker::DockerContainerConfig {
+            name: config.name.clone(),
+            image,
+            command: vec![spec.entrypoint.clone()],
+            env,
+            ports,
+            volumes,
+            memory_bytes,
+            cpu_quota,
+            network_mode: config.network.clone(),
+        };
+
+        let container = docker.create_and_start(&docker_config).await?;
+
+        tracing::info!(
+            "Agent started in Docker: name={} id={}",
+            config.name,
+            container.id
+        );
+
+        Ok(container.id)
+    }
+
+    #[cfg(feature = "native")]
+    async fn start_native_agent(&self, spec: &AgentSpec, config: &StartConfig) -> Result<String> {
+        if std::env::var("QONTAIN_MOCK_RUNTIME").is_ok_and(|v| v == "1") {
+            let id = uuid::Uuid::new_v4().to_string();
+            tracing::info!("Mock native start: name={} id={}", config.name, id);
+            return Ok(id);
+        }
+
+        let isolation = super::isolation::IsolationBackend::from_spec(spec)?;
+
+        let (memory_mb, cpus) = match &isolation {
+            super::isolation::IsolationBackend::MicroVM(vm) => (vm.memory_mb, vm.vcpus as f32),
+            super::isolation::IsolationBackend::Container(c) => (c.memory_mb, c.cpus),
+            super::isolation::IsolationBackend::Wasm(_) => (256, 1.0),
+        };
+
+        // Pull OCI image and get rootfs
+        let store_path = dirs_for_store()?;
+        let image_store = qontain_oci::ImageStore::new(&store_path)?;
+        let rootfs_path = image_store.pull(&spec.runtime.base).await?;
+
+        // Parse port mappings
+        let ports: Vec<(u16, u16)> = parse_port_args_native(&config.ports)?;
+
+        // Build environment
+        let mut env: Vec<String> = config.env.clone();
+        for (k, v) in &spec.env {
+            env.push(format!("{}={}", k, v));
+        }
+
+        // Build volumes
+        let volumes: Vec<(String, String, bool)> = spec
+            .volumes
+            .iter()
+            .map(|v| {
+                let parts: Vec<&str> = v.splitn(2, ':').collect();
+                let host = parts[0].to_string();
+                let container = parts.get(1).unwrap_or(&parts[0]).to_string();
+                (host, container, false)
+            })
+            .collect();
+
+        // Allowed outbound from permissions
+        let allowed_outbound = spec.permissions.network.outbound.clone();
+
+        let native_config = qontain_native::NativeContainerConfig {
+            name: config.name.clone(),
+            root_path: rootfs_path.to_string_lossy().to_string(),
+            entrypoint: spec.entrypoint.clone(),
+            args: vec![],
+            env,
+            workdir: "/".to_string(),
+            memory_bytes: (memory_mb as u64) * 1024 * 1024,
+            cpu_millicores: (cpus * 1000.0) as u32,
+            pids_max: 256,
+            ports,
+            volumes,
+            allowed_outbound,
+        };
+
+        let container = qontain_native::NativeContainer::start(&native_config)?;
+
+        let agent_id = container.pid.to_string();
+
+        self.state.register_agent(crate::state::AgentState {
+            id: agent_id.clone(),
+            name: config.name.clone(),
+            image: spec.runtime.base.clone(),
+            pid: container.pid,
+            ports: parse_port_args_native(&config.ports).unwrap_or_default(),
+            started_at: chrono_now(),
+            isolation: "native".to_string(),
+            cgroup_path: Some(container.cgroup.path().to_string_lossy().to_string()),
+            container_ip: Some(container.container_ip().to_string()),
+        })?;
+
+        tracing::info!(
+            "Agent started natively: name={} pid={}",
+            config.name,
+            container.pid
+        );
+
+        Ok(agent_id)
+    }
+}
+
+fn chrono_now() -> String {
+    let duration = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    format!("{}", duration.as_secs())
+}
+
+pub fn dirs_for_store() -> Result<std::path::PathBuf> {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    let path = std::path::PathBuf::from(home)
+        .join(".qontain")
+        .join("images");
+    Ok(path)
+}
+
+#[cfg(feature = "native")]
+fn parse_port_args_native(port_args: &[String]) -> Result<Vec<(u16, u16)>> {
+    let mut ports = Vec::new();
+    for arg in port_args {
+        let parts: Vec<&str> = arg.split(':').collect();
+        if parts.len() != 2 {
+            anyhow::bail!("Invalid port mapping '{}' (expected host:container)", arg);
+        }
+        let host_port: u16 = parts[0]
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Invalid host port '{}' in '{}'", parts[0], arg))?;
+        let container_port: u16 = parts[1]
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Invalid container port '{}' in '{}'", parts[1], arg))?;
+        if host_port == 0 {
+            anyhow::bail!("Host port cannot be 0 in '{}'", arg);
+        }
+        if container_port == 0 {
+            anyhow::bail!("Container port cannot be 0 in '{}'", arg);
+        }
+        ports.push((host_port, container_port));
+    }
+    Ok(ports)
+}
+
+#[cfg(feature = "docker")]
+fn parse_port_args(port_args: &[String]) -> Result<Vec<qontain_docker::PortMapping>> {
+    let mut ports = Vec::new();
+    for arg in port_args {
+        let parts: Vec<&str> = arg.split(':').collect();
+        if parts.len() != 2 {
+            anyhow::bail!("Invalid port mapping '{}' (expected host:container)", arg);
+        }
+        let host_port: u16 = parts[0]
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Invalid host port '{}' in '{}'", parts[0], arg))?;
+        let container_port: u16 = parts[1]
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Invalid container port '{}' in '{}'", parts[1], arg))?;
+        ports.push(qontain_docker::PortMapping {
+            host_port,
+            container_port,
+            protocol: "tcp".to_string(),
+        });
+    }
+    Ok(ports)
+}
+
+pub struct MockRuntime {
+    pub agents: Vec<AgentInstance>,
+    pub inspect_result: Option<AgentInspectInfo>,
+}
+
+#[async_trait]
+impl Runtime for MockRuntime {
+    async fn start_agent(&self, _spec: &AgentSpec, _config: &StartConfig) -> Result<String> {
+        Ok(uuid::Uuid::new_v4().to_string())
+    }
+
+    async fn stop_agent(&self, _id_or_name: &str, _force: bool, _timeout: u64) -> Result<()> {
+        Ok(())
+    }
+
+    async fn list_agents(&self, _include_stopped: bool) -> Result<Vec<AgentInstance>> {
+        Ok(self.agents.clone())
+    }
+
+    async fn logs(
+        &self,
+        _id_or_name: &str,
+        _follow: bool,
+        _tail: &str,
+        _ports_only: bool,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    async fn inspect(&self, _id_or_name: &str) -> Result<AgentInspectInfo> {
+        match &self.inspect_result {
+            Some(info) => Ok(info.clone()),
+            None => anyhow::bail!("No running agent found"),
+        }
+    }
+
+    async fn attach(&self, _container_id: &str) -> Result<()> {
+        Ok(())
+    }
+}

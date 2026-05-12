@@ -1,0 +1,13 @@
+[package]
+name = "qontain-krun"
+version = "0.1.0"
+edition = "2024"
+description = "Safe Rust bindings to libkrun for qontain microVM isolation"
+license = "Apache-2.0"
+
+[dependencies]
+anyhow = "1"
+tracing = "0.1"
+
+[build-dependencies]
+pkg-config = "0.3"
