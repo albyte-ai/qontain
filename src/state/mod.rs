@@ -1,0 +1,107 @@
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentState {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub pid: u32,
+    pub ports: Vec<(u16, u16)>,
+    pub started_at: String,
+    pub isolation: String,
+    pub cgroup_path: Option<String>,
+    pub container_ip: Option<String>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct StateFile {
+    agents: HashMap<String, AgentState>,
+}
+
+pub struct StateStore {
+    path: PathBuf,
+}
+
+impl StateStore {
+    pub fn new() -> Result<Self> {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+        let path = PathBuf::from(home).join(".qontain").join("state.json");
+        Self::with_path(path)
+    }
+
+    pub fn with_path(path: PathBuf) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        Ok(Self { path })
+    }
+
+    pub fn register_agent(&self, state: AgentState) -> Result<()> {
+        let mut store = self.load()?;
+        store.agents.insert(state.id.clone(), state);
+        self.save(&store)
+    }
+
+    pub fn remove_agent(&self, id: &str) -> Result<()> {
+        let mut store = self.load()?;
+        store.agents.remove(id);
+        self.save(&store)
+    }
+
+    pub fn list_agents(&self) -> Result<Vec<AgentState>> {
+        let store = self.load()?;
+        Ok(store.agents.into_values().collect())
+    }
+
+    pub fn get_agent(&self, id_or_name: &str) -> Result<Option<AgentState>> {
+        let store = self.load()?;
+        if let Some(agent) = store.agents.get(id_or_name) {
+            return Ok(Some(agent.clone()));
+        }
+        for agent in store.agents.values() {
+            if agent.name == id_or_name {
+                return Ok(Some(agent.clone()));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn is_agent_alive(&self, pid: u32) -> bool {
+        PathBuf::from(format!("/proc/{}", pid)).exists()
+    }
+
+    pub fn cleanup_dead_agents(&self) -> Result<()> {
+        let store = self.load()?;
+        let mut cleaned = StateFile {
+            agents: HashMap::new(),
+        };
+        for (id, agent) in store.agents {
+            if self.is_agent_alive(agent.pid) {
+                cleaned.agents.insert(id, agent);
+            }
+        }
+        self.save(&cleaned)
+    }
+
+    fn load(&self) -> Result<StateFile> {
+        if !self.path.exists() {
+            return Ok(StateFile::default());
+        }
+        let content = fs::read_to_string(&self.path)?;
+        let store: StateFile = serde_json::from_str(&content)
+            .map_err(|e| anyhow::anyhow!("Corrupt state file: {}", e))?;
+        Ok(store)
+    }
+
+    fn save(&self, store: &StateFile) -> Result<()> {
+        let content = serde_json::to_string_pretty(store)?;
+        let tmp = self.path.with_extension("tmp");
+        fs::write(&tmp, &content)?;
+        fs::rename(&tmp, &self.path)?;
+        Ok(())
+    }
+}

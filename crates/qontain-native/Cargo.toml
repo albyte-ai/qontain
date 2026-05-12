@@ -1,0 +1,13 @@
+[package]
+name = "qontain-native"
+version = "0.1.0"
+edition = "2024"
+description = "Native Linux container isolation for qontain (namespaces + cgroups + seccomp)"
+license = "Apache-2.0"
+
+[dependencies]
+anyhow = "1"
+libc = "0.2"
+nix = { version = "0.29", features = ["sched", "mount", "signal", "user", "fs", "hostname"] }
+seccompiler = "0.4"
+tracing = "0.1"

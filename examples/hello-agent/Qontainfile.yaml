@@ -1,0 +1,29 @@
+name: hello-agent
+version: "1.0"
+description: "A minimal agent that starts an HTTP server on port 8080"
+
+runtime:
+  base: python:3.12-slim
+  isolation: native
+  resources:
+    memory: 256m
+    cpus: 0.5
+
+model: none
+
+ports:
+  - host: 8080
+    container: 8080
+    protocol: http
+    label: agent-api
+
+permissions:
+  network:
+    outbound: []
+    deny_all_except_ports: true
+
+budget:
+  max_duration_secs: 300
+  on_exceed: stop
+
+entrypoint: agent.py

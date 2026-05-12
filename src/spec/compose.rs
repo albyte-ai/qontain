@@ -1,0 +1,168 @@
+use super::Budget;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComposeSpec {
+    #[serde(default = "default_version")]
+    pub version: String,
+    pub agents: BTreeMap<String, AgentService>,
+    #[serde(default)]
+    pub networks: HashMap<String, NetworkConfig>,
+}
+
+fn default_version() -> String {
+    "1".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentService {
+    pub image: Option<String>,
+    pub build: Option<String>,
+    #[serde(default)]
+    pub ports: Vec<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    #[serde(default)]
+    pub volumes: Vec<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub tools: Vec<String>,
+    #[serde(default)]
+    pub networks: Vec<String>,
+    #[serde(default)]
+    pub budget: Option<Budget>,
+    #[serde(default)]
+    pub replicas: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkConfig {
+    #[serde(default = "default_driver")]
+    pub driver: String,
+    #[serde(default)]
+    pub internal: bool,
+}
+
+fn default_driver() -> String {
+    "bridge".to_string()
+}
+
+impl ComposeSpec {
+    pub fn from_file(path: &str) -> anyhow::Result<Self> {
+        let content = std::fs::read_to_string(path)?;
+        Self::parse(&content)
+    }
+
+    pub fn parse(content: &str) -> anyhow::Result<Self> {
+        let spec: ComposeSpec = serde_yaml::from_str(content)?;
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        if self.agents.is_empty() {
+            anyhow::bail!("At least one agent must be defined");
+        }
+
+        let mut all_host_ports: HashSet<String> = HashSet::new();
+
+        for (name, service) in &self.agents {
+            if service.image.is_none() && service.build.is_none() {
+                anyhow::bail!("Agent '{}' must specify either 'image' or 'build'", name);
+            }
+            for dep in &service.depends_on {
+                if !self.agents.contains_key(dep) {
+                    anyhow::bail!("Agent '{}' depends on '{}' which is not defined", name, dep);
+                }
+                if dep == name {
+                    anyhow::bail!("Agent '{}' cannot depend on itself", name);
+                }
+            }
+            for network in &service.networks {
+                if !self.networks.contains_key(network) {
+                    anyhow::bail!(
+                        "Agent '{}' references network '{}' which is not defined",
+                        name,
+                        network
+                    );
+                }
+            }
+            for port_str in &service.ports {
+                let parts: Vec<&str> = port_str.split(':').collect();
+                if parts.len() != 2 {
+                    anyhow::bail!(
+                        "Invalid port mapping '{}' in agent '{}' (expected format 'host:container')",
+                        port_str,
+                        name
+                    );
+                }
+                let host_port = parts[0];
+                let container_port = parts[1];
+                if host_port.parse::<u16>().is_err() {
+                    anyhow::bail!(
+                        "Invalid host port '{}' in agent '{}' (must be a number 1-65535)",
+                        host_port,
+                        name
+                    );
+                }
+                if container_port.parse::<u16>().is_err() {
+                    anyhow::bail!(
+                        "Invalid container port '{}' in agent '{}' (must be a number 1-65535)",
+                        container_port,
+                        name
+                    );
+                }
+                if !all_host_ports.insert(host_port.to_string()) {
+                    anyhow::bail!("Duplicate host port '{}' in agent '{}'", host_port, name);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    pub fn startup_order(&self) -> anyhow::Result<Vec<String>> {
+        let mut order = Vec::new();
+        let mut state: HashMap<&str, VisitState> = HashMap::new();
+
+        for name in self.agents.keys() {
+            self.visit(name, &mut state, &mut order)?;
+        }
+
+        Ok(order)
+    }
+
+    fn visit<'a>(
+        &'a self,
+        name: &'a str,
+        state: &mut HashMap<&'a str, VisitState>,
+        order: &mut Vec<String>,
+    ) -> anyhow::Result<()> {
+        match state.get(name) {
+            Some(VisitState::InProgress) => {
+                anyhow::bail!("Circular dependency detected involving '{}'", name);
+            }
+            Some(VisitState::Done) => return Ok(()),
+            None => {}
+        }
+
+        state.insert(name, VisitState::InProgress);
+
+        let service = &self.agents[name];
+        for dep in &service.depends_on {
+            self.visit(dep, state, order)?;
+        }
+
+        state.insert(name, VisitState::Done);
+        order.push(name.to_string());
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum VisitState {
+    InProgress,
+    Done,
+}

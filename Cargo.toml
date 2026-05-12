@@ -1,0 +1,61 @@
+[package]
+name = "qontain"
+version = "0.1.0"
+edition = "2024"
+authors = ["Albin"]
+description = "Container runtime for AI agents. Isolate agents in microVMs with port-based communication."
+license = "Apache-2.0"
+repository = "https://github.com/albyte-ai/qontain"
+keywords = ["ai", "agents", "containers", "microvm", "isolation"]
+categories = ["command-line-utilities", "virtualization"]
+
+[lib]
+name = "qontain"
+path = "src/lib.rs"
+
+[[bin]]
+name = "qontain"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+async-trait = "0.1"
+anyhow = "1"
+nix = { version = "0.29", features = ["signal"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+bollard = "0.18"
+tonic = "0.12"
+prost = "0.13"
+hyper = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+axum = "0.8"
+qontain-krun = { path = "crates/qontain-krun", optional = true }
+qontain-docker = { path = "crates/qontain-docker", optional = true }
+qontain-native = { path = "crates/qontain-native", optional = true }
+qontain-oci = { path = "crates/qontain-oci" }
+
+[features]
+default = ["native"]
+native = ["dep:qontain-native"]
+docker = ["dep:qontain-docker"]
+krun = ["dep:qontain-krun"]
+
+[dev-dependencies]
+libc = "0.2"
+qontain-native = { path = "crates/qontain-native" }
+serde_json = "1"
+tempfile = "3"
+tracing-subscriber = "0.3"
+
+[build-dependencies]
+tonic-build = "0.12"
+
+[workspace]
+members = ["crates/*"]

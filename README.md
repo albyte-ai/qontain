@@ -1,0 +1,190 @@
+# qontain
+
+**Container runtime for AI agents.** Isolate agents in microVMs with port-based communication.
+
+qontain is to AI agents what Docker is to services — a runtime that provides true isolation, controlled communication, and resource governance for autonomous AI agents.
+
+## Why qontain?
+
+AI agents today run with full system access. They can read any file, make any network call, and consume unlimited resources. This is fine for development but dangerous for production.
+
+qontain solves this by:
+
+- **Isolating each agent in its own microVM** — true kernel-level separation, not just process isolation
+- **Enforcing port-based communication** — agents can ONLY talk through declared ports, nothing else
+- **Governing resources** — token budgets, cost ceilings, time limits, tool call caps
+- **Logging everything** — every port message, every tool call, every byte of network traffic
+
+## Quick Start
+
+```bash
+# Install
+cargo install qontain
+
+# Create a Qontainfile
+qontain init
+
+# Build your agent image
+qontain build -t my-agent:v1
+
+# Run it
+qontain run my-agent:v1 -p 8080:8080
+
+# Or run a multi-agent topology
+qontain compose up
+```
+
+## Qontainfile
+
+Define your agent's runtime, permissions, and communication ports:
+
+```yaml
+name: my-agent
+version: "0.1.0"
+
+runtime:
+  base: python:3.12-slim
+  isolation: microvm
+  resources:
+    memory: 512m
+    cpus: 1.0
+
+model: claude-sonnet-4-6
+
+tools:
+  - web-search
+  - file-editor
+
+ports:
+  - host: 8080
+    container: 8080
+    protocol: http
+    label: agent-api
+
+permissions:
+  network:
+    outbound:
+      - api.anthropic.com
+    deny_all_except_ports: true
+  filesystem:
+    read: [/workspace]
+    write: [/workspace/output]
+
+budget:
+  max_tokens: 100000
+  max_cost_usd: 1.00
+  max_duration_secs: 3600
+  on_exceed: stop
+
+entrypoint: agent.py
+```
+
+## Multi-Agent Compose
+
+Run multiple agents that collaborate through defined ports:
+
+```yaml
+version: "1"
+
+agents:
+  researcher:
+    image: researcher-agent:latest
+    ports: ["8080:8080"]
+    tools: [web-search]
+    budget:
+      max_tokens: 50000
+      max_cost_usd: 0.50
+
+  coder:
+    image: coder-agent:latest
+    ports: ["8081:8080"]
+    tools: [file-editor, terminal]
+    depends_on: [researcher]
+    volumes: ["./workspace:/code"]
+
+  reviewer:
+    image: reviewer-agent:latest
+    ports: ["8082:8080"]
+    depends_on: [coder]
+
+networks:
+  agent-net:
+    driver: bridge
+    internal: true
+```
+
+```bash
+qontain compose up -f qontain-compose.yaml
+```
+
+## Architecture
+
+```
+┌─────────────────────────────────────────────────────┐
+│                  qontain runtime                     │
+│                                                     │
+│  ┌──────────┐    ┌──────────┐    ┌──────────┐     │
+│  │ Agent A  │    │ Agent B  │    │ Agent C  │     │
+│  │ (microVM)│    │ (microVM)│    │ (microVM)│     │
+│  │          │    │          │    │          │     │
+│  │ :8080 ───┼────┼── :8081 ─┼────┼── :8082  │     │
+│  └──────────┘    └──────────┘    └──────────┘     │
+│        │                │               │          │
+│        └────────────────┴───────────────┘          │
+│                    Port Proxy                        │
+│              (firewall + logging)                    │
+└─────────────────────────────────────────────────────┘
+                         │
+                    Host Network
+              (only declared outbound)
+```
+
+## Key Concepts
+
+| Concept | Description |
+|---------|-------------|
+| **Qontainfile** | Declarative spec for an agent — runtime, model, tools, ports, permissions, budget |
+| **Port** | The ONLY way agents communicate. All traffic through declared ports is logged. |
+| **Budget** | Token/cost/time/tool-call limits enforced at the runtime level |
+| **Firewall** | Default-deny network policy. Only declared outbound destinations are allowed. |
+| **Compose** | Multi-agent topologies with dependency ordering and shared networks |
+
+## CLI Reference
+
+```
+qontain build    Build an agent image from a Qontainfile
+qontain run      Run an agent in an isolated container
+qontain compose  Manage multi-agent topologies
+qontain ps       List running agents
+qontain logs     View agent output and port communication
+qontain inspect  Network traffic, token usage, tool calls
+qontain stop     Stop a running agent
+qontain init     Create a new Qontainfile
+```
+
+## Comparison
+
+| | Docker | qontain |
+|---|---|---|
+| Isolates | Services/processes | AI agents |
+| Communication | Any network | Only declared ports |
+| Resource limits | CPU/memory | CPU/memory + tokens + cost + time |
+| Config format | Dockerfile | Qontainfile |
+| Orchestration | docker-compose | qontain compose |
+| Observability | Logs | Logs + token usage + tool calls + traffic |
+
+## Roadmap
+
+- [x] CLI structure and spec format
+- [ ] microVM backend (Firecracker/libkrun)
+- [ ] Container backend (OCI/runc fallback)
+- [ ] Port proxy with traffic logging
+- [ ] Budget enforcement engine
+- [ ] Agent-to-agent service discovery
+- [ ] Image registry (push/pull)
+- [ ] Web dashboard
+- [ ] Python/TypeScript SDKs for agent developers
+
+## License
+
+Apache-2.0

@@ -1,0 +1,13 @@
+[package]
+name = "qontain-docker"
+version = "0.1.0"
+edition = "2024"
+description = "Docker/OCI container backend for qontain agent isolation"
+license = "Apache-2.0"
+
+[dependencies]
+anyhow = "1"
+bollard = "0.18"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+tracing = "0.1"
