@@ -81,18 +81,30 @@ impl StateStore {
     }
 
     pub fn cleanup_dead_agents(&self) -> Result<()> {
+        self.cleanup_dead_agents_returning()?;
+        Ok(())
+    }
+
+    /// Prune dead agents from the state file and return the ones removed, so
+    /// the caller can reconcile any host resources they leaked (native
+    /// backend veth/iptables that `Drop` couldn't clean on a crash/SIGKILL).
+    pub fn cleanup_dead_agents_returning(&self) -> Result<Vec<AgentState>> {
         let store = self.load()?;
         let mut cleaned = StateFile {
             agents: HashMap::new(),
         };
+        let mut removed = Vec::new();
         for (id, agent) in store.agents {
             // Externally-managed agents (pid 0, e.g. docker) are cleaned
             // up by their own manager on stop — never by /proc scanning.
             if agent.pid == 0 || self.is_agent_alive(agent.pid) {
                 cleaned.agents.insert(id, agent);
+            } else {
+                removed.push(agent);
             }
         }
-        self.save(&cleaned)
+        self.save(&cleaned)?;
+        Ok(removed)
     }
 
     fn load(&self) -> Result<StateFile> {

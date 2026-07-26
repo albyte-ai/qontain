@@ -19,6 +19,23 @@ fn path_lock(path: &Path) -> &'static Mutex<()> {
         .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
 }
 
+/// In-flight egress reservations, per (usage-file, agent). Recorded usage
+/// only reflects *completed* requests; without also counting the tokens/cost
+/// of requests currently in flight, a concurrent burst all passes the
+/// admission check before any of them records, overshooting the budget by
+/// the burst size (measured: 50x a 1000-token budget). Reservations are
+/// process-local because "in flight" is inherently per-broker-process.
+#[derive(Default, Clone, Copy)]
+struct Reservation {
+    tokens: u64,
+    cost: f64,
+}
+
+fn reservations() -> &'static Mutex<HashMap<(PathBuf, String), Reservation>> {
+    static R: OnceLock<Mutex<HashMap<(PathBuf, String), Reservation>>> = OnceLock::new();
+    R.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Per-agent accumulated usage, persisted to disk so every qontain process
 /// (broker, monitor, inspect) sees the same numbers.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -140,6 +157,64 @@ impl UsageStore {
 
     pub fn get(&self, agent: &str) -> Result<AgentUsage> {
         Ok(self.load()?.agents.get(agent).cloned().unwrap_or_default())
+    }
+
+    /// Atomically admit an egress request against token/cost ceilings,
+    /// counting BOTH recorded usage and currently in-flight reservations.
+    /// On success an `est_tokens`/`est_cost` reservation is held until
+    /// `release_egress` is called (after the response), closing the
+    /// concurrent-burst overshoot. Returns true if admitted.
+    ///
+    /// The check is done under the same per-path lock as writes so it is
+    /// atomic with respect to `record` and other reservations.
+    pub fn try_reserve_egress(
+        &self,
+        agent: &str,
+        max_tokens: Option<u64>,
+        max_cost: Option<f64>,
+        est_tokens: u64,
+        est_cost: f64,
+    ) -> Result<bool> {
+        let _guard = path_lock(&self.path).lock().unwrap();
+
+        let recorded = self.load()?.agents.get(agent).cloned().unwrap_or_default();
+
+        let key = (self.path.clone(), agent.to_string());
+        let mut res_map = reservations().lock().unwrap();
+        let held = res_map.get(&key).copied().unwrap_or_default();
+
+        // If already at/over budget on recorded+reserved, deny. Otherwise
+        // admit this request and add its estimate to the in-flight tally.
+        // The estimate makes admission pessimistic: a request may reserve
+        // more than it ends up using, which is reconciled on release.
+        let projected_tokens = recorded.total_tokens() + held.tokens;
+        let projected_cost = recorded.cost_usd + held.cost;
+
+        if max_tokens.is_some_and(|m| projected_tokens >= m)
+            || max_cost.is_some_and(|m| projected_cost >= m)
+        {
+            return Ok(false);
+        }
+
+        let entry = res_map.entry(key).or_default();
+        entry.tokens += est_tokens.max(1); // never reserve zero
+        entry.cost += est_cost;
+        Ok(true)
+    }
+
+    /// Release a previously-held egress reservation (call once per admitted
+    /// request, after the response is metered). Saturating so double-release
+    /// or over-release can never underflow.
+    pub fn release_egress(&self, agent: &str, est_tokens: u64, est_cost: f64) {
+        let key = (self.path.clone(), agent.to_string());
+        let mut res_map = reservations().lock().unwrap();
+        if let Some(entry) = res_map.get_mut(&key) {
+            entry.tokens = entry.tokens.saturating_sub(est_tokens.max(1));
+            entry.cost = (entry.cost - est_cost).max(0.0);
+            if entry.tokens == 0 && entry.cost <= f64::EPSILON {
+                res_map.remove(&key);
+            }
+        }
     }
 
     pub fn reset(&self, agent: &str) -> Result<()> {

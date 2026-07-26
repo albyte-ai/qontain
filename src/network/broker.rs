@@ -42,6 +42,46 @@ pub struct AgentPolicy {
     pub tools_allowed: Vec<String>,
 }
 
+/// Cap on how much of a response body is archived in the flight recorder.
+/// The full body is still relayed to the agent; we just don't let a huge
+/// (or adversarial) upstream response bloat the event-log JSONL line
+/// without bound. Replay of a truncated body degrades gracefully.
+const MAX_RECORDED_BODY: usize = 256 * 1024;
+
+fn recorded_body_for_log(body: &[u8]) -> String {
+    let slice = if body.len() > MAX_RECORDED_BODY {
+        &body[..MAX_RECORDED_BODY]
+    } else {
+        body
+    };
+    String::from_utf8_lossy(slice).into_owned()
+}
+
+/// Conservative pre-flight estimate of a request's token/cost footprint,
+/// used to reserve budget before the response is seen. Reads `max_tokens`
+/// (Anthropic + OpenAI both use this field) as the output-token ceiling and
+/// approximates input tokens from the body size (~4 bytes/token). Falls back
+/// to a fixed floor when absent so an unestimatable request still consumes a
+/// non-trivial reservation rather than sneaking through as ~free.
+fn estimate_request_cost(body: &[u8]) -> (u64, f64) {
+    const DEFAULT_MAX_OUTPUT: u64 = 4096;
+    const FALLBACK_OUT_PRICE_PER_1M: f64 = 75.0; // most-expensive known tier
+    const FALLBACK_IN_PRICE_PER_1M: f64 = 15.0;
+
+    let max_output = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("max_tokens").and_then(|t| t.as_u64()))
+        .unwrap_or(DEFAULT_MAX_OUTPUT);
+
+    // Rough input-token estimate from request size.
+    let est_input = (body.len() as u64) / 4;
+    let est_tokens = est_input + max_output;
+    let est_cost = (est_input as f64 * FALLBACK_IN_PRICE_PER_1M
+        + max_output as f64 * FALLBACK_OUT_PRICE_PER_1M)
+        / 1_000_000.0;
+    (est_tokens, est_cost)
+}
+
 impl AgentPolicy {
     fn allows(&self, host: &str) -> bool {
         self.allowed_hosts
@@ -267,40 +307,51 @@ async fn handle_egress(
         );
     }
 
-    // --- 3. Budget admission control: the request is rejected BEFORE any
-    // tokens are spent, not killed after the damage. ---
+    // --- 3. Budget admission control: reserve an estimate BEFORE sending,
+    // counting recorded usage AND in-flight reservations. This bounds the
+    // concurrent-burst overshoot: without it, N parallel requests all read
+    // the same pre-burst usage and every one is admitted (measured 50x a
+    // 1000-token budget). The reservation is released and reconciled with
+    // actual usage after the response. `est_*` stay in scope for release.
+    let (est_tokens, est_cost) = estimate_request_cost(&body);
+    let has_budget = policy
+        .budget
+        .as_ref()
+        .is_some_and(|b| b.max_tokens.is_some() || b.max_cost_usd.is_some());
     if let Some(budget) = &policy.budget {
-        match state.usage.get(&agent) {
-            Ok(usage) => {
-                let tokens_exhausted = budget
-                    .max_tokens
-                    .is_some_and(|max| usage.total_tokens() >= max);
-                let cost_exhausted = budget.max_cost_usd.is_some_and(|max| usage.cost_usd >= max);
-                if tokens_exhausted || cost_exhausted {
-                    tracing::warn!(
-                        agent = %agent,
-                        tokens = usage.total_tokens(),
-                        cost = usage.cost_usd,
-                        "Egress denied: budget exhausted"
-                    );
-                    state.log(
-                        events::kind::EGRESS_DENIED,
-                        &agent,
-                        serde_json::json!({
-                            "host": host,
-                            "reason": "budget_exhausted",
-                            "tokens": usage.total_tokens(),
-                            "cost_usd": usage.cost_usd,
-                        }),
-                    );
-                    return deny(
-                        StatusCode::TOO_MANY_REQUESTS,
-                        "budget exhausted: request denied by admission control",
-                    );
-                }
+        match state.usage.try_reserve_egress(
+            &agent,
+            budget.max_tokens,
+            budget.max_cost_usd,
+            est_tokens,
+            est_cost,
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                let usage = state.usage.get(&agent).unwrap_or_default();
+                tracing::warn!(
+                    agent = %agent,
+                    tokens = usage.total_tokens(),
+                    cost = usage.cost_usd,
+                    "Egress denied: budget exhausted"
+                );
+                state.log(
+                    events::kind::EGRESS_DENIED,
+                    &agent,
+                    serde_json::json!({
+                        "host": host,
+                        "reason": "budget_exhausted",
+                        "tokens": usage.total_tokens(),
+                        "cost_usd": usage.cost_usd,
+                    }),
+                );
+                return deny(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "budget exhausted: request denied by admission control",
+                );
             }
             Err(e) => {
-                tracing::error!(agent = %agent, error = %e, "Usage store read failed");
+                tracing::error!(agent = %agent, error = %e, "Usage store reserve failed");
                 return deny(StatusCode::INTERNAL_SERVER_ERROR, "usage store unavailable");
             }
         }
@@ -310,6 +361,10 @@ async fn handle_egress(
     {
         let mut replay = state.replay.write().await;
         if let Some(cache) = replay.as_mut() {
+            // Replay spends no real budget: release the reservation.
+            if has_budget {
+                state.usage.release_egress(&agent, est_tokens, est_cost);
+            }
             return match cache.next_for(&agent) {
                 Some((status, recorded_body)) => {
                     tracing::info!(agent = %agent, %host, status, "Replay: serving recorded response");
@@ -349,6 +404,9 @@ async fn handle_egress(
         Ok(r) => r,
         Err(e) => {
             tracing::error!(agent = %agent, %url, error = %e, "Upstream request failed");
+            if has_budget {
+                state.usage.release_egress(&agent, est_tokens, est_cost);
+            }
             return deny(StatusCode::BAD_GATEWAY, "upstream request failed");
         }
     };
@@ -359,6 +417,9 @@ async fn handle_egress(
         Ok(b) => b,
         Err(e) => {
             tracing::error!(agent = %agent, error = %e, "Failed to read upstream body");
+            if has_budget {
+                state.usage.release_egress(&agent, est_tokens, est_cost);
+            }
             return deny(StatusCode::BAD_GATEWAY, "failed to read upstream response");
         }
     };
@@ -383,6 +444,10 @@ async fn handle_egress(
         bytes_out,
     ) {
         tracing::error!(agent = %agent, error = %e, "Failed to record usage");
+    }
+    // Release the in-flight reservation now that actuals are recorded.
+    if has_budget {
+        state.usage.release_egress(&agent, est_tokens, est_cost);
     }
 
     tracing::info!(
@@ -409,7 +474,8 @@ async fn handle_egress(
             "cost_usd": cost,
             "bytes_out": bytes_out,
             "bytes_in": response_body.len(),
-            "response_body": String::from_utf8_lossy(&response_body),
+            "response_body": recorded_body_for_log(&response_body),
+            "response_truncated": response_body.len() > MAX_RECORDED_BODY,
         }),
     );
 

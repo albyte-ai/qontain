@@ -451,7 +451,20 @@ impl ContainerRuntime {
 
     pub async fn new() -> Result<Self> {
         let state = crate::state::StateStore::new()?;
-        let _ = state.cleanup_dead_agents();
+
+        // Reconcile: prune dead agents from state AND sweep host resources
+        // their crashed/SIGKILL'd runs leaked (native veth pairs that Drop
+        // never got to clean). Without this, repeated crashes accumulate
+        // orphaned qvh-* interfaces on the host.
+        if let Ok(dead) = state.cleanup_dead_agents_returning() {
+            #[cfg(feature = "native")]
+            for agent in &dead {
+                if agent.isolation == "native" {
+                    let _ = qontain_native::cleanup_orphaned_veth(&agent.name);
+                }
+            }
+            let _ = &dead; // used only under `native`
+        }
 
         #[cfg(feature = "docker")]
         {
