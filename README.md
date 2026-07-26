@@ -210,6 +210,7 @@ qontain init     Create a new Qontainfile
 - [ ] microVM backend (Firecracker/libkrun)
 - [ ] Container backend (OCI/runc fallback)
 - [x] Egress broker: per-agent attribution, hostname allowlist, token metering, budget admission control
+- [x] Streaming relay: SSE/token-stream responses are forwarded chunk-by-chunk (not buffered), metered from the stream tail
 - [x] Flight recorder: per-run event log of every egress/tool/channel event (`qontain events`)
 - [x] Deterministic replay: `qontain compose replay <run-id>` re-serves recorded LLM responses
 - [x] Budget enforcement engine (duration via monitor; tokens/cost/tool-calls via broker admission control)

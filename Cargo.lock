@@ -1384,6 +1384,7 @@ dependencies = [
  "axum 0.8.9",
  "bollard",
  "clap",
+ "futures-util",
  "hyper",
  "libc",
  "nix",
