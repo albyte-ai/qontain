@@ -23,6 +23,10 @@ pub struct WireSpec {
     pub from: String,
     /// Destination agent name.
     pub to: String,
+    /// Optional JSON-Schema contract for payloads on this wire. When set,
+    /// the broker rejects non-conforming messages with 422.
+    #[serde(default)]
+    pub schema: Option<serde_json::Value>,
 }
 
 impl WireSpec {
