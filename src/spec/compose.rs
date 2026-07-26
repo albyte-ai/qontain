@@ -43,6 +43,10 @@ pub struct AgentService {
     /// become healthy before starting agents that depend on this one.
     #[serde(default)]
     pub healthcheck: Option<HealthCheck>,
+    /// Outbound hostname allowlist enforced by the egress broker (and the
+    /// native backend's firewall). Empty means no external egress.
+    #[serde(default)]
+    pub outbound: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

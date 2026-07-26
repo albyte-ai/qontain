@@ -1,9 +1,11 @@
+use crate::network::broker::{AgentPolicy, EgressBroker};
 use crate::runtime::budget_monitor::BudgetMonitor;
 use crate::runtime::container::{ContainerRuntime, Runtime, StartConfig};
 use crate::runtime::healthcheck;
 use crate::spec::agent::{IsolationType, ResourceLimits, RuntimeConfig};
 use crate::spec::compose::AgentService;
 use crate::spec::{AgentSpec, ComposeSpec};
+use crate::state::usage::UsageStore;
 use anyhow::Result;
 use std::collections::HashSet;
 
@@ -67,6 +69,25 @@ impl Orchestrator {
             .flat_map(|s| s.depends_on.iter().map(String::as_str))
             .collect();
 
+        // --- Egress broker: the semantic gateway every agent's outbound
+        // LLM/API traffic transits. Foreground mode only (like the budget
+        // monitor, it lives inside this process).
+        let broker = if !mock && !detach {
+            let broker = std::sync::Arc::new(EgressBroker::new(UsageStore::new()?));
+            let (addr, bound) = broker
+                .bind(std::net::SocketAddr::from(([0, 0, 0, 0], 0)))
+                .await?;
+            tokio::spawn(async move {
+                if let Err(e) = bound.serve().await {
+                    tracing::error!(error = %e, "Egress broker exited");
+                }
+            });
+            println!("  Egress broker on :{}", addr.port());
+            Some((broker, addr.port()))
+        } else {
+            None
+        };
+
         let mut budgets: Vec<(String, crate::spec::Budget, u64)> = Vec::new();
 
         for agent_name in &order {
@@ -84,9 +105,26 @@ impl Orchestrator {
                     .collect(),
                 network: service.networks.first().cloned(),
                 detach: true,
+                broker_port: broker.as_ref().map(|(_, port)| *port),
             };
 
             let agent_id = self.runtime.start_agent(&spec, &config).await?;
+
+            // Register the agent's egress policy, keyed by its container IP
+            // so the broker can attribute every request to this agent.
+            if let Some((broker, _)) = &broker
+                && let Ok(Some(agent_state)) = self.runtime.agent_state(&agent_id)
+                && let Some(ip) = agent_state.container_ip
+            {
+                broker
+                    .register(AgentPolicy {
+                        agent_name: agent_name.clone(),
+                        source_ips: vec![ip],
+                        allowed_hosts: service.outbound.clone(),
+                        budget: service.budget.clone(),
+                    })
+                    .await;
+            }
 
             // Readiness gate: dependents must not start until this agent is
             // actually ready, not merely forked.

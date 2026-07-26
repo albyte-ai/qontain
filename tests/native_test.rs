@@ -22,6 +22,7 @@ fn native_container_config_construction() {
             ("/host/output".into(), "/output".into(), false),
         ],
         allowed_outbound: vec!["api.anthropic.com".into()],
+        broker_port: Some(15353),
     };
 
     assert_eq!(config.name, "test-agent");
@@ -109,6 +110,7 @@ fn network_config_with_ports() {
         ],
         deny_all_outbound: true,
         allowed_outbound: vec!["api.openai.com".into(), "api.anthropic.com".into()],
+        broker_port: Some(15353),
     };
 
     assert_eq!(config.allowed_ports.len(), 2);
@@ -125,6 +127,7 @@ fn network_config_deny_all_no_ports() {
         allowed_ports: vec![],
         deny_all_outbound: true,
         allowed_outbound: vec![],
+        broker_port: None,
     };
 
     assert!(config.allowed_ports.is_empty());
