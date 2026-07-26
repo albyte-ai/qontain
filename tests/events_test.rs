@@ -93,3 +93,91 @@ fn event_serde_roundtrip() {
     assert_eq!(back.kind, "egress_denied");
     assert_eq!(back.agent, "rogue");
 }
+
+#[test]
+fn run_id_validation_rejects_path_traversal_and_absolute() {
+    // These would escape the events dir via PathBuf::join and enable
+    // arbitrary file read (events) or arbitrary file create/append
+    // (create via replay/supervise). Must be rejected.
+    for bad in [
+        "/tmp/pwned",
+        "../../../etc/passwd",
+        "../escape",
+        "a/b",
+        "",
+        "with space",
+        "semi;colon",
+    ] {
+        assert!(
+            EventLog::validate_run_id(bad).is_err(),
+            "should reject run id {bad:?}"
+        );
+        assert!(EventLog::read(bad).is_err(), "read should reject {bad:?}");
+        assert!(
+            EventLog::create(bad).is_err(),
+            "create should reject {bad:?}"
+        );
+    }
+    // A run id longer than 128 chars is rejected
+    assert!(EventLog::validate_run_id(&"a".repeat(129)).is_err());
+}
+
+#[test]
+fn run_id_validation_accepts_generated_shapes() {
+    for good in ["run-abc123", "run_1", "RUN-2026", &"a".repeat(128)] {
+        assert!(
+            EventLog::validate_run_id(good).is_ok(),
+            "should accept run id {good:?}"
+        );
+    }
+}
+
+#[test]
+fn prune_old_runs_keeps_newest() {
+    let home = tempfile::tempdir().unwrap();
+    unsafe {
+        std::env::set_var("HOME", home.path());
+    }
+    let dir = EventLog::events_dir().unwrap();
+
+    // Create 5 run files with staggered mtimes (newest last)
+    for i in 0..5 {
+        let p = dir.join(format!("run-{i}.jsonl"));
+        std::fs::write(&p, "{}").unwrap();
+        // bump mtime ordering deterministically
+        let t = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1000 + i);
+        filetime_set(&p, t);
+    }
+
+    let removed = EventLog::prune_old_runs(2).unwrap();
+    assert_eq!(removed, 3);
+
+    let remaining = EventLog::list_runs().unwrap();
+    assert_eq!(remaining.len(), 2);
+    // The two newest (run-4, run-3) survive
+    assert!(remaining.contains(&"run-4".to_string()));
+    assert!(remaining.contains(&"run-3".to_string()));
+}
+
+// Minimal mtime setter without adding a dep: use utimensat via std is not
+// available, so shell out to `touch -d` is overkill; instead rely on
+// creation order + a tiny sleep. Fallback: set via filetime-like.
+fn filetime_set(path: &std::path::Path, t: std::time::SystemTime) {
+    // Use utimensat through libc.
+    use std::os::unix::ffi::OsStrExt;
+    let secs = t.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let times = [
+        libc::timespec {
+            tv_sec: secs,
+            tv_nsec: 0,
+        },
+        libc::timespec {
+            tv_sec: secs,
+            tv_nsec: 0,
+        },
+    ];
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    unsafe {
+        libc::utimensat(libc::AT_FDCWD, c.as_ptr(), times.as_ptr(), 0);
+    }
+}

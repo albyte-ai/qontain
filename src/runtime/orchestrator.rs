@@ -290,9 +290,17 @@ impl Orchestrator {
                 .await;
         }
 
-        let (addr, bound) = broker
-            .bind(std::net::SocketAddr::from(([0, 0, 0, 0], 0)))
-            .await?;
+        // Broker bind address. Defaults to all interfaces because the native
+        // backend reaches the broker from many per-container veth host IPs.
+        // Attribution (unknown source -> 403) is the security control, not
+        // the bind scope; but operators who only use the docker backend can
+        // lock the broker to the docker gateway / loopback via
+        // QONTAIN_BROKER_BIND (e.g. "127.0.0.1" or the docker0 gateway IP).
+        let bind_ip: std::net::IpAddr = std::env::var("QONTAIN_BROKER_BIND")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| std::net::IpAddr::from([0, 0, 0, 0]));
+        let (addr, bound) = broker.bind(std::net::SocketAddr::new(bind_ip, 0)).await?;
         tokio::spawn(async move {
             if let Err(e) = bound.serve().await {
                 tracing::error!(error = %e, "Egress broker exited");
