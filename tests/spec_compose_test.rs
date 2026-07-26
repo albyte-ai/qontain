@@ -404,3 +404,22 @@ wires:
     let spec = ComposeSpec::parse(yaml).unwrap();
     assert!(spec.wires[0].schema.is_none());
 }
+
+#[test]
+fn replicas_greater_than_one_is_rejected() {
+    let yaml = r#"
+agents:
+  worker:
+    image: worker:latest
+    replicas: 3
+"#;
+    let err = ComposeSpec::parse(yaml).unwrap_err().to_string();
+    assert!(err.contains("replicas"), "unexpected error: {err}");
+    assert!(err.contains("not yet supported"), "unexpected error: {err}");
+}
+
+#[test]
+fn replicas_one_or_absent_is_accepted() {
+    assert!(ComposeSpec::parse("agents:\n  a:\n    image: a:latest\n    replicas: 1\n").is_ok());
+    assert!(ComposeSpec::parse("agents:\n  a:\n    image: a:latest\n").is_ok());
+}

@@ -2,12 +2,18 @@ use crate::spec::{Budget, BudgetAction, BudgetViolation, UsageTracker};
 use crate::state::StateStore;
 use crate::state::usage::UsageStore;
 use anyhow::Result;
+use std::collections::HashSet;
+use std::sync::Mutex;
 use std::time::Duration;
 
 pub struct BudgetMonitor {
     state: StateStore,
     usage: UsageStore,
     check_interval: Duration,
+    /// Agents already SIGSTOP'd for on_exceed=pause. Tracked so we don't
+    /// re-signal a stopped process every tick (which spun the monitor
+    /// forever once all agents were paused).
+    paused: Mutex<HashSet<String>>,
 }
 
 impl BudgetMonitor {
@@ -16,6 +22,7 @@ impl BudgetMonitor {
             state,
             usage: UsageStore::new()?,
             check_interval: Duration::from_secs(10),
+            paused: Mutex::new(HashSet::new()),
         })
     }
 
@@ -24,6 +31,7 @@ impl BudgetMonitor {
             state,
             usage: UsageStore::new().expect("usage store"),
             check_interval: interval,
+            paused: Mutex::new(HashSet::new()),
         }
     }
 
@@ -33,6 +41,7 @@ impl BudgetMonitor {
             state,
             usage,
             check_interval: interval,
+            paused: Mutex::new(HashSet::new()),
         }
     }
 
@@ -52,6 +61,12 @@ impl BudgetMonitor {
                     continue;
                 };
                 if !self.state.is_agent_alive(agent.pid) {
+                    continue;
+                }
+                // A paused agent is alive but permanently stopped (usage is
+                // monotonic); don't count it toward "still working" or the
+                // monitor would spin forever once every agent is paused.
+                if self.paused.lock().unwrap().contains(agent_id) {
                     continue;
                 }
                 any_alive = true;
@@ -88,14 +103,32 @@ impl BudgetMonitor {
         violation: &BudgetViolation,
         action: &BudgetAction,
     ) {
+        // NEVER signal pid <= 0. kill(0, sig) / kill(-1, sig) target the
+        // caller's whole process group (or every process) — an agent with
+        // no host pid (e.g. docker, pid 0) must never be able to make the
+        // monitor signal itself/the supervisor. Externally-managed agents
+        // are enforced by their own manager, not by signals from here.
+        if pid == 0 {
+            tracing::debug!(agent = %agent_id, "Skipping signal-based enforcement for externally-managed agent");
+            return;
+        }
         let nix_pid = nix::unistd::Pid::from_raw(pid as i32);
         match action {
             BudgetAction::Warn => {
                 tracing::warn!(agent = %agent_id, %violation, "Budget exceeded (warn only)");
             }
             BudgetAction::Pause => {
-                tracing::warn!(agent = %agent_id, %violation, "Budget exceeded — pausing agent");
-                let _ = nix::sys::signal::kill(nix_pid, nix::sys::signal::Signal::SIGSTOP);
+                // SIGSTOP once. Budget usage (tokens/cost/duration) is
+                // monotonic, so a paused agent will never come back under
+                // budget on its own — pause is effectively terminal here.
+                // Re-sending SIGSTOP every tick was harmless to the agent
+                // but kept the monitor spinning on an already-stopped
+                // process forever; track paused agents so we stop once.
+                let mut paused = self.paused.lock().unwrap();
+                if paused.insert(agent_id.to_string()) {
+                    tracing::warn!(agent = %agent_id, %violation, "Budget exceeded — pausing agent (SIGSTOP)");
+                    let _ = nix::sys::signal::kill(nix_pid, nix::sys::signal::Signal::SIGSTOP);
+                }
             }
             BudgetAction::Stop => {
                 tracing::warn!(agent = %agent_id, %violation, "Budget exceeded — killing agent");

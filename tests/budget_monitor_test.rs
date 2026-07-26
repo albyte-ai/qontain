@@ -88,21 +88,23 @@ async fn monitor_pauses_agent_when_action_is_pause() {
     register(&store, "pausey", pid);
 
     let monitor = BudgetMonitor::with_interval(store, Duration::from_millis(100));
-    let handle = tokio::spawn(async move {
-        monitor
-            .run(vec![(
-                "pausey".into(),
-                "pausey-agent".into(),
-                duration_budget(BudgetAction::Pause),
-                past_start(),
-            )])
-            .await;
-    });
+    // The monitor must EXIT on its own once the only agent is paused
+    // (paused agents don't count as "still working"). Before the fix it
+    // spun forever re-SIGSTOPing an already-stopped process, so a bounded
+    // timeout here proves the spin-forever bug is gone.
+    let run = tokio::time::timeout(
+        Duration::from_secs(5),
+        monitor.run(vec![(
+            "pausey".into(),
+            "pausey-agent".into(),
+            duration_budget(BudgetAction::Pause),
+            past_start(),
+        )]),
+    )
+    .await;
+    assert!(run.is_ok(), "monitor spun forever on a paused agent");
 
-    // Give the monitor a few ticks to send SIGSTOP
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    // Process should be stopped (state 'T' in /proc/<pid>/stat), not dead
+    // The process was actually stopped (state 'T'), not killed.
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
     let state_field = stat.rsplit(')').next().unwrap().trim().chars().next();
     assert_eq!(
@@ -111,13 +113,37 @@ async fn monitor_pauses_agent_when_action_is_pause() {
         "expected stopped state, stat: {stat}"
     );
 
-    handle.abort();
     // Clean up: SIGKILL works on stopped processes
     let _ = nix::sys::signal::kill(
         nix::unistd::Pid::from_raw(pid as i32),
         nix::sys::signal::Signal::SIGKILL,
     );
     let _ = child.wait();
+}
+
+#[tokio::test]
+async fn monitor_skips_pid_zero_agents_without_signaling() {
+    // Docker-managed agents have pid 0. kill(0, sig) would signal the
+    // monitor's own process group — the monitor must never do that. With a
+    // pid-0 agent as the only entry, is_agent_alive(0)=false so it's skipped
+    // and the monitor exits promptly, never calling kill.
+    let (store, _dir) = test_store();
+    register(&store, "dockerish", 0);
+
+    let monitor = BudgetMonitor::with_interval(store, Duration::from_millis(50));
+    let run = tokio::time::timeout(
+        Duration::from_secs(3),
+        monitor.run(vec![(
+            "dockerish".into(),
+            "dockerish-agent".into(),
+            duration_budget(BudgetAction::Stop),
+            past_start(),
+        )]),
+    )
+    .await;
+    // If kill(0, SIGKILL) had fired, this test process would be dead; the
+    // fact that we return cleanly is itself the assertion.
+    assert!(run.is_ok(), "monitor did not exit for a pid-0 agent");
 }
 
 #[tokio::test]

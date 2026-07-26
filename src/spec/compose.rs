@@ -110,6 +110,20 @@ impl ComposeSpec {
             if service.image.is_none() && service.build.is_none() {
                 anyhow::bail!("Agent '{}' must specify either 'image' or 'build'", name);
             }
+            // `replicas` is accepted in the schema but not yet implemented
+            // (multi-replica needs per-replica names, ports, and networks).
+            // Reject >1 loudly rather than silently starting a single agent
+            // and misleading the operator into thinking N are running.
+            if let Some(replicas) = service.replicas
+                && replicas > 1
+            {
+                anyhow::bail!(
+                    "Agent '{}' sets replicas={} but multi-replica is not yet supported; \
+                     use separate agents instead",
+                    name,
+                    replicas
+                );
+            }
             for dep in &service.depends_on {
                 if !self.agents.contains_key(dep) {
                     anyhow::bail!("Agent '{}' depends on '{}' which is not defined", name, dep);
