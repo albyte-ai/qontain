@@ -48,6 +48,18 @@ pub struct AgentPolicy {
 /// without bound. Replay of a truncated body degrades gracefully.
 const MAX_RECORDED_BODY: usize = 256 * 1024;
 
+/// Default inbound request-body ceiling (32 MB) — large enough for vision
+/// and long-context LLM requests, bounded so one request can't exhaust
+/// memory. Override with QONTAIN_MAX_REQUEST_BYTES.
+const DEFAULT_MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
+
+fn max_request_bytes() -> usize {
+    std::env::var("QONTAIN_MAX_REQUEST_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_MAX_REQUEST_BYTES)
+}
+
 /// Bytes of the response tail retained for usage extraction. SSE streams
 /// emit their `message_delta`/usage event at the very end, so the last few
 /// KB are enough to recover token counts without buffering the whole body.
@@ -243,6 +255,13 @@ impl EgressBroker {
             .route("/egress/{host}/{*path}", axum::routing::any(handle_egress))
             .route("/channels/{channel}", axum::routing::post(handle_channel))
             .route("/tools/{tool}", axum::routing::post(handle_tool))
+            // Raise the inbound body limit well past axum's 2 MB default:
+            // LLM requests with images (vision) or large context routinely
+            // exceed 2 MB and would otherwise be rejected with 413 before
+            // ever reaching allowlist/budget/forwarding. The ceiling is
+            // still bounded (configurable via QONTAIN_MAX_REQUEST_BYTES) so
+            // a single request can't exhaust memory.
+            .layer(axum::extract::DefaultBodyLimit::max(max_request_bytes()))
             .with_state(state)
             .into_make_service_with_connect_info::<SocketAddr>();
 
