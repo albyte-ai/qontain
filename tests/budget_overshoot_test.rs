@@ -70,20 +70,27 @@ async fn measure_token_budget_overshoot_under_burst() {
         let u = url.clone();
         handles.push(tokio::spawn(async move {
             let c = reqwest::Client::new();
-            c.post(&u)
-                .body("{}")
-                .send()
-                .await
-                .map(|r| r.status().as_u16())
+            match c.post(&u).body("{}").send().await {
+                Ok(r) => {
+                    let status = r.status().as_u16();
+                    // Drain the body fully so the broker's streaming meter
+                    // task completes (metering happens after stream end).
+                    let _ = r.bytes().await;
+                    status
+                }
+                Err(_) => 0,
+            }
         }));
     }
     let mut ok = 0;
     for h in handles {
-        if let Ok(Ok(200)) = h.await {
+        if let Ok(200) = h.await {
             ok += 1;
         }
     }
 
+    // Metering is async (spawned after the stream drains); give it a beat.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let final_tokens = UsageStore::with_path(usage_path)
         .unwrap()
         .get("greedy")
@@ -153,7 +160,12 @@ async fn reservations_release_so_serial_requests_within_budget_succeed() {
             .send()
             .await
             .unwrap();
-        if r.status() == 200 {
+        let status = r.status();
+        // Drain the stream so the meter task records + releases the
+        // reservation before the next request's admission check.
+        let _ = r.bytes().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        if status == 200 {
             ok += 1;
         }
     }

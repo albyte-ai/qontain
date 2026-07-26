@@ -34,8 +34,9 @@ bollard = "0.18"
 tonic = "0.12"
 prost = "0.13"
 hyper = { version = "1", features = ["full"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 axum = "0.8"
+futures-util = "0.3"
 qontain-krun = { path = "crates/qontain-krun", optional = true }
 qontain-docker = { path = "crates/qontain-docker", optional = true }
 qontain-native = { path = "crates/qontain-native", optional = true }
@@ -53,6 +54,7 @@ qontain-native = { path = "crates/qontain-native" }
 serde_json = "1"
 tempfile = "3"
 tracing-subscriber = "0.3"
+futures-util = "0.3"
 
 [build-dependencies]
 tonic-build = "0.12"

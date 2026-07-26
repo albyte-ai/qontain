@@ -48,6 +48,11 @@ pub struct AgentPolicy {
 /// without bound. Replay of a truncated body degrades gracefully.
 const MAX_RECORDED_BODY: usize = 256 * 1024;
 
+/// Bytes of the response tail retained for usage extraction. SSE streams
+/// emit their `message_delta`/usage event at the very end, so the last few
+/// KB are enough to recover token counts without buffering the whole body.
+const METER_TAIL: usize = 64 * 1024;
+
 fn recorded_body_for_log(body: &[u8]) -> String {
     let slice = if body.len() > MAX_RECORDED_BODY {
         &body[..MAX_RECORDED_BODY]
@@ -446,73 +451,110 @@ async fn handle_egress(
 
     let status = response.status();
     let response_headers = response.headers().clone();
-    let response_body = match response.bytes().await {
-        Ok(b) => b,
-        Err(e) => {
-            tracing::error!(agent = %agent, error = %e, "Failed to read upstream body");
-            if has_budget {
-                state.usage.release_egress(&agent, est_tokens, est_cost);
-            }
-            return deny(StatusCode::BAD_GATEWAY, "failed to read upstream response");
-        }
-    };
 
-    // --- 5. Meter: parse token usage out of the response ---
-    let metered = metering::extract_usage(&response_body).or_else(|| {
-        std::str::from_utf8(&response_body)
-            .ok()
-            .and_then(metering::extract_usage_from_sse)
+    // --- 5 & 6. Stream the response to the agent while metering from a tap.
+    // Buffering the whole body (response.bytes().await) broke SSE token
+    // streaming — the agent got nothing until the full response completed
+    // (measured ~900ms for a 3-chunk stream). Now chunks are relayed as
+    // they arrive; we keep a bounded HEAD buffer (for the flight recorder /
+    // replay) and a rolling TAIL buffer (for usage extraction — SSE emits
+    // its usage event last), then meter when the stream ends.
+    use futures_util::StreamExt;
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(16);
+    let meter_state = state.clone();
+    let meter_agent = agent.clone();
+    let meter_host = host.clone();
+    let meter_path = path.clone();
+
+    tokio::spawn(async move {
+        let mut upstream = response.bytes_stream();
+        let mut head: Vec<u8> = Vec::new();
+        let mut tail: std::collections::VecDeque<u8> = std::collections::VecDeque::new();
+        let mut total_in: u64 = 0;
+        let mut client_gone = false;
+
+        while let Some(chunk) = upstream.next().await {
+            match chunk {
+                Ok(bytes) => {
+                    total_in += bytes.len() as u64;
+                    // HEAD: first MAX_RECORDED_BODY bytes for replay.
+                    if head.len() < MAX_RECORDED_BODY {
+                        let take = (MAX_RECORDED_BODY - head.len()).min(bytes.len());
+                        head.extend_from_slice(&bytes[..take]);
+                    }
+                    // TAIL: last METER_TAIL bytes for usage extraction.
+                    tail.extend(bytes.iter().copied());
+                    while tail.len() > METER_TAIL {
+                        tail.pop_front();
+                    }
+                    // Forward to the agent. If the agent disconnected, keep
+                    // draining upstream so metering reflects real spend.
+                    if !client_gone && tx.send(Ok(bytes)).await.is_err() {
+                        client_gone = true;
+                    }
+                }
+                Err(e) => {
+                    tracing::error!(agent = %meter_agent, error = %e, "Upstream stream error");
+                    let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
+                    break;
+                }
+            }
+        }
+        drop(tx); // close the client stream
+
+        // Meter: try the head as a whole JSON body first, else the tail as SSE.
+        let metered = metering::extract_usage(&head).or_else(|| {
+            let tail_bytes: Vec<u8> = tail.iter().copied().collect();
+            std::str::from_utf8(&tail_bytes)
+                .ok()
+                .and_then(metering::extract_usage_from_sse)
+        });
+        let (prompt, completion, cost) = metered
+            .map(|m| (m.prompt_tokens, m.completion_tokens, m.cost_usd))
+            .unwrap_or((0, 0, 0.0));
+
+        if let Err(e) =
+            meter_state
+                .usage
+                .record(&meter_agent, prompt, completion, cost, total_in, bytes_out)
+        {
+            tracing::error!(agent = %meter_agent, error = %e, "Failed to record usage");
+        }
+        if has_budget {
+            meter_state
+                .usage
+                .release_egress(&meter_agent, est_tokens, est_cost);
+        }
+
+        tracing::info!(
+            agent = %meter_agent, host = %meter_host, status = %status,
+            prompt_tokens = prompt, completion_tokens = completion, cost_usd = cost,
+            "Egress request completed"
+        );
+
+        meter_state.log(
+            events::kind::EGRESS,
+            &meter_agent,
+            serde_json::json!({
+                "host": meter_host,
+                "path": meter_path,
+                "status": status.as_u16(),
+                "prompt_tokens": prompt,
+                "completion_tokens": completion,
+                "cost_usd": cost,
+                "bytes_out": bytes_out,
+                "bytes_in": total_in,
+                "response_body": recorded_body_for_log(&head),
+                "response_truncated": total_in as usize > head.len(),
+            }),
+        );
     });
 
-    let (prompt, completion, cost) = metered
-        .map(|m| (m.prompt_tokens, m.completion_tokens, m.cost_usd))
-        .unwrap_or((0, 0, 0.0));
+    let body_stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
 
-    if let Err(e) = state.usage.record(
-        &agent,
-        prompt,
-        completion,
-        cost,
-        response_body.len() as u64,
-        bytes_out,
-    ) {
-        tracing::error!(agent = %agent, error = %e, "Failed to record usage");
-    }
-    // Release the in-flight reservation now that actuals are recorded.
-    if has_budget {
-        state.usage.release_egress(&agent, est_tokens, est_cost);
-    }
-
-    tracing::info!(
-        agent = %agent,
-        %host,
-        status = %status,
-        prompt_tokens = prompt,
-        completion_tokens = completion,
-        cost_usd = cost,
-        "Egress request completed"
-    );
-
-    // --- Flight recorder: the full semantic record of this exchange.
-    // response_body is stored so `qontain compose replay` can re-serve it.
-    state.log(
-        events::kind::EGRESS,
-        &agent,
-        serde_json::json!({
-            "host": host,
-            "path": path,
-            "status": status.as_u16(),
-            "prompt_tokens": prompt,
-            "completion_tokens": completion,
-            "cost_usd": cost,
-            "bytes_out": bytes_out,
-            "bytes_in": response_body.len(),
-            "response_body": recorded_body_for_log(&response_body),
-            "response_truncated": response_body.len() > MAX_RECORDED_BODY,
-        }),
-    );
-
-    // --- 6. Relay the response back to the agent ---
     let mut builder = axum::http::Response::builder().status(status);
     for (name, value) in response_headers.iter() {
         let n = name.as_str().to_ascii_lowercase();
@@ -522,7 +564,7 @@ async fn handle_egress(
         builder = builder.header(name, value);
     }
     builder
-        .body(axum::body::Body::from(response_body))
+        .body(axum::body::Body::from_stream(body_stream))
         .unwrap_or_else(|_| {
             axum::http::Response::builder()
                 .status(StatusCode::INTERNAL_SERVER_ERROR)
