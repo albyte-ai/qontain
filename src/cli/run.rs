@@ -61,6 +61,7 @@ pub async fn execute(args: RunArgs, runtime: &dyn Runtime) -> anyhow::Result<()>
         env: args.env,
         network: args.network,
         detach: args.detach,
+        broker_port: None,
     };
 
     let container_id = runtime.start_agent(&spec, &config).await?;

@@ -10,6 +10,10 @@ pub struct StartConfig {
     pub env: Vec<String>,
     pub network: Option<String>,
     pub detach: bool,
+    /// Host-side egress broker port. When set (native isolation), all agent
+    /// traffic to the broker virtual IP is redirected here, and standard
+    /// LLM SDK base-URL env vars are injected so SDKs route through it.
+    pub broker_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -313,9 +317,15 @@ impl Runtime for ContainerRuntime {
             } else {
                 "stopped"
             };
+
+            // Real numbers from the egress broker's usage store.
+            let usage = crate::state::usage::UsageStore::new()
+                .and_then(|store| store.get(&agent.name))
+                .unwrap_or_default();
+
             return Ok(AgentInspectInfo {
                 id: agent.id,
-                name: agent.name,
+                name: agent.name.clone(),
                 image: agent.image,
                 status: status.to_string(),
                 started_at: agent.started_at,
@@ -329,15 +339,15 @@ impl Runtime for ContainerRuntime {
                     })
                     .collect(),
                 network_stats: NetworkStats {
-                    bytes_in: 0,
-                    bytes_out: 0,
+                    bytes_in: usage.bytes_in,
+                    bytes_out: usage.bytes_out,
                     active_connections: 0,
                 },
                 token_usage: TokenUsage {
-                    total_tokens: 0,
-                    prompt_tokens: 0,
-                    completion_tokens: 0,
-                    total_cost: 0.0,
+                    total_tokens: usage.total_tokens(),
+                    prompt_tokens: usage.prompt_tokens,
+                    completion_tokens: usage.completion_tokens,
+                    total_cost: usage.cost_usd,
                 },
                 recent_tool_calls: vec![],
                 budget: None,
@@ -381,6 +391,12 @@ impl Runtime for ContainerRuntime {
 }
 
 impl ContainerRuntime {
+    /// Raw state record for an agent (includes container IP for broker
+    /// policy registration). None for docker/mock agents not in state.
+    pub fn agent_state(&self, id_or_name: &str) -> Result<Option<crate::state::AgentState>> {
+        self.state.get_agent(id_or_name)
+    }
+
     pub async fn new() -> Result<Self> {
         let state = crate::state::StateStore::new()?;
         let _ = state.cleanup_dead_agents();
@@ -495,6 +511,18 @@ impl ContainerRuntime {
             env.push(format!("{}={}", k, v));
         }
 
+        // Point standard LLM SDKs at the egress broker. The broker URL uses
+        // a fixed virtual IP that per-container iptables DNAT to the host.
+        if config.broker_port.is_some() {
+            let base = format!("http://{}", qontain_native::BROKER_VIRTUAL_IP);
+            env.push(format!(
+                "ANTHROPIC_BASE_URL={}/egress/api.anthropic.com",
+                base
+            ));
+            env.push(format!("OPENAI_BASE_URL={}/egress/api.openai.com/v1", base));
+            env.push(format!("QONTAIN_EGRESS={}/egress", base));
+        }
+
         // Build volumes
         let volumes: Vec<(String, String, bool)> = spec
             .volumes
@@ -523,6 +551,7 @@ impl ContainerRuntime {
             ports,
             volumes,
             allowed_outbound,
+            broker_port: config.broker_port,
         };
 
         let container = qontain_native::NativeContainer::start(&native_config)?;

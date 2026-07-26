@@ -6,11 +6,20 @@ use std::sync::atomic::{AtomicU32, Ordering};
 /// Starts at 1 so the first container gets 10.200.1.0/24.
 static SUBNET_COUNTER: AtomicU32 = AtomicU32::new(1);
 
+/// Fixed virtual address agents use to reach the qontain egress broker.
+/// Link-local (RFC 3927) so it can never collide with a real destination;
+/// same pattern as cloud metadata services. Per-container DNAT rewrites it
+/// to the host-side broker, so it is knowable before the container starts.
+pub const BROKER_VIRTUAL_IP: &str = "169.254.169.253";
+
 pub struct NetworkConfig {
     pub container_name: String,
     pub allowed_ports: Vec<PortForward>,
     pub deny_all_outbound: bool,
     pub allowed_outbound: Vec<String>,
+    /// When set, traffic from this container to BROKER_VIRTUAL_IP is
+    /// DNAT'd to the host-side egress broker at this port.
+    pub broker_port: Option<u16>,
 }
 
 pub struct PortForward {
@@ -107,6 +116,26 @@ impl ContainerNetwork {
             ];
             run_iptables_rule("-A", "filter", "FORWARD", &fwd_args)?;
             iptables_rules.push(("filter".into(), "FORWARD".into(), fwd_args));
+        }
+
+        // Broker redirect: container -> 169.254.169.253:any  ==>  host gateway:broker_port.
+        // DNAT preserves the source address, so the broker can attribute
+        // requests to this container by its IP.
+        if let Some(broker_port) = config.broker_port {
+            let dnat_args = vec![
+                "-s".into(),
+                subnet.clone(),
+                "-d".into(),
+                format!("{}/32", BROKER_VIRTUAL_IP),
+                "-p".into(),
+                "tcp".into(),
+                "-j".into(),
+                "DNAT".into(),
+                "--to-destination".into(),
+                format!("{}:{}", host_ip, broker_port),
+            ];
+            run_iptables_rule("-A", "nat", "PREROUTING", &dnat_args)?;
+            iptables_rules.push(("nat".into(), "PREROUTING".into(), dnat_args));
         }
 
         // Outbound policy

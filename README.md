@@ -178,8 +178,9 @@ qontain init     Create a new Qontainfile
 - [x] CLI structure and spec format
 - [ ] microVM backend (Firecracker/libkrun)
 - [ ] Container backend (OCI/runc fallback)
+- [x] Egress broker: per-agent attribution, hostname allowlist, token metering, budget admission control
 - [ ] Port proxy with traffic logging
-- [ ] Budget enforcement engine
+- [x] Budget enforcement engine (duration via monitor; tokens/cost via egress broker admission control)
 - [ ] Agent-to-agent service discovery
 - [ ] Image registry (push/pull)
 - [ ] Web dashboard

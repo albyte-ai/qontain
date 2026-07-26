@@ -28,6 +28,7 @@ entrypoint: agent.py
         env: vec![],
         network: None,
         detach: true,
+        broker_port: None,
     };
     let id = mock.start_agent(&spec, &config).await.unwrap();
     assert_eq!(id.len(), 36);
@@ -58,6 +59,7 @@ entrypoint: agent.py
         env: vec![],
         network: None,
         detach: true,
+        broker_port: None,
     };
     let id1 = mock.start_agent(&spec, &config).await.unwrap();
     let id2 = mock.start_agent(&spec, &config).await.unwrap();
@@ -449,6 +451,7 @@ entrypoint: a.py
         env: vec![],
         network: None,
         detach: true,
+        broker_port: None,
     };
     let id = mock.start_agent(&spec, &config).await.unwrap();
     assert_eq!(id.len(), 36);

@@ -5,4 +5,5 @@ pub mod network;
 pub mod sandbox;
 pub mod seccomp;
 
+pub use network::BROKER_VIRTUAL_IP;
 pub use sandbox::{NativeContainer, NativeContainerConfig};

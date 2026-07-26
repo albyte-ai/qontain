@@ -23,6 +23,9 @@ pub struct NativeContainerConfig {
     pub ports: Vec<(u16, u16)>,
     pub volumes: Vec<(String, String, bool)>,
     pub allowed_outbound: Vec<String>,
+    /// Host-side egress broker port. When set, container traffic to
+    /// BROKER_VIRTUAL_IP is DNAT'd to the host gateway at this port.
+    pub broker_port: Option<u16>,
 }
 
 pub struct NativeContainer {
@@ -198,6 +201,7 @@ impl NativeContainer {
                 .collect(),
             deny_all_outbound: true,
             allowed_outbound: config.allowed_outbound.clone(),
+            broker_port: config.broker_port,
         })
         .inspect_err(|_| {
             let _ = nix::sys::signal::kill(child1_pid, nix::sys::signal::Signal::SIGKILL);
