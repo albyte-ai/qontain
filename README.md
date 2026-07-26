@@ -170,6 +170,14 @@ qontain compose replay <run-id>
 | **Firewall** | Default-deny network policy. Only declared outbound destinations are allowed. |
 | **Compose** | Multi-agent topologies with dependency ordering and shared networks |
 
+## Environment
+
+| Variable | Effect |
+|----------|--------|
+| `QONTAIN_BROKER_BIND` | IP the egress broker binds (default `0.0.0.0`). Set to `127.0.0.1` or the docker-gateway IP to restrict the broker to local/agent traffic on the docker backend. |
+| `QONTAIN_TOOL_<NAME>` | Host-side HTTP endpoint backing a broker tool (e.g. `QONTAIN_TOOL_WEB_SEARCH=http://127.0.0.1:9201`). |
+| `QONTAIN_MOCK_RUNTIME=1` | Run without a real backend (used by tests). |
+
 ## CLI Reference
 
 ```

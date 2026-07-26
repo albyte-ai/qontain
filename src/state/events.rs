@@ -45,10 +45,59 @@ impl EventLog {
         Ok(dir)
     }
 
+    /// Validate a run id before it is ever used to build a filesystem path.
+    /// A run id maps directly to `events/<run_id>.jsonl`, so without this an
+    /// absolute or `..`-bearing id would let `create`/`read` write or read
+    /// arbitrary files (PathBuf::join replaces the base on an absolute rhs).
+    /// Allow only the shapes qontain itself generates: alphanumerics, '-',
+    /// '_', bounded length.
+    pub fn validate_run_id(run_id: &str) -> Result<()> {
+        if run_id.is_empty() || run_id.len() > 128 {
+            anyhow::bail!("Invalid run id '{}': must be 1-128 characters", run_id);
+        }
+        if !run_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            anyhow::bail!(
+                "Invalid run id '{}': only alphanumerics, '-', and '_' are allowed",
+                run_id
+            );
+        }
+        Ok(())
+    }
+
+    /// Keep at most this many run logs; older ones are pruned on create.
+    /// Prevents ~/.qontain/events from growing without bound (one file per
+    /// `compose up`).
+    const MAX_RETAINED_RUNS: usize = 100;
+
     /// Create (or append to) the log for a run.
     pub fn create(run_id: &str) -> Result<Self> {
+        Self::validate_run_id(run_id)?;
         let path = Self::events_dir()?.join(format!("{}.jsonl", run_id));
-        Self::create_at(run_id, path)
+        let log = Self::create_at(run_id, path)?;
+        // Best-effort retention: prune oldest runs beyond the cap. Never
+        // fail a run because pruning hit an error.
+        let _ = Self::prune_old_runs(Self::MAX_RETAINED_RUNS);
+        Ok(log)
+    }
+
+    /// Delete run logs beyond the newest `keep`, oldest first.
+    pub fn prune_old_runs(keep: usize) -> Result<usize> {
+        let runs = Self::list_runs()?; // newest first
+        if runs.len() <= keep {
+            return Ok(0);
+        }
+        let dir = Self::events_dir()?;
+        let mut removed = 0;
+        for run in runs.into_iter().skip(keep) {
+            let path = dir.join(format!("{}.jsonl", run));
+            if fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     pub fn create_at(run_id: &str, path: PathBuf) -> Result<Self> {
@@ -88,6 +137,7 @@ impl EventLog {
 
     /// Read all events for a run. Truncated/corrupt lines are skipped.
     pub fn read(run_id: &str) -> Result<Vec<Event>> {
+        Self::validate_run_id(run_id)?;
         let path = Self::events_dir()?.join(format!("{}.jsonl", run_id));
         Self::read_at(&path)
     }
