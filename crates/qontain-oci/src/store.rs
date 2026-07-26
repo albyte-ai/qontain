@@ -128,7 +128,14 @@ impl ImageStore {
     }
 
     fn layer_cache_path(&self, digest: &str) -> PathBuf {
-        let safe_name = digest.replace(':', "-");
+        // Defense-in-depth: digests are validated at the manifest boundary
+        // (registry::validate_digest), but sanitize path separators here too
+        // so a bad digest can never escape the layers dir. Keep only the
+        // filename component and neutralize any traversal characters.
+        let safe_name: String = digest
+            .replace(':', "-")
+            .replace(['/', '\\'], "_")
+            .replace("..", "__");
         self.base_dir.join("layers").join(safe_name)
     }
 
@@ -166,6 +173,29 @@ mod tests {
 
         let path3 = store.layer_cache_path("sha256:def456");
         assert_ne!(path1, path3);
+    }
+
+    #[test]
+    fn layer_cache_path_never_escapes_base_dir() {
+        // Defense-in-depth: even a hostile digest that slipped past manifest
+        // validation must not produce a path outside <base>/layers.
+        let dir = tempfile::tempdir().unwrap();
+        let store = ImageStore::new(dir.path()).unwrap();
+        let layers = store.base_dir().join("layers");
+
+        for hostile in [
+            "sha256:../../../../tmp/evil",
+            "sha256:../../etc/shadow",
+            "sha256:/etc/passwd",
+            "sha256:a/b/c",
+        ] {
+            let p = store.layer_cache_path(hostile);
+            assert_eq!(
+                p.parent().unwrap(),
+                layers,
+                "digest {hostile:?} escaped to {p:?}"
+            );
+        }
     }
 
     #[test]

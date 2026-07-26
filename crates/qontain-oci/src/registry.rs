@@ -88,8 +88,39 @@ impl Manifest {
         if !self.config.media_type.contains("container.image") {
             bail!("Unexpected config media type: {}", self.config.media_type);
         }
+        // Every digest from a (possibly malicious/MITM'd) registry flows
+        // into a filesystem cache path and a blob URL. Reject anything that
+        // isn't a canonical `sha256:<64 hex>` so it can never path-traverse
+        // (e.g. "sha256:../../etc/x") or inject into the URL.
+        validate_digest(&self.config.digest)?;
+        for layer in &self.layers {
+            validate_digest(&layer.digest)?;
+        }
         Ok(())
     }
+}
+
+/// Enforce the canonical OCI digest form `sha256:<64 lowercase hex>`.
+/// This is the single boundary where untrusted digests are sanitized
+/// before use as paths or URLs.
+pub fn validate_digest(digest: &str) -> Result<()> {
+    let Some(hex) = digest.strip_prefix("sha256:") else {
+        bail!("Invalid digest (expected 'sha256:' prefix): {}", digest);
+    };
+    // Canonical OCI digests are lowercase hex; enforce it so the character
+    // set is exactly [0-9a-f] (no path separators, no traversal, no case
+    // ambiguity that could collide cache paths on case-insensitive FSes).
+    if hex.len() != 64
+        || !hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase() && b.is_ascii_hexdigit())
+    {
+        bail!(
+            "Invalid digest (expected 64 lowercase hex chars): {}",
+            digest
+        );
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -270,5 +301,51 @@ mod tests {
         let img = ImageReference::parse("python:3.12").unwrap();
         assert!(img.auth_url().contains("library/python"));
         assert!(img.auth_url().contains("scope=repository"));
+    }
+
+    #[test]
+    fn validate_digest_accepts_canonical_sha256() {
+        let ok = format!("sha256:{}", "a".repeat(64));
+        assert!(validate_digest(&ok).is_ok());
+        assert!(validate_digest(&format!("sha256:{}", "0123456789abcdef".repeat(4))).is_ok());
+    }
+
+    #[test]
+    fn validate_digest_rejects_traversal_and_malformed() {
+        // The attack: a digest that path-traverses when used as a cache path.
+        assert!(validate_digest("sha256:../../../../tmp/evil").is_err());
+        assert!(validate_digest("sha256:../../etc/shadow").is_err());
+        // Wrong prefix, wrong length, non-hex, uppercase, empty.
+        assert!(validate_digest("md5:abc").is_err());
+        assert!(validate_digest(&format!("sha256:{}", "a".repeat(63))).is_err());
+        assert!(validate_digest(&format!("sha256:{}", "a".repeat(65))).is_err());
+        assert!(validate_digest("sha256:XYZ").is_err());
+        assert!(validate_digest(&format!("sha256:{}", "A".repeat(64))).is_err());
+        assert!(validate_digest("").is_err());
+        assert!(validate_digest("sha256:").is_err());
+    }
+
+    fn blob(digest: &str) -> BlobRef {
+        BlobRef {
+            media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into(),
+            digest: digest.into(),
+            size: 1,
+        }
+    }
+
+    #[test]
+    fn manifest_validate_rejects_traversal_digest_in_layer() {
+        let good = format!("sha256:{}", "a".repeat(64));
+        let m = Manifest {
+            schema_version: 2,
+            config: BlobRef {
+                media_type: "application/vnd.oci.image.config.v1+json container.image".into(),
+                digest: good.clone(),
+                size: 1,
+            },
+            layers: vec![blob(&good), blob("sha256:../../../tmp/pwn")],
+        };
+        let err = m.validate().unwrap_err().to_string();
+        assert!(err.contains("Invalid digest"), "unexpected: {err}");
     }
 }
