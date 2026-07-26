@@ -1,10 +1,12 @@
 use crate::spec::{Budget, BudgetAction, BudgetViolation, UsageTracker};
 use crate::state::StateStore;
+use crate::state::usage::UsageStore;
 use anyhow::Result;
 use std::time::Duration;
 
 pub struct BudgetMonitor {
     state: StateStore,
+    usage: UsageStore,
     check_interval: Duration,
 }
 
@@ -12,6 +14,7 @@ impl BudgetMonitor {
     pub fn new(state: StateStore) -> Result<Self> {
         Ok(Self {
             state,
+            usage: UsageStore::new()?,
             check_interval: Duration::from_secs(10),
         })
     }
@@ -19,21 +22,32 @@ impl BudgetMonitor {
     pub fn with_interval(state: StateStore, interval: Duration) -> Self {
         Self {
             state,
+            usage: UsageStore::new().expect("usage store"),
+            check_interval: interval,
+        }
+    }
+
+    /// Construct with an explicit usage store (tests / custom setups).
+    pub fn with_usage(state: StateStore, usage: UsageStore, interval: Duration) -> Self {
+        Self {
+            state,
+            usage,
             check_interval: interval,
         }
     }
 
     /// Watch the given agents until every one of them has exited.
-    /// Enforces `max_duration_secs` (the only budget dimension observable
-    /// from outside the agent today) honoring the budget's `on_exceed`
-    /// action: Stop -> SIGKILL, Pause -> SIGSTOP, Warn -> log only.
-    pub async fn run(&self, budgets: Vec<(String, Budget, u64)>) {
+    /// Enforces all budget dimensions: token/cost/tool-call usage is loaded
+    /// from the shared UsageStore (populated by the broker), and duration
+    /// from the recorded start time. Honors `on_exceed`: Stop -> SIGKILL,
+    /// Pause -> SIGSTOP, Warn -> log only.
+    pub async fn run(&self, budgets: Vec<(String, String, Budget, u64)>) {
         loop {
             tokio::time::sleep(self.check_interval).await;
 
             let mut any_alive = false;
 
-            for (agent_id, budget, started_at) in &budgets {
+            for (agent_id, agent_name, budget, started_at) in &budgets {
                 let Ok(Some(agent)) = self.state.get_agent(agent_id) else {
                     continue;
                 };
@@ -42,9 +56,17 @@ impl BudgetMonitor {
                 }
                 any_alive = true;
 
+                // Load real usage (broker-populated) so token/cost/tool
+                // budgets are actually enforced, not just duration. An
+                // all-zero tracker here only ever tripped max_duration_secs.
+                // Usage is keyed by agent NAME (what the broker records
+                // under), distinct from the agent id used for signaling.
+                let recorded = self.usage.get(agent_name).unwrap_or_default();
                 let tracker = UsageTracker {
+                    tokens_used: recorded.total_tokens(),
+                    cost_usd: recorded.cost_usd,
+                    tool_calls: recorded.tool_calls,
                     started_at: Some(*started_at),
-                    ..Default::default()
                 };
 
                 if let Some(violation) = tracker.check_budget(budget) {
