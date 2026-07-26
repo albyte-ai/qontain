@@ -208,3 +208,12 @@ fn memory_bytes_conversion() {
     let memory_bytes: u64 = (memory_mb as u64) * 1024 * 1024;
     assert_eq!(memory_bytes, 2147483648);
 }
+
+#[test]
+fn cleanup_orphaned_veth_is_safe_noop_when_absent() {
+    // No qvh-<name> link exists for this random name -> returns false,
+    // never errors. (Creating a real veth needs CAP_NET_ADMIN; the
+    // absent-link path is what runs during reconcile on a clean host.)
+    let removed = qontain_native::cleanup_orphaned_veth("nonexistent-agent-xyz");
+    assert!(!removed);
+}

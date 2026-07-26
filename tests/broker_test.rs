@@ -281,3 +281,71 @@ fn subdomain_matching_respects_dot_boundary() {
     assert!(allowed("api.anthropic.com"));
     assert!(!allowed("evil-anthropic.com"));
 }
+
+#[tokio::test]
+async fn huge_response_body_is_truncated_in_recorder_but_relayed_whole() {
+    use qontain::state::events::EventLog;
+    let dir = tempfile::tempdir().unwrap();
+    let events_path = dir.path().join("run-big.jsonl");
+
+    // Upstream returns a 1 MB body (> 256 KB recorder cap).
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let app = axum::Router::new().route(
+            "/big",
+            axum::routing::post(|| async { "x".repeat(1024 * 1024) }),
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let usage = UsageStore::with_path(dir.path().join("usage.json")).unwrap();
+    let broker = EgressBroker::new_insecure_for_tests(usage);
+    let log = std::sync::Arc::new(EventLog::create_at("run-big", events_path.clone()).unwrap());
+    broker.attach_event_log(log).await;
+    broker
+        .register(AgentPolicy {
+            agent_name: "a".into(),
+            source_ips: vec!["127.0.0.1".into()],
+            allowed_hosts: vec![format!("127.0.0.1:{}", up.port())],
+            budget: None,
+            tools_allowed: vec![],
+        })
+        .await;
+    let (addr, bound) = broker
+        .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = bound.serve().await;
+    });
+
+    let resp = reqwest::Client::new()
+        .post(format!(
+            "http://{}/egress/127.0.0.1:{}/big",
+            addr,
+            up.port()
+        ))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    // Agent still gets the FULL 1 MB body.
+    assert_eq!(resp.text().await.unwrap().len(), 1024 * 1024);
+
+    // But the recorder stored at most the cap.
+    let events = EventLog::read_at(&events_path).unwrap();
+    let egress = events.iter().find(|e| e.kind == "egress").unwrap();
+    let stored = egress
+        .detail
+        .get("response_body")
+        .unwrap()
+        .as_str()
+        .unwrap();
+    assert!(
+        stored.len() <= 256 * 1024,
+        "recorded body not truncated: {}",
+        stored.len()
+    );
+    assert_eq!(egress.detail.get("response_truncated").unwrap(), true);
+}

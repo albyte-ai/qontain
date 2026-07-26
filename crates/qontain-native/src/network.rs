@@ -317,6 +317,28 @@ impl Drop for ContainerNetwork {
     }
 }
 
+/// Best-effort teardown of a container's host-side veth by name, for
+/// reconciling leaks left by a crashed/SIGKILL'd run (where `Drop` never
+/// ran). Deleting the host veth removes both ends of the pair. iptables
+/// rules for the subnet are the caller's concern (see `flush_subnet_rules`).
+/// Returns true if a veth was actually removed.
+pub fn cleanup_orphaned_veth(container_name: &str) -> bool {
+    let veth = veth_host_name(container_name);
+    // Only attempt deletion if the link exists, so a clean host stays quiet.
+    let exists = Command::new("ip")
+        .args(["link", "show", &veth])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if exists {
+        let _ = run_cmd("ip", &["link", "del", &veth]);
+        tracing::info!(veth = %veth, "Removed orphaned veth during reconcile");
+        true
+    } else {
+        false
+    }
+}
+
 /// Generate a deterministic, IFNAMSIZ-safe (<=15 chars) host-side veth name.
 fn veth_host_name(container_name: &str) -> String {
     // "qvh-" (4) + up to 11 chars from name = max 15
