@@ -216,3 +216,131 @@ fn events_list_run_roundtrip_via_eventlog_create() {
     let events = qontain::state::events::EventLog::read("run-home").unwrap();
     assert_eq!(events.len(), 1);
 }
+
+#[test]
+fn compose_supervise_exits_when_no_agents_alive_and_cleans_state() {
+    // In mock mode no agents actually run, so the supervisor's liveness
+    // poll finds nothing alive and it exits on its own — covering the
+    // supervise loop, state write, and cleanup path end-to-end.
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("compose.yaml"),
+        "agents:\n  solo:\n    image: solo:latest\n",
+    )
+    .unwrap();
+
+    let output = qontain_bin()
+        .env("HOME", home.path())
+        .env("QONTAIN_MOCK_RUNTIME", "1")
+        .args(["compose", "supervise", "--file", "compose.yaml"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("Supervisor running"));
+    assert!(stdout.contains("All agents have exited; supervisor exiting"));
+
+    // Supervisor state was cleaned up on exit
+    let sup_dir = home.path().join(".qontain").join("supervisors");
+    let remaining = std::fs::read_dir(&sup_dir).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(remaining, 0);
+}
+
+#[test]
+fn compose_down_without_supervisor_still_works() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("compose.yaml"),
+        "agents:\n  solo:\n    image: solo:latest\n",
+    )
+    .unwrap();
+
+    let output = qontain_bin()
+        .env("HOME", home.path())
+        .env("QONTAIN_MOCK_RUNTIME", "1")
+        .args(["compose", "down", "--file", "compose.yaml"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("All agents stopped"));
+}
+
+#[test]
+fn compose_up_detach_spawns_supervisor_end_to_end() {
+    // Force the supervisor spawn path in mock mode. The supervisor child
+    // starts, writes its state file, finds no live agents (mock), exits,
+    // and removes the state file. We watch that full lifecycle.
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("compose.yaml"),
+        "agents:\n  solo:\n    image: solo:latest\n",
+    )
+    .unwrap();
+
+    let output = qontain_bin()
+        .env("HOME", home.path())
+        .env("QONTAIN_MOCK_RUNTIME", "1")
+        .env("QONTAIN_FORCE_SUPERVISOR", "1")
+        .args(["compose", "up", "--detach", "--file", "compose.yaml"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("Supervisor started in background (pid"));
+    assert!(stdout.contains("All agents started in background"));
+
+    // The supervisor writes its log under this HOME
+    let log_dir = home.path().join(".qontain").join("logs");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut saw_log = false;
+    while std::time::Instant::now() < deadline {
+        if let Ok(entries) = std::fs::read_dir(&log_dir) {
+            for entry in entries.flatten() {
+                let content = std::fs::read_to_string(entry.path()).unwrap_or_default();
+                if content.contains("Supervisor running") {
+                    saw_log = true;
+                    break;
+                }
+            }
+        }
+        if saw_log {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert!(saw_log, "supervisor log never appeared");
+
+    // Eventually the supervisor exits (no live agents in mock mode) and
+    // cleans up its state file.
+    let sup_dir = home.path().join(".qontain").join("supervisors");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let remaining = std::fs::read_dir(&sup_dir).map(|d| d.count()).unwrap_or(0);
+        if remaining == 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "supervisor state file never cleaned up"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+}
