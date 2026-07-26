@@ -1,0 +1,172 @@
+use qontain::runtime::budget_monitor::BudgetMonitor;
+use qontain::spec::{Budget, BudgetAction};
+use qontain::state::{AgentState, StateStore};
+use std::time::Duration;
+
+fn test_store() -> (StateStore, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = StateStore::with_path(dir.path().join("state.json")).unwrap();
+    (store, dir)
+}
+
+fn spawn_sleeper() -> std::process::Child {
+    std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("failed to spawn sleep")
+}
+
+fn register(store: &StateStore, id: &str, pid: u32) {
+    store
+        .register_agent(AgentState {
+            id: id.into(),
+            name: format!("{id}-agent"),
+            image: "img".into(),
+            pid,
+            ports: vec![],
+            started_at: "0".into(),
+            isolation: "native".into(),
+            cgroup_path: None,
+            container_ip: None,
+        })
+        .unwrap();
+}
+
+fn duration_budget(action: BudgetAction) -> Budget {
+    Budget {
+        max_tokens: None,
+        max_cost_usd: None,
+        max_duration_secs: Some(1),
+        max_tool_calls: None,
+        on_exceed: action,
+    }
+}
+
+fn past_start() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        - 100
+}
+
+#[tokio::test]
+async fn monitor_kills_agent_on_duration_exceeded() {
+    let (store, _dir) = test_store();
+    let mut child = spawn_sleeper();
+    let pid = child.id();
+    register(&store, "over-budget", pid);
+
+    let monitor = BudgetMonitor::with_interval(store, Duration::from_millis(100));
+    // Budget already exceeded (started 100s ago, limit 1s) -> kill on first tick.
+    // Agent is removed from state, so the monitor sees no alive agents and returns.
+    monitor
+        .run(vec![(
+            "over-budget".into(),
+            duration_budget(BudgetAction::Stop),
+            past_start(),
+        )])
+        .await;
+
+    // Reap and verify the child was killed by SIGKILL
+    let status = child.wait().unwrap();
+    assert!(!status.success());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+    }
+}
+
+#[tokio::test]
+async fn monitor_pauses_agent_when_action_is_pause() {
+    let (store, _dir) = test_store();
+    let mut child = spawn_sleeper();
+    let pid = child.id();
+    register(&store, "pausey", pid);
+
+    let monitor = BudgetMonitor::with_interval(store, Duration::from_millis(100));
+    let handle = tokio::spawn(async move {
+        monitor
+            .run(vec![(
+                "pausey".into(),
+                duration_budget(BudgetAction::Pause),
+                past_start(),
+            )])
+            .await;
+    });
+
+    // Give the monitor a few ticks to send SIGSTOP
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // Process should be stopped (state 'T' in /proc/<pid>/stat), not dead
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let state_field = stat.rsplit(')').next().unwrap().trim().chars().next();
+    assert_eq!(
+        state_field,
+        Some('T'),
+        "expected stopped state, stat: {stat}"
+    );
+
+    handle.abort();
+    // Clean up: SIGKILL works on stopped processes
+    let _ = nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(pid as i32),
+        nix::sys::signal::Signal::SIGKILL,
+    );
+    let _ = child.wait();
+}
+
+#[tokio::test]
+async fn monitor_exits_when_no_agents_alive() {
+    let (store, _dir) = test_store();
+    register(&store, "ghost", 99999999); // dead pid
+
+    let monitor = BudgetMonitor::with_interval(store, Duration::from_millis(50));
+    // Must return promptly instead of looping forever
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        monitor.run(vec![(
+            "ghost".into(),
+            duration_budget(BudgetAction::Stop),
+            past_start(),
+        )]),
+    )
+    .await;
+    assert!(result.is_ok(), "monitor did not exit after agents died");
+}
+
+#[tokio::test]
+async fn monitor_leaves_agent_alone_when_under_budget() {
+    let (store, _dir) = test_store();
+    let mut child = spawn_sleeper();
+    let pid = child.id();
+    register(&store, "healthy", pid);
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let generous = Budget {
+        max_tokens: None,
+        max_cost_usd: None,
+        max_duration_secs: Some(3600),
+        max_tool_calls: None,
+        on_exceed: BudgetAction::Stop,
+    };
+
+    let monitor = BudgetMonitor::with_interval(store, Duration::from_millis(50));
+    let handle = tokio::spawn(async move {
+        monitor.run(vec![("healthy".into(), generous, now)]).await;
+    });
+
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    // Still alive
+    assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
+
+    handle.abort();
+    let _ = child.kill();
+    let _ = child.wait();
+}

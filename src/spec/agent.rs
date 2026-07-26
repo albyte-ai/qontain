@@ -157,6 +157,10 @@ pub struct HealthCheck {
     pub interval_secs: u64,
     #[serde(default = "default_timeout")]
     pub timeout_secs: u64,
+    /// Total time to wait for the agent to become healthy at startup before
+    /// failing the start (used by `compose up` to gate dependents).
+    #[serde(default = "default_start_period")]
+    pub start_period_secs: u64,
 }
 
 fn default_interval() -> u64 {
@@ -165,6 +169,10 @@ fn default_interval() -> u64 {
 
 fn default_timeout() -> u64 {
     5
+}
+
+fn default_start_period() -> u64 {
+    60
 }
 
 const MAX_AGENT_NAME_LEN: usize = 63;

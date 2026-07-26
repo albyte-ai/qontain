@@ -1,4 +1,5 @@
 use super::Budget;
+use super::agent::HealthCheck;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -35,6 +36,13 @@ pub struct AgentService {
     pub budget: Option<Budget>,
     #[serde(default)]
     pub replicas: Option<u32>,
+    /// Command to run inside the agent container.
+    #[serde(default)]
+    pub entrypoint: Option<String>,
+    /// Readiness probe. When set, `compose up` waits for this endpoint to
+    /// become healthy before starting agents that depend on this one.
+    #[serde(default)]
+    pub healthcheck: Option<HealthCheck>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

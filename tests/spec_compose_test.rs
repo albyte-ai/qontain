@@ -266,3 +266,36 @@ agents:
     let err = ComposeSpec::parse(yaml).unwrap_err();
     assert!(err.to_string().contains("Invalid container port"));
 }
+
+#[test]
+fn compose_parses_entrypoint_and_healthcheck() {
+    let yaml = r#"
+agents:
+  api:
+    image: api:latest
+    entrypoint: /run.sh
+    healthcheck:
+      endpoint: http://localhost:8080/health
+"#;
+    let spec = ComposeSpec::parse(yaml).unwrap();
+    let api = &spec.agents["api"];
+    assert_eq!(api.entrypoint.as_deref(), Some("/run.sh"));
+    let hc = api.healthcheck.as_ref().unwrap();
+    assert_eq!(hc.endpoint, "http://localhost:8080/health");
+    // Defaults fill in
+    assert_eq!(hc.interval_secs, 30);
+    assert_eq!(hc.timeout_secs, 5);
+    assert_eq!(hc.start_period_secs, 60);
+}
+
+#[test]
+fn compose_entrypoint_and_healthcheck_default_to_none() {
+    let yaml = r#"
+agents:
+  plain:
+    image: plain:latest
+"#;
+    let spec = ComposeSpec::parse(yaml).unwrap();
+    assert!(spec.agents["plain"].entrypoint.is_none());
+    assert!(spec.agents["plain"].healthcheck.is_none());
+}
