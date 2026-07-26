@@ -32,6 +32,15 @@ impl ImageReference {
             (rest, "latest".to_string())
         };
 
+        // Every field below is interpolated into live registry URLs
+        // (manifest/blob/auth). Validate against OCI-legal charsets so an
+        // image ref can't inject '..' (path traversal to a different API
+        // path), spaces/'?'/'#' (query/fragment injection), or empty
+        // segments (malformed URLs).
+        validate_registry(&registry)?;
+        validate_repository(&repository)?;
+        validate_tag(&tag)?;
+
         Ok(Self {
             registry,
             repository,
@@ -40,6 +49,8 @@ impl ImageReference {
     }
 
     pub fn manifest_url(&self) -> String {
+        // tag may be a `sha256:...` digest reference; both tags and digests
+        // are valid in the manifests path per the OCI distribution spec.
         format!(
             "https://{}/v2/{}/manifests/{}",
             self.registry, self.repository, self.tag
@@ -59,6 +70,62 @@ impl ImageReference {
             self.repository
         )
     }
+}
+
+/// Registry host: DNS-name plus optional `:port`. No slashes, spaces, or
+/// URL metacharacters (would change the host or inject into the path).
+fn validate_registry(registry: &str) -> Result<()> {
+    if registry.is_empty() || registry.len() > 255 {
+        bail!("Invalid registry host: {:?}", registry);
+    }
+    let ok = registry
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'));
+    if !ok || registry.contains("..") {
+        bail!("Invalid registry host: {:?}", registry);
+    }
+    Ok(())
+}
+
+/// Repository: one or more path segments of [a-z0-9._-] separated by '/'.
+/// Rejects empty segments, '..', uppercase, and URL metacharacters.
+fn validate_repository(repository: &str) -> Result<()> {
+    if repository.is_empty() || repository.len() > 255 {
+        bail!("Invalid repository: {:?}", repository);
+    }
+    let segments: Vec<&str> = repository.split('/').collect();
+    for seg in segments {
+        if seg.is_empty() || seg == ".." || seg == "." {
+            bail!("Invalid repository segment in {:?}", repository);
+        }
+        let ok = seg.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        });
+        if !ok {
+            bail!("Invalid character in repository {:?}", repository);
+        }
+    }
+    Ok(())
+}
+
+/// Tag: OCI tag (`[A-Za-z0-9_][A-Za-z0-9._-]{0,127}`) OR a `sha256:` digest
+/// reference. Rejects empty, spaces, '?', '#', '/', and '..'.
+fn validate_tag(tag: &str) -> Result<()> {
+    if tag.starts_with("sha256:") {
+        return validate_digest(tag);
+    }
+    if tag.is_empty() || tag.len() > 128 {
+        bail!("Invalid tag: {:?}", tag);
+    }
+    let bytes = tag.as_bytes();
+    let first_ok = bytes[0].is_ascii_alphanumeric() || bytes[0] == b'_';
+    let rest_ok = bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
+    if !first_ok || !rest_ok {
+        bail!("Invalid tag: {:?}", tag);
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -301,6 +368,49 @@ mod tests {
         let img = ImageReference::parse("python:3.12").unwrap();
         assert!(img.auth_url().contains("library/python"));
         assert!(img.auth_url().contains("scope=repository"));
+    }
+
+    #[test]
+    fn parse_rejects_url_injection_and_traversal() {
+        // Each of these previously flowed into a live manifest/auth URL.
+        for bad in [
+            "",                       // empty repo -> malformed URL
+            "  ",                     // spaces
+            "x/../../../secret",      // path traversal in repo
+            "app:tag/../../etc",      // traversal via tag
+            "img:latest ?a=b",        // space + query injection in tag
+            "evil.com/repo:tag#frag", // fragment injection in tag
+            "lib/name:",              // empty tag -> .../manifests/
+            "UPPER/Case:Tag",         // uppercase repo not allowed
+            "reg.io/r:t\nHost: x",    // header/newline injection
+        ] {
+            assert!(
+                ImageReference::parse(bad).is_err(),
+                "should reject image ref {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_accepts_legal_refs_including_digest_tag() {
+        for good in [
+            "python:3.12",
+            "nvidia/cuda:12.0",
+            "ghcr.io/owner/repo:v1",
+            "ubuntu",
+            "registry.example.com:5000/team/app:1.2.3",
+        ] {
+            assert!(
+                ImageReference::parse(good).is_ok(),
+                "should accept {good:?}"
+            );
+        }
+        // Digest reference carried in tag position (this parser's form).
+        let by_tag = format!("repo:sha256:{}", "a".repeat(64));
+        assert!(
+            ImageReference::parse(&by_tag).is_ok(),
+            "digest-as-tag should parse"
+        );
     }
 
     #[test]
