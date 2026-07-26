@@ -405,7 +405,13 @@ impl ContainerRuntime {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Docker daemon not available"))?;
 
-        let image = format!("{}:{}", spec.runtime.base, "latest");
+        // Only append a default tag when the image reference doesn't already
+        // carry one (e.g. "python:3.12-slim" or "worker:latest" pass through).
+        let image = if spec.runtime.base.contains(':') {
+            spec.runtime.base.clone()
+        } else {
+            format!("{}:latest", spec.runtime.base)
+        };
 
         let ports: Vec<qontain_docker::PortMapping> = parse_port_args(&config.ports)?;
 
@@ -606,6 +612,77 @@ fn parse_port_args(port_args: &[String]) -> Result<Vec<qontain_docker::PortMappi
         });
     }
     Ok(ports)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn chrono_now_returns_epoch_seconds() {
+        let now = super::chrono_now();
+        let parsed: u64 = now.parse().unwrap();
+        assert!(parsed > 1_700_000_000); // after Nov 2023
+    }
+
+    #[test]
+    fn dirs_for_store_is_under_home() {
+        let path = super::dirs_for_store().unwrap();
+        assert!(path.ends_with(".qontain/images"));
+    }
+
+    #[cfg(feature = "native")]
+    mod native_ports {
+        use super::super::parse_port_args_native;
+
+        #[test]
+        fn parses_valid_mappings() {
+            let ports = parse_port_args_native(&["8080:80".into(), "9000:9000".into()]).unwrap();
+            assert_eq!(ports, vec![(8080, 80), (9000, 9000)]);
+        }
+
+        #[test]
+        fn rejects_missing_colon() {
+            assert!(parse_port_args_native(&["8080".into()]).is_err());
+        }
+
+        #[test]
+        fn rejects_non_numeric_host_port() {
+            assert!(parse_port_args_native(&["abc:80".into()]).is_err());
+        }
+
+        #[test]
+        fn rejects_non_numeric_container_port() {
+            assert!(parse_port_args_native(&["80:xyz".into()]).is_err());
+        }
+
+        #[test]
+        fn rejects_zero_ports() {
+            assert!(parse_port_args_native(&["0:80".into()]).is_err());
+            assert!(parse_port_args_native(&["80:0".into()]).is_err());
+        }
+
+        #[test]
+        fn empty_input_gives_empty_output() {
+            assert!(parse_port_args_native(&[]).unwrap().is_empty());
+        }
+    }
+
+    #[cfg(feature = "docker")]
+    mod docker_ports {
+        use super::super::parse_port_args;
+
+        #[test]
+        fn parses_valid_mappings() {
+            let ports = parse_port_args(&["8080:80".into()]).unwrap();
+            assert_eq!(ports.len(), 1);
+            assert_eq!(ports[0].host_port, 8080);
+            assert_eq!(ports[0].container_port, 80);
+        }
+
+        #[test]
+        fn rejects_bad_format() {
+            assert!(parse_port_args(&["nope".into()]).is_err());
+        }
+    }
 }
 
 pub struct MockRuntime {

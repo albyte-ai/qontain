@@ -98,8 +98,18 @@ impl StateStore {
     }
 
     fn save(&self, store: &StateFile) -> Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
         let content = serde_json::to_string_pretty(store)?;
-        let tmp = self.path.with_extension("tmp");
+        // Unique tmp name per write: concurrent writers (other qontain
+        // processes, or threads within one) must not interleave writes into a
+        // shared tmp file (the rename is atomic, a shared tmp path is not).
+        let tmp = self.path.with_extension(format!(
+            "tmp.{}.{}",
+            std::process::id(),
+            WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
         fs::write(&tmp, &content)?;
         fs::rename(&tmp, &self.path)?;
         Ok(())

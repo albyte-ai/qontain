@@ -154,3 +154,195 @@ agents:
     let result = handle.await.unwrap();
     assert!(result.is_ok());
 }
+
+#[test]
+fn build_agent_spec_carries_service_config_through() {
+    let compose = ComposeSpec::parse(
+        r#"
+agents:
+  worker:
+    image: worker:v2
+    ports: ["9000:8080"]
+    tools: [web-search, terminal]
+    volumes: ["./data:/data"]
+    entrypoint: /start.sh
+    budget:
+      max_tokens: 1000
+      max_cost_usd: 0.10
+    healthcheck:
+      endpoint: http://localhost:9000/health
+      interval_secs: 2
+      start_period_secs: 20
+"#,
+    )
+    .unwrap();
+
+    let service = &compose.agents["worker"];
+    let spec = Orchestrator::build_agent_spec("worker", service);
+
+    assert_eq!(spec.name, "worker");
+    assert_eq!(spec.runtime.base, "worker:v2");
+    assert_eq!(spec.tools, vec!["web-search", "terminal"]);
+    assert_eq!(spec.volumes, vec!["./data:/data"]);
+    assert_eq!(spec.entrypoint, "/start.sh");
+
+    let budget = spec.budget.expect("budget must carry through");
+    assert_eq!(budget.max_tokens, Some(1000));
+
+    let hc = spec.healthcheck.expect("healthcheck must carry through");
+    assert_eq!(hc.endpoint, "http://localhost:9000/health");
+    assert_eq!(hc.interval_secs, 2);
+    assert_eq!(hc.start_period_secs, 20);
+}
+
+#[test]
+fn build_agent_spec_defaults_when_service_is_minimal() {
+    let compose = ComposeSpec::parse(
+        r#"
+agents:
+  minimal:
+    image: minimal:latest
+"#,
+    )
+    .unwrap();
+
+    let spec = Orchestrator::build_agent_spec("minimal", &compose.agents["minimal"]);
+    assert_eq!(spec.entrypoint, "/entrypoint.sh");
+    assert!(spec.budget.is_none());
+    assert!(spec.healthcheck.is_none());
+    assert!(spec.tools.is_empty());
+}
+
+#[test]
+fn build_agent_spec_uses_build_path_when_no_image() {
+    let compose = ComposeSpec::parse(
+        r#"
+agents:
+  local:
+    build: ./my-agent
+"#,
+    )
+    .unwrap();
+
+    let spec = Orchestrator::build_agent_spec("local", &compose.agents["local"]);
+    assert_eq!(spec.runtime.base, "./my-agent");
+}
+
+#[tokio::test]
+async fn up_with_budget_agents_in_mock_mode() {
+    ensure_mock_mode();
+    let orchestrator = Orchestrator::new().await.unwrap();
+    let compose = ComposeSpec::parse(
+        r#"
+agents:
+  budgeted:
+    image: budgeted:latest
+    budget:
+      max_tokens: 500
+      max_duration_secs: 60
+"#,
+    )
+    .unwrap();
+
+    // Detached: budgets are declared but monitor is skipped with a warning
+    assert!(orchestrator.up(&compose, true).await.is_ok());
+}
+
+#[tokio::test]
+async fn wait_ready_returns_immediately_when_nothing_depends_on_agent() {
+    let compose = ComposeSpec::parse(
+        r#"
+agents:
+  loner:
+    image: loner:latest
+    ports: ["18099:8080"]
+"#,
+    )
+    .unwrap();
+
+    // No healthcheck and nothing depends on it: no waiting at all,
+    // even though nothing listens on the port.
+    let deps = std::collections::HashSet::new();
+    let result = Orchestrator::wait_ready("loner", &compose.agents["loner"], &deps).await;
+    assert!(result.is_ok());
+}
+
+#[tokio::test]
+async fn wait_ready_gates_on_port_for_depended_upon_agent() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let yaml = format!(
+        r#"
+agents:
+  upstream:
+    image: upstream:latest
+    ports: ["{port}:8080"]
+  downstream:
+    image: downstream:latest
+    depends_on: [upstream]
+"#
+    );
+    let compose = ComposeSpec::parse(&yaml).unwrap();
+
+    let mut deps = std::collections::HashSet::new();
+    deps.insert("upstream");
+
+    // Port is already accepting connections -> resolves quickly
+    let result = Orchestrator::wait_ready("upstream", &compose.agents["upstream"], &deps).await;
+    drop(listener);
+    assert!(result.is_ok());
+}
+
+#[tokio::test]
+async fn wait_ready_uses_explicit_healthcheck_when_declared() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        let app = axum::Router::new().route("/health", axum::routing::get(|| async { "ok" }));
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let yaml = format!(
+        r#"
+agents:
+  checked:
+    image: checked:latest
+    healthcheck:
+      endpoint: http://127.0.0.1:{port}/health
+      interval_secs: 1
+      start_period_secs: 5
+"#
+    );
+    let compose = ComposeSpec::parse(&yaml).unwrap();
+
+    let deps = std::collections::HashSet::new();
+    let result = Orchestrator::wait_ready("checked", &compose.agents["checked"], &deps).await;
+    assert!(result.is_ok());
+    server.abort();
+}
+
+#[tokio::test]
+async fn wait_ready_fails_when_healthcheck_never_passes() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let yaml = format!(
+        r#"
+agents:
+  sick:
+    image: sick:latest
+    healthcheck:
+      endpoint: http://127.0.0.1:{port}/health
+      interval_secs: 1
+      start_period_secs: 1
+"#
+    );
+    let compose = ComposeSpec::parse(&yaml).unwrap();
+
+    let deps = std::collections::HashSet::new();
+    let result = Orchestrator::wait_ready("sick", &compose.agents["sick"], &deps).await;
+    assert!(result.is_err());
+}

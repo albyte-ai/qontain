@@ -1,6 +1,15 @@
+use crate::runtime::budget_monitor::BudgetMonitor;
 use crate::runtime::container::{ContainerRuntime, Runtime, StartConfig};
-use crate::spec::ComposeSpec;
+use crate::runtime::healthcheck;
+use crate::spec::agent::{IsolationType, ResourceLimits, RuntimeConfig};
+use crate::spec::compose::AgentService;
+use crate::spec::{AgentSpec, ComposeSpec};
 use anyhow::Result;
+use std::collections::HashSet;
+
+/// How long to wait for a depended-upon agent's port to accept connections
+/// when it declares no explicit healthcheck.
+const DEFAULT_READY_TIMEOUT_SECS: u64 = 30;
 
 pub struct Orchestrator {
     runtime: ContainerRuntime,
@@ -12,29 +21,59 @@ impl Orchestrator {
         Ok(Self { runtime })
     }
 
+    /// Build a real AgentSpec from a compose service definition, carrying
+    /// through image, entrypoint, volumes, tools, budget, and healthcheck
+    /// instead of discarding them.
+    pub fn build_agent_spec(name: &str, service: &AgentService) -> AgentSpec {
+        let image = service
+            .image
+            .clone()
+            .or_else(|| service.build.clone())
+            .unwrap_or_else(|| "scratch".to_string());
+
+        AgentSpec {
+            name: name.to_string(),
+            version: "1.0".to_string(),
+            description: String::new(),
+            runtime: RuntimeConfig {
+                base: image,
+                isolation: IsolationType::Container,
+                resources: ResourceLimits::default(),
+            },
+            model: "none".to_string(),
+            tools: service.tools.clone(),
+            ports: Vec::new(),
+            permissions: Default::default(),
+            budget: service.budget.clone(),
+            env: Default::default(),
+            volumes: service.volumes.clone(),
+            entrypoint: service
+                .entrypoint
+                .clone()
+                .unwrap_or_else(|| "/entrypoint.sh".to_string()),
+            healthcheck: service.healthcheck.clone(),
+        }
+    }
+
     pub async fn up(&self, compose: &ComposeSpec, detach: bool) -> Result<()> {
         let order = compose.startup_order()?;
+        let mock = mock_mode();
+
+        // Agents that at least one other agent depends on. These must be
+        // ready (not merely started) before their dependents launch.
+        let depended_upon: HashSet<&str> = compose
+            .agents
+            .values()
+            .flat_map(|s| s.depends_on.iter().map(String::as_str))
+            .collect();
+
+        let mut budgets: Vec<(String, crate::spec::Budget, u64)> = Vec::new();
 
         for agent_name in &order {
             let service = &compose.agents[agent_name];
             println!("  Starting {} ...", agent_name);
 
-            let image = service.image.as_deref().unwrap_or("(build from source)");
-
-            let spec_yaml = format!(
-                r#"
-name: {}
-version: "1.0"
-runtime:
-  base: {}
-  isolation: container
-model: none
-entrypoint: /entrypoint.sh
-"#,
-                agent_name, image
-            );
-
-            let spec = crate::spec::AgentSpec::parse(&spec_yaml)?;
+            let spec = Self::build_agent_spec(agent_name, service);
             let config = StartConfig {
                 name: agent_name.clone(),
                 ports: service.ports.clone(),
@@ -43,11 +82,21 @@ entrypoint: /entrypoint.sh
                     .iter()
                     .map(|(k, v)| format!("{}={}", k, v))
                     .collect(),
-                network: None,
+                network: service.networks.first().cloned(),
                 detach: true,
             };
 
-            self.runtime.start_agent(&spec, &config).await?;
+            let agent_id = self.runtime.start_agent(&spec, &config).await?;
+
+            // Readiness gate: dependents must not start until this agent is
+            // actually ready, not merely forked.
+            if !mock {
+                Self::wait_ready(agent_name, service, &depended_upon).await?;
+            }
+
+            if let Some(budget) = &service.budget {
+                budgets.push((agent_id, budget.clone(), now_secs()));
+            }
 
             tracing::info!(
                 "Agent '{}' started (ports={:?}, depends_on={:?})",
@@ -59,12 +108,52 @@ entrypoint: /entrypoint.sh
             println!("  {} started", agent_name);
         }
 
+        if !budgets.is_empty() {
+            if detach {
+                println!(
+                    "  Warning: budgets declared but enforcement requires foreground mode \
+                     (run without --detach); a persistent daemon is on the roadmap"
+                );
+            } else {
+                let monitor = BudgetMonitor::new(crate::state::StateStore::new()?)?;
+                tokio::spawn(async move { monitor.run(budgets).await });
+                println!("  Budget monitor running");
+            }
+        }
+
         if !detach {
             println!("\nAll agents running. Press Ctrl+C to stop.");
             tokio::signal::ctrl_c().await?;
             self.down(compose).await?;
         }
 
+        Ok(())
+    }
+
+    /// Block until an agent is ready to serve its dependents.
+    ///
+    /// - With an explicit healthcheck: poll the endpoint until healthy or
+    ///   `start_period_secs` elapses (start fails on timeout).
+    /// - Without one, if any agent depends on this one and it declares
+    ///   ports: wait for the first host port to accept TCP connections.
+    pub async fn wait_ready(
+        name: &str,
+        service: &AgentService,
+        depended_upon: &HashSet<&str>,
+    ) -> Result<()> {
+        if let Some(hc) = &service.healthcheck {
+            println!("  Waiting for {} to become healthy ...", name);
+            healthcheck::wait_for_healthy(&hc.endpoint, hc.start_period_secs, hc.interval_secs)
+                .await?;
+        } else if depended_upon.contains(name)
+            && let Some(port) = first_host_port(service)
+        {
+            println!(
+                "  Waiting for {} to accept connections on :{} ...",
+                name, port
+            );
+            healthcheck::wait_for_port("127.0.0.1", port, DEFAULT_READY_TIMEOUT_SECS).await?;
+        }
         Ok(())
     }
 
@@ -101,4 +190,24 @@ entrypoint: /entrypoint.sh
 
         Ok(())
     }
+}
+
+fn mock_mode() -> bool {
+    std::env::var("QONTAIN_MOCK_RUNTIME").is_ok_and(|v| v == "1")
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// First declared host port of a service, if any.
+fn first_host_port(service: &AgentService) -> Option<u16> {
+    service
+        .ports
+        .first()
+        .and_then(|p| p.split(':').next())
+        .and_then(|h| h.parse::<u16>().ok())
 }
