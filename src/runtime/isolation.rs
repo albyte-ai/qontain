@@ -125,6 +125,7 @@ impl IsolationBackend {
                     memory_bytes: Some((backend.memory_mb as i64) * 1024 * 1024),
                     cpu_quota: Some((backend.cpus * 100_000.0) as i64),
                     network_mode: None,
+                    extra_hosts: vec![],
                 };
 
                 let container = docker.create_and_start(&config).await?;

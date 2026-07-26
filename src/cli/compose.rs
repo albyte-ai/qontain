@@ -97,7 +97,29 @@ fn stop_supervisor(file: &str) -> anyhow::Result<bool> {
     if nix::sys::signal::kill(pid, None).is_ok() {
         // Alive: ask it to shut down (it stops agents and removes its state)
         let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
-        println!("Supervisor (pid {}) signalled to stop", state.pid);
+        println!(
+            "Supervisor (pid {}) signalled to stop, waiting...",
+            state.pid
+        );
+
+        // Wait (bounded) for the supervisor to actually finish tearing down
+        // its agents and remove its state file, so a subsequent `up` or a
+        // caller inspecting docker sees a clean slate rather than a race.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
+            if nix::sys::signal::kill(pid, None).is_err() {
+                // Process gone -> teardown complete
+                let _ = qontain::state::supervisor::remove(&file_abs);
+                return Ok(true);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+
+        // Supervisor didn't exit in time: escalate to SIGKILL and clean up
+        // its state so we don't leave a wedged run behind.
+        eprintln!("Supervisor did not stop in 30s; sending SIGKILL");
+        let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
+        let _ = qontain::state::supervisor::remove(&file_abs);
         return Ok(true);
     }
 

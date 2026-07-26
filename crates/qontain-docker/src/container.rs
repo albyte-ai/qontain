@@ -5,6 +5,7 @@ use bollard::container::{
     StartContainerOptions, StopContainerOptions,
 };
 use bollard::models::{HostConfig, PortBinding, PortMap};
+use bollard::network::CreateNetworkOptions;
 use std::collections::HashMap;
 use tokio_stream::StreamExt;
 
@@ -19,6 +20,9 @@ pub struct DockerContainerConfig {
     pub memory_bytes: Option<i64>,
     pub cpu_quota: Option<i64>,
     pub network_mode: Option<String>,
+    /// Extra /etc/hosts entries, e.g. "host.docker.internal:host-gateway"
+    /// so containers can reach host-side services like the egress broker.
+    pub extra_hosts: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -72,6 +76,11 @@ impl DockerBackend {
             memory: config.memory_bytes,
             cpu_quota: config.cpu_quota,
             network_mode: config.network_mode.clone(),
+            extra_hosts: if config.extra_hosts.is_empty() {
+                None
+            } else {
+                Some(config.extra_hosts.clone())
+            },
             ..Default::default()
         };
 
@@ -96,6 +105,19 @@ impl DockerBackend {
             name: &config.name,
             platform: None,
         };
+
+        // Reap any stale container with this name first. Crashed or
+        // SIGKILL'd prior runs (which skip graceful teardown) leave
+        // orphans; without this, every restart fails with a 409 Conflict.
+        if self
+            .client
+            .inspect_container(&config.name, None)
+            .await
+            .is_ok()
+        {
+            tracing::info!(name = %config.name, "Removing pre-existing container with same name");
+            let _ = self.remove(&config.name, true).await;
+        }
 
         let response = self
             .client
@@ -144,6 +166,48 @@ impl DockerBackend {
             .await
             .map_err(|e| anyhow::anyhow!("Failed to remove container: {}", e))?;
 
+        Ok(())
+    }
+
+    /// Create an isolated bridge network for a single agent, so agents
+    /// cannot reach each other by container IP. `internal: true` also cuts
+    /// off direct outbound — all egress must go through the broker via the
+    /// host gateway. Idempotent: an existing network of the same name is
+    /// reused. Returns the network name.
+    pub async fn create_agent_network(&self, agent_name: &str, internal: bool) -> Result<String> {
+        let name = format!("qontain-{}", agent_name);
+
+        // Reuse if it already exists (idempotent across restarts).
+        if self
+            .client
+            .inspect_network::<String>(&name, None)
+            .await
+            .is_ok()
+        {
+            return Ok(name);
+        }
+
+        let options = CreateNetworkOptions {
+            name: name.clone(),
+            driver: "bridge".to_string(),
+            internal,
+            check_duplicate: true,
+            ..Default::default()
+        };
+        self.client
+            .create_network(options)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to create network '{}': {}", name, e))?;
+
+        tracing::info!(network = %name, internal, "Created isolated agent network");
+        Ok(name)
+    }
+
+    pub async fn remove_network(&self, name: &str) -> Result<()> {
+        self.client
+            .remove_network(name)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to remove network '{}': {}", name, e))?;
         Ok(())
     }
 

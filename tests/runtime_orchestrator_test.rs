@@ -207,7 +207,8 @@ agents:
     .unwrap();
 
     let spec = Orchestrator::build_agent_spec("minimal", &compose.agents["minimal"]);
-    assert_eq!(spec.entrypoint, "/entrypoint.sh");
+    // Empty entrypoint defers to the image's own CMD/ENTRYPOINT
+    assert_eq!(spec.entrypoint, "");
     assert!(spec.budget.is_none());
     assert!(spec.healthcheck.is_none());
     assert!(spec.tools.is_empty());

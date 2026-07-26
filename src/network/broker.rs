@@ -586,32 +586,30 @@ async fn handle_tool(
     }
 
     // --- max_tool_calls admission control ---
-    if let Some(budget) = &policy.budget
-        && let Some(max_calls) = budget.max_tool_calls
-    {
-        match state.usage.get(&agent) {
-            Ok(usage) if usage.tool_calls >= max_calls => {
-                tracing::warn!(agent = %agent, calls = usage.tool_calls, "Tool denied: max_tool_calls reached");
-                state.log(
-                    events::kind::TOOL_CALL,
-                    &agent,
-                    serde_json::json!({"tool": tool, "outcome": "denied_budget", "calls": usage.tool_calls}),
-                );
-                return deny(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "max_tool_calls exhausted: request denied by admission control",
-                );
-            }
-            Ok(_) => {}
-            Err(e) => {
-                tracing::error!(agent = %agent, error = %e, "Usage store read failed");
-                return deny(StatusCode::INTERNAL_SERVER_ERROR, "usage store unavailable");
-            }
+    // Atomic check-and-reserve under the store lock: checking the count and
+    // recording the call must be one operation, or concurrent requests all
+    // pass the check before any records (observed: 20 parallel calls
+    // admitting 12 against a budget of 3). A budget with no max_tool_calls
+    // still reserves (records) the call but is never rejected.
+    let max_calls = policy.budget.as_ref().and_then(|b| b.max_tool_calls);
+    match state.usage.try_reserve_tool_call(&agent, max_calls) {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::warn!(agent = %agent, "Tool denied: max_tool_calls reached");
+            state.log(
+                events::kind::TOOL_CALL,
+                &agent,
+                serde_json::json!({"tool": tool, "outcome": "denied_budget"}),
+            );
+            return deny(
+                StatusCode::TOO_MANY_REQUESTS,
+                "max_tool_calls exhausted: request denied by admission control",
+            );
         }
-    }
-
-    if let Err(e) = state.usage.record_tool_call(&agent) {
-        tracing::error!(agent = %agent, error = %e, "Failed to record tool call");
+        Err(e) => {
+            tracing::error!(agent = %agent, error = %e, "Usage store reserve failed");
+            return deny(StatusCode::INTERNAL_SERVER_ERROR, "usage store unavailable");
+        }
     }
 
     // --- dispatch: tool services are host-side HTTP endpoints registered
