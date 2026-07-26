@@ -58,6 +58,29 @@ impl Orchestrator {
     }
 
     pub async fn up(&self, compose: &ComposeSpec, detach: bool) -> Result<()> {
+        self.up_inner(compose, detach, None).await
+    }
+
+    /// Re-run a topology against the recorded responses of a prior run.
+    /// No live upstream traffic: the broker serves the flight-recorder
+    /// contents in original order.
+    pub async fn replay(&self, compose: &ComposeSpec, run_id: &str, detach: bool) -> Result<()> {
+        let events = crate::state::events::EventLog::read(run_id)?;
+        let cache = crate::network::broker::ReplayCache::from_events(&events);
+        println!(
+            "  Replaying run {} ({} recorded events)",
+            run_id,
+            events.len()
+        );
+        self.up_inner(compose, detach, Some(cache)).await
+    }
+
+    async fn up_inner(
+        &self,
+        compose: &ComposeSpec,
+        detach: bool,
+        replay: Option<crate::network::broker::ReplayCache>,
+    ) -> Result<()> {
         let order = compose.startup_order()?;
         let mock = mock_mode();
 
@@ -73,17 +96,7 @@ impl Orchestrator {
         // LLM/API traffic transits. Foreground mode only (like the budget
         // monitor, it lives inside this process).
         let broker = if !mock && !detach {
-            let broker = std::sync::Arc::new(EgressBroker::new(UsageStore::new()?));
-            let (addr, bound) = broker
-                .bind(std::net::SocketAddr::from(([0, 0, 0, 0], 0)))
-                .await?;
-            tokio::spawn(async move {
-                if let Err(e) = bound.serve().await {
-                    tracing::error!(error = %e, "Egress broker exited");
-                }
-            });
-            println!("  Egress broker on :{}", addr.port());
-            Some((broker, addr.port()))
+            Some(Self::start_broker(compose, replay).await?)
         } else {
             None
         };
@@ -122,6 +135,7 @@ impl Orchestrator {
                         source_ips: vec![ip],
                         allowed_hosts: service.outbound.clone(),
                         budget: service.budget.clone(),
+                        tools_allowed: service.tools.clone(),
                     })
                     .await;
             }
@@ -166,6 +180,57 @@ impl Orchestrator {
         }
 
         Ok(())
+    }
+
+    /// Start the egress broker for a compose run: attach a flight recorder,
+    /// optionally enable replay, declare the compose wires, bind, and serve.
+    /// Returns the broker handle and its bound port.
+    pub async fn start_broker(
+        compose: &ComposeSpec,
+        replay: Option<crate::network::broker::ReplayCache>,
+    ) -> Result<(std::sync::Arc<EgressBroker>, u16)> {
+        let broker = std::sync::Arc::new(EgressBroker::new(UsageStore::new()?));
+
+        // Flight recorder: one event log per run.
+        let run_id = format!("run-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+        let log = std::sync::Arc::new(crate::state::events::EventLog::create(&run_id)?);
+        broker.attach_event_log(log).await;
+        println!("  Flight recorder: {}", run_id);
+
+        if let Some(cache) = replay {
+            broker.enable_replay(cache).await;
+            println!("  REPLAY MODE: serving recorded responses, no live egress");
+        }
+
+        // Declared wires become the only allowed agent-to-agent routes.
+        for wire in &compose.wires {
+            let (from_agent, channel) = wire.source_parts()?;
+            let to_addr = compose.agents[&wire.to]
+                .ports
+                .first()
+                .and_then(|p| p.split(':').next())
+                .map(|host_port| format!("127.0.0.1:{}", host_port))
+                .unwrap_or_else(|| "127.0.0.1:8080".to_string());
+            broker
+                .add_wire(crate::network::broker::Wire {
+                    from_agent: from_agent.to_string(),
+                    channel: channel.to_string(),
+                    to_agent: wire.to.clone(),
+                    to_addr,
+                })
+                .await;
+        }
+
+        let (addr, bound) = broker
+            .bind(std::net::SocketAddr::from(([0, 0, 0, 0], 0)))
+            .await?;
+        tokio::spawn(async move {
+            if let Err(e) = bound.serve().await {
+                tracing::error!(error = %e, "Egress broker exited");
+            }
+        });
+        println!("  Egress broker on :{}", addr.port());
+        Ok((broker, addr.port()))
     }
 
     /// Block until an agent is ready to serve its dependents.

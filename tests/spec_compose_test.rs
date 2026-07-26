@@ -299,3 +299,64 @@ agents:
     assert!(spec.agents["plain"].entrypoint.is_none());
     assert!(spec.agents["plain"].healthcheck.is_none());
 }
+
+#[test]
+fn compose_parses_wires() {
+    let yaml = r#"
+agents:
+  researcher:
+    image: researcher:latest
+  coder:
+    image: coder:latest
+wires:
+  - from: researcher.findings
+    to: coder
+"#;
+    let spec = ComposeSpec::parse(yaml).unwrap();
+    assert_eq!(spec.wires.len(), 1);
+    let (agent, channel) = spec.wires[0].source_parts().unwrap();
+    assert_eq!(agent, "researcher");
+    assert_eq!(channel, "findings");
+    assert_eq!(spec.wires[0].to, "coder");
+}
+
+#[test]
+fn wire_with_unknown_source_agent_fails_validation() {
+    let yaml = r#"
+agents:
+  coder:
+    image: coder:latest
+wires:
+  - from: ghost.findings
+    to: coder
+"#;
+    assert!(ComposeSpec::parse(yaml).is_err());
+}
+
+#[test]
+fn wire_with_unknown_destination_fails_validation() {
+    let yaml = r#"
+agents:
+  researcher:
+    image: researcher:latest
+wires:
+  - from: researcher.findings
+    to: nobody
+"#;
+    assert!(ComposeSpec::parse(yaml).is_err());
+}
+
+#[test]
+fn wire_without_channel_separator_fails_validation() {
+    let yaml = r#"
+agents:
+  a:
+    image: a:latest
+  b:
+    image: b:latest
+wires:
+  - from: a
+    to: b
+"#;
+    assert!(ComposeSpec::parse(yaml).is_err());
+}

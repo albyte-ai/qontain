@@ -1,5 +1,6 @@
 use crate::network::metering;
 use crate::spec::Budget;
+use crate::state::events::{self, EventLog};
 use crate::state::usage::UsageStore;
 use anyhow::Result;
 use axum::body::Bytes;
@@ -10,6 +11,17 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::RwLock;
+
+/// A declared agent-to-agent channel: messages may flow from `from_agent`'s
+/// named output to `to_agent`'s endpoint. Anything not declared is denied.
+#[derive(Debug, Clone)]
+pub struct Wire {
+    pub from_agent: String,
+    pub channel: String,
+    pub to_agent: String,
+    /// Where the destination agent listens, e.g. "10.200.2.2:8080".
+    pub to_addr: String,
+}
 
 /// Per-agent egress policy registered with the broker at agent start.
 #[derive(Debug, Clone)]
@@ -23,6 +35,8 @@ pub struct AgentPolicy {
     /// "api.anthropic.com" but never "evil-anthropic.com").
     pub allowed_hosts: Vec<String>,
     pub budget: Option<Budget>,
+    /// Tools this agent may invoke via the broker's /tools endpoint.
+    pub tools_allowed: Vec<String>,
 }
 
 impl AgentPolicy {
@@ -43,38 +57,111 @@ impl AgentPolicy {
 /// `ANTHROPIC_BASE_URL=http://<broker>/egress/api.anthropic.com`.
 pub struct EgressBroker {
     policies: Arc<RwLock<HashMap<String, AgentPolicy>>>,
+    wires: Arc<RwLock<Vec<Wire>>>,
     usage: Arc<UsageStore>,
     client: reqwest::Client,
     upstream_scheme: &'static str,
+    events: Arc<RwLock<Option<Arc<EventLog>>>>,
+    /// Replay mode: recorded egress responses served instead of upstream.
+    replay: Arc<RwLock<Option<ReplayCache>>>,
+}
+
+/// Recorded egress responses from a prior run, keyed per-agent in original
+/// order. `qontain compose replay` re-runs a topology against these instead
+/// of the live upstream — deterministic, free, offline.
+pub struct ReplayCache {
+    /// agent -> FIFO of recorded (status, body) egress responses.
+    responses: HashMap<String, std::collections::VecDeque<(u16, String)>>,
+}
+
+impl ReplayCache {
+    /// Build a replay cache from a recorded event log.
+    pub fn from_events(events: &[crate::state::events::Event]) -> Self {
+        let mut responses: HashMap<String, std::collections::VecDeque<(u16, String)>> =
+            HashMap::new();
+        for event in events {
+            if event.kind != events::kind::EGRESS {
+                continue;
+            }
+            let status = event
+                .detail
+                .get("status")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(200) as u16;
+            let Some(body) = event.detail.get("response_body").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            responses
+                .entry(event.agent.clone())
+                .or_default()
+                .push_back((status, body.to_string()));
+        }
+        Self { responses }
+    }
+
+    fn next_for(&mut self, agent: &str) -> Option<(u16, String)> {
+        self.responses.get_mut(agent)?.pop_front()
+    }
 }
 
 #[derive(Clone)]
 struct BrokerState {
     policies: Arc<RwLock<HashMap<String, AgentPolicy>>>,
+    wires: Arc<RwLock<Vec<Wire>>>,
     usage: Arc<UsageStore>,
     client: reqwest::Client,
     upstream_scheme: &'static str,
+    events: Arc<RwLock<Option<Arc<EventLog>>>>,
+    replay: Arc<RwLock<Option<ReplayCache>>>,
+}
+
+impl BrokerState {
+    fn log(&self, kind: &str, agent: &str, detail: serde_json::Value) {
+        if let Ok(guard) = self.events.try_read()
+            && let Some(log) = guard.as_ref()
+        {
+            log.append(kind, agent, detail);
+        }
+    }
 }
 
 impl EgressBroker {
     pub fn new(usage: UsageStore) -> Self {
-        Self {
-            policies: Arc::new(RwLock::new(HashMap::new())),
-            usage: Arc::new(usage),
-            client: reqwest::Client::new(),
-            upstream_scheme: "https",
-        }
+        Self::with_scheme(usage, "https")
     }
 
     /// Test-only: forward upstream over plain HTTP so tests can stand in a
     /// local mock upstream. Production always uses TLS.
     pub fn new_insecure_for_tests(usage: UsageStore) -> Self {
+        Self::with_scheme(usage, "http")
+    }
+
+    fn with_scheme(usage: UsageStore, upstream_scheme: &'static str) -> Self {
         Self {
             policies: Arc::new(RwLock::new(HashMap::new())),
+            wires: Arc::new(RwLock::new(Vec::new())),
             usage: Arc::new(usage),
             client: reqwest::Client::new(),
-            upstream_scheme: "http",
+            upstream_scheme,
+            events: Arc::new(RwLock::new(None)),
+            replay: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Attach a flight recorder. All subsequent broker activity is logged.
+    pub async fn attach_event_log(&self, log: Arc<EventLog>) {
+        *self.events.write().await = Some(log);
+    }
+
+    /// Enter replay mode: egress requests are answered from the cache
+    /// instead of the live upstream. Unknown requests get 410 GONE.
+    pub async fn enable_replay(&self, cache: ReplayCache) {
+        *self.replay.write().await = Some(cache);
+    }
+
+    /// Declare an allowed agent-to-agent wire.
+    pub async fn add_wire(&self, wire: Wire) {
+        self.wires.write().await.push(wire);
     }
 
     /// Register (or replace) an agent's egress policy. Keyed by source IP.
@@ -95,14 +182,19 @@ impl EgressBroker {
     pub async fn bind(&self, addr: SocketAddr) -> Result<(SocketAddr, BoundBroker)> {
         let state = BrokerState {
             policies: self.policies.clone(),
+            wires: self.wires.clone(),
             usage: self.usage.clone(),
             client: self.client.clone(),
             upstream_scheme: self.upstream_scheme,
+            events: self.events.clone(),
+            replay: self.replay.clone(),
         };
 
         let router = axum::Router::new()
             .route("/healthz", axum::routing::get(|| async { "ok" }))
             .route("/egress/{host}/{*path}", axum::routing::any(handle_egress))
+            .route("/channels/{channel}", axum::routing::post(handle_channel))
+            .route("/tools/{tool}", axum::routing::post(handle_tool))
             .with_state(state)
             .into_make_service_with_connect_info::<SocketAddr>();
 
@@ -145,6 +237,11 @@ async fn handle_egress(
     };
     let Some(policy) = policy else {
         tracing::warn!(%source_ip, %host, "Egress denied: unknown source");
+        state.log(
+            events::kind::EGRESS_DENIED,
+            "unknown",
+            serde_json::json!({"host": host, "reason": "unknown_source", "source_ip": source_ip}),
+        );
         return deny(
             StatusCode::FORBIDDEN,
             "unknown source: no agent registered for this address",
@@ -156,6 +253,11 @@ async fn handle_egress(
     // rotation can never silently break or bypass the policy. ---
     if !policy.allows(&host) {
         tracing::warn!(agent = %agent, %host, "Egress denied: host not in allowlist");
+        state.log(
+            events::kind::EGRESS_DENIED,
+            &agent,
+            serde_json::json!({"host": host, "reason": "not_in_allowlist"}),
+        );
         return deny(
             StatusCode::FORBIDDEN,
             "destination host not in this agent's outbound allowlist",
@@ -178,6 +280,16 @@ async fn handle_egress(
                         cost = usage.cost_usd,
                         "Egress denied: budget exhausted"
                     );
+                    state.log(
+                        events::kind::EGRESS_DENIED,
+                        &agent,
+                        serde_json::json!({
+                            "host": host,
+                            "reason": "budget_exhausted",
+                            "tokens": usage.total_tokens(),
+                            "cost_usd": usage.cost_usd,
+                        }),
+                    );
                     return deny(
                         StatusCode::TOO_MANY_REQUESTS,
                         "budget exhausted: request denied by admission control",
@@ -188,6 +300,30 @@ async fn handle_egress(
                 tracing::error!(agent = %agent, error = %e, "Usage store read failed");
                 return deny(StatusCode::INTERNAL_SERVER_ERROR, "usage store unavailable");
             }
+        }
+    }
+
+    // --- Replay mode: serve the recorded response, never touch upstream ---
+    {
+        let mut replay = state.replay.write().await;
+        if let Some(cache) = replay.as_mut() {
+            return match cache.next_for(&agent) {
+                Some((status, recorded_body)) => {
+                    tracing::info!(agent = %agent, %host, status, "Replay: serving recorded response");
+                    axum::http::Response::builder()
+                        .status(StatusCode::from_u16(status).unwrap_or(StatusCode::OK))
+                        .header("content-type", "application/json")
+                        .header("x-qontain-replay", "1")
+                        .body(axum::body::Body::from(recorded_body))
+                        .unwrap_or_else(|_| {
+                            deny(StatusCode::INTERNAL_SERVER_ERROR, "replay failed")
+                        })
+                }
+                None => deny(
+                    StatusCode::GONE,
+                    "replay cache exhausted: no more recorded responses for this agent",
+                ),
+            };
         }
     }
 
@@ -256,6 +392,24 @@ async fn handle_egress(
         "Egress request completed"
     );
 
+    // --- Flight recorder: the full semantic record of this exchange.
+    // response_body is stored so `qontain compose replay` can re-serve it.
+    state.log(
+        events::kind::EGRESS,
+        &agent,
+        serde_json::json!({
+            "host": host,
+            "path": path,
+            "status": status.as_u16(),
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "cost_usd": cost,
+            "bytes_out": bytes_out,
+            "bytes_in": response_body.len(),
+            "response_body": String::from_utf8_lossy(&response_body),
+        }),
+    );
+
     // --- 6. Relay the response back to the agent ---
     let mut builder = axum::http::Response::builder().status(status);
     for (name, value) in response_headers.iter() {
@@ -273,6 +427,196 @@ async fn handle_egress(
                 .body(axum::body::Body::from("response relay failed"))
                 .unwrap()
         })
+}
+
+/// Agent-to-agent messaging along declared wires only.
+/// POST /channels/{channel} — the broker resolves the wire whose source is
+/// the calling agent and whose channel name matches, forwards the payload
+/// to the destination agent, and records the exchange.
+async fn handle_channel(
+    State(state): State<BrokerState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(channel): Path<String>,
+    body: Bytes,
+) -> impl IntoResponse {
+    let source_ip = peer.ip().to_string();
+
+    let policy = {
+        let policies = state.policies.read().await;
+        policies.get(&source_ip).cloned()
+    };
+    let Some(policy) = policy else {
+        return deny(
+            StatusCode::FORBIDDEN,
+            "unknown source: no agent registered for this address",
+        );
+    };
+    let agent = policy.agent_name.clone();
+
+    // Only declared wires route. No wire, no path — this is the whole point.
+    let wire = {
+        let wires = state.wires.read().await;
+        wires
+            .iter()
+            .find(|w| w.from_agent == agent && w.channel == channel)
+            .cloned()
+    };
+    let Some(wire) = wire else {
+        tracing::warn!(agent = %agent, %channel, "Channel denied: no declared wire");
+        return deny(
+            StatusCode::FORBIDDEN,
+            "no declared wire for this agent and channel",
+        );
+    };
+
+    let url = format!("http://{}/channels/{}", wire.to_addr, channel);
+    let response = match state
+        .client
+        .post(&url)
+        .header("x-qontain-source-agent", &agent)
+        .header("x-qontain-channel", &channel)
+        .body(body.to_vec())
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!(agent = %agent, %url, error = %e, "Channel delivery failed");
+            return deny(StatusCode::BAD_GATEWAY, "channel delivery failed");
+        }
+    };
+
+    let status = response.status();
+    let response_body = response.bytes().await.unwrap_or_default();
+
+    state.log(
+        events::kind::CHANNEL_MESSAGE,
+        &agent,
+        serde_json::json!({
+            "channel": channel,
+            "to_agent": wire.to_agent,
+            "bytes": body.len(),
+            "status": status.as_u16(),
+        }),
+    );
+
+    axum::http::Response::builder()
+        .status(status)
+        .body(axum::body::Body::from(response_body))
+        .unwrap_or_else(|_| deny(StatusCode::INTERNAL_SERVER_ERROR, "channel relay failed"))
+}
+
+/// Tool invocation via the broker: enforces the agent's tools_allowed list
+/// and max_tool_calls budget, then dispatches to the tool endpoint from the
+/// QONTAIN_TOOL_{NAME} env var (host-side tool services). Records every call.
+async fn handle_tool(
+    State(state): State<BrokerState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(tool): Path<String>,
+    body: Bytes,
+) -> impl IntoResponse {
+    let source_ip = peer.ip().to_string();
+
+    let policy = {
+        let policies = state.policies.read().await;
+        policies.get(&source_ip).cloned()
+    };
+    let Some(policy) = policy else {
+        return deny(
+            StatusCode::FORBIDDEN,
+            "unknown source: no agent registered for this address",
+        );
+    };
+    let agent = policy.agent_name.clone();
+
+    // --- tools_allowed enforcement ---
+    if !policy.tools_allowed.iter().any(|t| t == &tool) {
+        tracing::warn!(agent = %agent, %tool, "Tool denied: not in tools_allowed");
+        state.log(
+            events::kind::TOOL_CALL,
+            &agent,
+            serde_json::json!({"tool": tool, "outcome": "denied_not_allowed"}),
+        );
+        return deny(
+            StatusCode::FORBIDDEN,
+            "tool not in this agent's tools_allowed list",
+        );
+    }
+
+    // --- max_tool_calls admission control ---
+    if let Some(budget) = &policy.budget
+        && let Some(max_calls) = budget.max_tool_calls
+    {
+        match state.usage.get(&agent) {
+            Ok(usage) if usage.tool_calls >= max_calls => {
+                tracing::warn!(agent = %agent, calls = usage.tool_calls, "Tool denied: max_tool_calls reached");
+                state.log(
+                    events::kind::TOOL_CALL,
+                    &agent,
+                    serde_json::json!({"tool": tool, "outcome": "denied_budget", "calls": usage.tool_calls}),
+                );
+                return deny(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "max_tool_calls exhausted: request denied by admission control",
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::error!(agent = %agent, error = %e, "Usage store read failed");
+                return deny(StatusCode::INTERNAL_SERVER_ERROR, "usage store unavailable");
+            }
+        }
+    }
+
+    if let Err(e) = state.usage.record_tool_call(&agent) {
+        tracing::error!(agent = %agent, error = %e, "Failed to record tool call");
+    }
+
+    // --- dispatch: tool services are host-side HTTP endpoints registered
+    // via env (QONTAIN_TOOL_WEB_SEARCH=http://127.0.0.1:9201 etc.) ---
+    let env_key = format!(
+        "QONTAIN_TOOL_{}",
+        tool.to_ascii_uppercase().replace('-', "_")
+    );
+    let Ok(endpoint) = std::env::var(&env_key) else {
+        state.log(
+            events::kind::TOOL_CALL,
+            &agent,
+            serde_json::json!({"tool": tool, "outcome": "no_backend"}),
+        );
+        return deny(
+            StatusCode::NOT_IMPLEMENTED,
+            "no backend registered for this tool on the host",
+        );
+    };
+
+    let response = match state
+        .client
+        .post(&endpoint)
+        .body(body.to_vec())
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!(agent = %agent, %tool, error = %e, "Tool backend failed");
+            return deny(StatusCode::BAD_GATEWAY, "tool backend request failed");
+        }
+    };
+
+    let status = response.status();
+    let response_body = response.bytes().await.unwrap_or_default();
+
+    state.log(
+        events::kind::TOOL_CALL,
+        &agent,
+        serde_json::json!({"tool": tool, "outcome": "ok", "status": status.as_u16()}),
+    );
+
+    axum::http::Response::builder()
+        .status(status)
+        .body(axum::body::Body::from(response_body))
+        .unwrap_or_else(|_| deny(StatusCode::INTERNAL_SERVER_ERROR, "tool relay failed"))
 }
 
 fn deny(status: StatusCode, message: &str) -> axum::http::Response<axum::body::Body> {

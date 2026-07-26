@@ -14,6 +14,8 @@ pub struct AgentUsage {
     pub requests: u64,
     pub bytes_in: u64,
     pub bytes_out: u64,
+    #[serde(default)]
+    pub tool_calls: u64,
 }
 
 impl AgentUsage {
@@ -63,6 +65,12 @@ impl UsageStore {
         usage.requests += 1;
         usage.bytes_in += bytes_in;
         usage.bytes_out += bytes_out;
+        self.save(&file)
+    }
+
+    pub fn record_tool_call(&self, agent: &str) -> Result<()> {
+        let mut file = self.load()?;
+        file.agents.entry(agent.to_string()).or_default().tool_calls += 1;
         self.save(&file)
     }
 
