@@ -344,3 +344,73 @@ fn compose_up_detach_spawns_supervisor_end_to_end() {
         std::thread::sleep(std::time::Duration::from_millis(300));
     }
 }
+
+#[test]
+fn top_renders_usage_table_with_budget_remaining() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+
+    // Seed usage for one agent
+    let usage_dir = home.path().join(".qontain");
+    std::fs::create_dir_all(&usage_dir).unwrap();
+    std::fs::write(
+        usage_dir.join("usage.json"),
+        r#"{"agents":{"researcher":{"prompt_tokens":600,"completion_tokens":400,"cost_usd":0.25,"requests":3,"bytes_in":1000,"bytes_out":500,"tool_calls":4}}}"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        dir.path().join("qontain-compose.yaml"),
+        r#"
+agents:
+  researcher:
+    image: researcher:latest
+    budget:
+      max_tokens: 5000
+      max_cost_usd: 1.00
+      max_tool_calls: 10
+  coder:
+    image: coder:latest
+"#,
+    )
+    .unwrap();
+
+    let output = qontain_bin()
+        .env("HOME", home.path())
+        .args(["top"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // researcher: 1000 tokens used of 5000 -> 4000tok left; $0.75 left; 6tc left
+    assert!(stdout.contains("researcher"), "stdout: {stdout}");
+    assert!(stdout.contains("4000tok"), "stdout: {stdout}");
+    assert!(stdout.contains("$0.75"), "stdout: {stdout}");
+    assert!(stdout.contains("6tc"), "stdout: {stdout}");
+    // coder has no budget -> unlimited, zero usage
+    assert!(stdout.contains("coder"));
+    assert!(stdout.contains("unlimited"));
+}
+
+#[test]
+fn top_without_compose_file_uses_state_store() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap(); // no compose file here
+
+    let output = qontain_bin()
+        .env("HOME", home.path())
+        .args(["top", "--file", "nonexistent.yaml"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success());
+    assert!(stdout.contains("(no agents)"));
+}

@@ -21,6 +21,9 @@ pub struct Wire {
     pub to_agent: String,
     /// Where the destination agent listens, e.g. "10.200.2.2:8080".
     pub to_addr: String,
+    /// Optional payload contract. Non-conforming messages are rejected
+    /// with 422 before delivery and recorded in the flight recorder.
+    pub schema: Option<serde_json::Value>,
 }
 
 /// Per-agent egress policy registered with the broker at agent start.
@@ -469,6 +472,45 @@ async fn handle_channel(
         );
     };
 
+    // Contract enforcement: when the wire declares a schema, the payload
+    // must be JSON and must conform — rejected before delivery otherwise.
+    if let Some(schema) = &wire.schema {
+        let parsed: serde_json::Value = match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                state.log(
+                    events::kind::CHANNEL_MESSAGE,
+                    &agent,
+                    serde_json::json!({
+                        "channel": channel, "to_agent": wire.to_agent,
+                        "outcome": "rejected_not_json", "error": e.to_string(),
+                    }),
+                );
+                return deny(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "wire declares a schema but payload is not valid JSON",
+                );
+            }
+        };
+        let violations = crate::spec::schema::validate(schema, &parsed);
+        if !violations.is_empty() {
+            tracing::warn!(agent = %agent, %channel, ?violations, "Channel payload rejected by schema");
+            state.log(
+                events::kind::CHANNEL_MESSAGE,
+                &agent,
+                serde_json::json!({
+                    "channel": channel, "to_agent": wire.to_agent,
+                    "outcome": "rejected_schema", "violations": violations,
+                }),
+            );
+            return deny_with_detail(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "payload does not conform to the wire's schema",
+                serde_json::json!({"violations": violations}),
+            );
+        }
+    }
+
     let url = format!("http://{}/channels/{}", wire.to_addr, channel);
     let response = match state
         .client
@@ -627,5 +669,20 @@ fn deny(status: StatusCode, message: &str) -> axum::http::Response<axum::body::B
             "{{\"error\":{{\"type\":\"qontain_egress_denied\",\"message\":\"{}\"}}}}",
             message
         )))
+        .unwrap()
+}
+
+fn deny_with_detail(
+    status: StatusCode,
+    message: &str,
+    detail: serde_json::Value,
+) -> axum::http::Response<axum::body::Body> {
+    let body = serde_json::json!({
+        "error": {"type": "qontain_egress_denied", "message": message, "detail": detail}
+    });
+    axum::http::Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
         .unwrap()
 }

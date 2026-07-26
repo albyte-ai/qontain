@@ -63,6 +63,7 @@ async fn channel_message_routes_along_declared_wire() {
             channel: "findings".into(),
             to_agent: "coder".into(),
             to_addr: receiver.to_string(),
+            schema: None,
         })
         .await;
     let addr = serve(broker).await;
@@ -394,5 +395,118 @@ async fn flight_recorder_captures_denials() {
     assert_eq!(
         events[0].detail.get("reason").and_then(|v| v.as_str()),
         Some("not_in_allowlist")
+    );
+}
+
+#[tokio::test]
+async fn schema_wire_delivers_conforming_and_rejects_nonconforming() {
+    let dir = tempfile::tempdir().unwrap();
+    let receiver = mock_channel_receiver().await;
+
+    let usage = UsageStore::with_path(dir.path().join("usage.json")).unwrap();
+    let broker = EgressBroker::new_insecure_for_tests(usage);
+    broker
+        .register(loopback_policy("researcher", None, vec![]))
+        .await;
+    broker
+        .add_wire(Wire {
+            from_agent: "researcher".into(),
+            channel: "findings".into(),
+            to_agent: "coder".into(),
+            to_addr: receiver.to_string(),
+            schema: Some(serde_json::json!({
+                "type": "object",
+                "required": ["topic", "confidence"],
+                "properties": {
+                    "topic": {"type": "string"},
+                    "confidence": {"type": "number"}
+                }
+            })),
+        })
+        .await;
+    let addr = serve(broker).await;
+    let client = reqwest::Client::new();
+    let url = format!("http://{}/channels/findings", addr);
+
+    // Conforming payload -> delivered
+    let ok = client
+        .post(&url)
+        .body(r#"{"topic":"markets","confidence":0.9}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 200);
+    assert!(ok.text().await.unwrap().contains("received on findings"));
+
+    // Missing required field -> 422 with the violation named
+    let bad = client
+        .post(&url)
+        .body(r#"{"topic":"markets"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 422);
+    let body = bad.text().await.unwrap();
+    assert!(body.contains("confidence"), "body: {body}");
+
+    // Wrong type -> 422
+    let wrong_type = client
+        .post(&url)
+        .body(r#"{"topic":"markets","confidence":"high"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_type.status(), 422);
+
+    // Not JSON at all -> 422
+    let not_json = client.post(&url).body("plain text").send().await.unwrap();
+    assert_eq!(not_json.status(), 422);
+    assert!(not_json.text().await.unwrap().contains("not valid JSON"));
+}
+
+#[tokio::test]
+async fn schema_rejections_are_recorded_in_flight_recorder() {
+    let dir = tempfile::tempdir().unwrap();
+    let events_path = dir.path().join("run-schema.jsonl");
+    let receiver = mock_channel_receiver().await;
+
+    let usage = UsageStore::with_path(dir.path().join("usage.json")).unwrap();
+    let broker = EgressBroker::new_insecure_for_tests(usage);
+    let log = Arc::new(EventLog::create_at("run-schema", events_path.clone()).unwrap());
+    broker.attach_event_log(log).await;
+    broker
+        .register(loopback_policy("researcher", None, vec![]))
+        .await;
+    broker
+        .add_wire(Wire {
+            from_agent: "researcher".into(),
+            channel: "findings".into(),
+            to_agent: "coder".into(),
+            to_addr: receiver.to_string(),
+            schema: Some(serde_json::json!({"type": "object", "required": ["topic"]})),
+        })
+        .await;
+    let addr = serve(broker).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{}/channels/findings", addr))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 422);
+
+    let events = EventLog::read_at(&events_path).unwrap();
+    let rejected: Vec<_> = events
+        .iter()
+        .filter(|e| e.detail.get("outcome").and_then(|v| v.as_str()) == Some("rejected_schema"))
+        .collect();
+    assert_eq!(rejected.len(), 1);
+    assert!(
+        rejected[0]
+            .detail
+            .get("violations")
+            .and_then(|v| v.as_array())
+            .is_some_and(|v| !v.is_empty())
     );
 }

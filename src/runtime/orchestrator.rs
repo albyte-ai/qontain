@@ -287,6 +287,7 @@ impl Orchestrator {
                     channel: channel.to_string(),
                     to_agent: wire.to.clone(),
                     to_addr,
+                    schema: wire.schema.clone(),
                 })
                 .await;
         }

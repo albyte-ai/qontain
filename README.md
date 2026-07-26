@@ -112,10 +112,17 @@ networks:
     driver: bridge
     internal: true
 
-# Agents talk ONLY along declared wires (via the broker, logged)
+# Agents talk ONLY along declared wires (via the broker, logged).
+# A wire may declare a schema — non-conforming payloads are rejected (422).
 wires:
   - from: researcher.findings
     to: coder
+    schema:
+      type: object
+      required: [topic, confidence]
+      properties:
+        topic: {type: string}
+        confidence: {type: number}
   - from: coder.review-request
     to: reviewer
 ```
@@ -170,6 +177,8 @@ qontain build    Build an agent image from a Qontainfile
 qontain run      Run an agent in an isolated container
 qontain compose  Manage multi-agent topologies
 qontain ps       List running agents
+qontain top      Live per-agent usage: tokens, cost, tool calls, budget left
+qontain events   Flight recorder: every egress/tool/channel event per run
 qontain logs     View agent output and port communication
 qontain inspect  Network traffic, token usage, tool calls
 qontain stop     Stop a running agent
@@ -197,6 +206,8 @@ qontain init     Create a new Qontainfile
 - [x] Deterministic replay: `qontain compose replay <run-id>` re-serves recorded LLM responses
 - [x] Budget enforcement engine (duration via monitor; tokens/cost/tool-calls via broker admission control)
 - [x] Agent-to-agent channels: declared `wires:` routed and logged through the broker
+- [x] Typed channels: per-wire JSON-Schema contracts enforced at the broker (422 on violation)
+- [x] `qontain top`: live per-agent tokens/cost/tool-calls with budget remaining
 - [x] Tool brokering: `tools_allowed` + `max_tool_calls` enforced host-side
 - [x] Detached supervisor: `compose up --detach` keeps broker/recorder/budgets alive in a background process; `compose down` stops it
 - [ ] Image registry (push/pull)

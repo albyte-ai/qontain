@@ -6,6 +6,7 @@ mod logs;
 mod ps;
 mod run;
 mod stop;
+mod top;
 
 use clap::{Parser, Subcommand};
 use qontain::runtime::container::{
@@ -42,6 +43,8 @@ pub enum Command {
     Stop(stop::StopArgs),
     /// Show the flight recorder for a run (egress, tool calls, channel messages)
     Events(events::EventsArgs),
+    /// Live per-agent usage: tokens, cost, requests, tool calls, budget left
+    Top(top::TopArgs),
     /// Initialize a new Qontainfile in the current directory
     Init,
 }
@@ -63,6 +66,7 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
         Command::Inspect(args) => inspect::execute(args, runtime.as_ref()).await,
         Command::Stop(args) => stop::execute(args, runtime.as_ref()).await,
         Command::Events(args) => events::execute(args).await,
+        Command::Top(args) => top::execute(args).await,
         Command::Init => init_project().await,
     }
 }

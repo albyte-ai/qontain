@@ -360,3 +360,47 @@ wires:
 "#;
     assert!(ComposeSpec::parse(yaml).is_err());
 }
+
+#[test]
+fn wire_schema_parses_from_yaml() {
+    let yaml = r#"
+agents:
+  researcher:
+    image: researcher:latest
+  coder:
+    image: coder:latest
+wires:
+  - from: researcher.findings
+    to: coder
+    schema:
+      type: object
+      required: [topic]
+      properties:
+        topic:
+          type: string
+"#;
+    let spec = ComposeSpec::parse(yaml).unwrap();
+    let schema = spec.wires[0].schema.as_ref().unwrap();
+    assert_eq!(schema.get("type").and_then(|v| v.as_str()), Some("object"));
+    // The parsed schema actually validates
+    let errors = qontain::spec::schema::validate(schema, &serde_json::json!({"topic": "x"}));
+    assert!(errors.is_empty());
+    let errors = qontain::spec::schema::validate(schema, &serde_json::json!({}));
+    assert!(!errors.is_empty());
+}
+
+#[test]
+fn wire_without_schema_defaults_to_none() {
+    let yaml = r#"
+agents:
+  a:
+    image: a:latest
+  b:
+    image: b:latest
+wires:
+  - from: a.out
+    to: b
+"#;
+    let spec = ComposeSpec::parse(yaml).unwrap();
+    assert!(spec.wires[0].schema.is_none());
+}
