@@ -58,7 +58,15 @@ impl Orchestrator {
     }
 
     pub async fn up(&self, compose: &ComposeSpec, detach: bool) -> Result<()> {
-        self.up_inner(compose, detach, None).await
+        self.launch(compose, None).await?;
+
+        if !detach {
+            println!("\nAll agents running. Press Ctrl+C to stop.");
+            tokio::signal::ctrl_c().await?;
+            self.down(compose).await?;
+        }
+
+        Ok(())
     }
 
     /// Re-run a topology against the recorded responses of a prior run.
@@ -72,15 +80,90 @@ impl Orchestrator {
             run_id,
             events.len()
         );
-        self.up_inner(compose, detach, Some(cache)).await
+        self.launch(compose, Some(cache)).await?;
+
+        if !detach {
+            println!("\nAll agents running. Press Ctrl+C to stop.");
+            tokio::signal::ctrl_c().await?;
+            self.down(compose).await?;
+        }
+
+        Ok(())
     }
 
-    async fn up_inner(
+    /// Run as the background supervisor for a detached compose run: start
+    /// everything (broker, flight recorder, agents, budget monitor), write
+    /// the supervisor state file, then stay alive until every agent has
+    /// exited or SIGTERM arrives. Cleans up agents and state on the way out.
+    pub async fn supervise(
         &self,
         compose: &ComposeSpec,
-        detach: bool,
-        replay: Option<crate::network::broker::ReplayCache>,
+        compose_file: &str,
+        replay_run: Option<&str>,
     ) -> Result<()> {
+        let replay = match replay_run {
+            Some(run_id) => {
+                let events = crate::state::events::EventLog::read(run_id)?;
+                Some(crate::network::broker::ReplayCache::from_events(&events))
+            }
+            None => None,
+        };
+
+        let broker_port = self.launch(compose, replay).await?;
+
+        crate::state::supervisor::write(&crate::state::supervisor::SupervisorState {
+            pid: std::process::id(),
+            broker_port,
+            compose_file: compose_file.to_string(),
+            started_at: now_secs(),
+        })?;
+        println!("Supervisor running (pid {})", std::process::id());
+
+        // Stay alive until all agents exit or we're told to stop.
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
+                    if !self.any_agent_alive(compose)? {
+                        println!("All agents have exited; supervisor exiting");
+                        break;
+                    }
+                }
+                _ = sigterm.recv() => {
+                    println!("SIGTERM received; stopping agents");
+                    break;
+                }
+                _ = tokio::signal::ctrl_c() => {
+                    println!("Interrupted; stopping agents");
+                    break;
+                }
+            }
+        }
+
+        let _ = self.down(compose).await;
+        let _ = crate::state::supervisor::remove(std::path::Path::new(compose_file));
+        Ok(())
+    }
+
+    fn any_agent_alive(&self, compose: &ComposeSpec) -> Result<bool> {
+        for name in compose.agents.keys() {
+            if let Some(agent) = self.runtime.agent_state(name)?
+                && crate::state::StateStore::new()?.is_agent_alive(agent.pid)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Start the broker, all agents (in dependency order with readiness
+    /// gating), and the budget monitor. Returns the broker port, if started.
+    async fn launch(
+        &self,
+        compose: &ComposeSpec,
+        replay: Option<crate::network::broker::ReplayCache>,
+    ) -> Result<Option<u16>> {
         let order = compose.startup_order()?;
         let mock = mock_mode();
 
@@ -93,9 +176,9 @@ impl Orchestrator {
             .collect();
 
         // --- Egress broker: the semantic gateway every agent's outbound
-        // LLM/API traffic transits. Foreground mode only (like the budget
-        // monitor, it lives inside this process).
-        let broker = if !mock && !detach {
+        // LLM/API traffic transits. Lives in this process — the foreground
+        // run or the detached supervisor.
+        let broker = if !mock {
             Some(Self::start_broker(compose, replay).await?)
         } else {
             None
@@ -161,25 +244,12 @@ impl Orchestrator {
         }
 
         if !budgets.is_empty() {
-            if detach {
-                println!(
-                    "  Warning: budgets declared but enforcement requires foreground mode \
-                     (run without --detach); a persistent daemon is on the roadmap"
-                );
-            } else {
-                let monitor = BudgetMonitor::new(crate::state::StateStore::new()?)?;
-                tokio::spawn(async move { monitor.run(budgets).await });
-                println!("  Budget monitor running");
-            }
+            let monitor = BudgetMonitor::new(crate::state::StateStore::new()?)?;
+            tokio::spawn(async move { monitor.run(budgets).await });
+            println!("  Budget monitor running");
         }
 
-        if !detach {
-            println!("\nAll agents running. Press Ctrl+C to stop.");
-            tokio::signal::ctrl_c().await?;
-            self.down(compose).await?;
-        }
-
-        Ok(())
+        Ok(broker.map(|(_, port)| port))
     }
 
     /// Start the egress broker for a compose run: attach a flight recorder,

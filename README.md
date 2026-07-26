@@ -198,6 +198,7 @@ qontain init     Create a new Qontainfile
 - [x] Budget enforcement engine (duration via monitor; tokens/cost/tool-calls via broker admission control)
 - [x] Agent-to-agent channels: declared `wires:` routed and logged through the broker
 - [x] Tool brokering: `tools_allowed` + `max_tool_calls` enforced host-side
+- [x] Detached supervisor: `compose up --detach` keeps broker/recorder/budgets alive in a background process; `compose down` stops it
 - [ ] Image registry (push/pull)
 - [ ] Web dashboard
 - [ ] Python/TypeScript SDKs for agent developers

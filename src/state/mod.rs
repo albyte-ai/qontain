@@ -1,4 +1,5 @@
 pub mod events;
+pub mod supervisor;
 pub mod usage;
 
 use anyhow::Result;
