@@ -75,7 +75,9 @@ impl StateStore {
     }
 
     pub fn is_agent_alive(&self, pid: u32) -> bool {
-        PathBuf::from(format!("/proc/{}", pid)).exists()
+        // pid 0 marks externally-managed agents (docker); their liveness
+        // is determined by their manager, never by /proc.
+        pid != 0 && PathBuf::from(format!("/proc/{}", pid)).exists()
     }
 
     pub fn cleanup_dead_agents(&self) -> Result<()> {
@@ -84,7 +86,9 @@ impl StateStore {
             agents: HashMap::new(),
         };
         for (id, agent) in store.agents {
-            if self.is_agent_alive(agent.pid) {
+            // Externally-managed agents (pid 0, e.g. docker) are cleaned
+            // up by their own manager on stop — never by /proc scanning.
+            if agent.pid == 0 || self.is_agent_alive(agent.pid) {
                 cleaned.agents.insert(id, agent);
             }
         }

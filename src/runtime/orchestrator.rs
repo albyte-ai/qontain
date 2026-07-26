@@ -49,10 +49,10 @@ impl Orchestrator {
             budget: service.budget.clone(),
             env: Default::default(),
             volumes: service.volumes.clone(),
-            entrypoint: service
-                .entrypoint
-                .clone()
-                .unwrap_or_else(|| "/entrypoint.sh".to_string()),
+            // Empty entrypoint = defer to the image's own CMD/ENTRYPOINT.
+            // (A forced default like "/entrypoint.sh" breaks every image
+            // that doesn't ship that exact file.)
+            entrypoint: service.entrypoint.clone().unwrap_or_default(),
             healthcheck: service.healthcheck.clone(),
         }
     }
@@ -125,7 +125,7 @@ impl Orchestrator {
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
-                    if !self.any_agent_alive(compose)? {
+                    if !self.any_agent_alive(compose).await? {
                         println!("All agents have exited; supervisor exiting");
                         break;
                     }
@@ -146,11 +146,9 @@ impl Orchestrator {
         Ok(())
     }
 
-    fn any_agent_alive(&self, compose: &ComposeSpec) -> Result<bool> {
+    async fn any_agent_alive(&self, compose: &ComposeSpec) -> Result<bool> {
         for name in compose.agents.keys() {
-            if let Some(agent) = self.runtime.agent_state(name)?
-                && crate::state::StateStore::new()?.is_agent_alive(agent.pid)
-            {
+            if self.runtime.is_agent_running(name).await? {
                 return Ok(true);
             }
         }
@@ -332,14 +330,17 @@ impl Orchestrator {
     }
 
     pub async fn down(&self, compose: &ComposeSpec) -> Result<()> {
+        // Use a short per-agent docker stop grace period. Serial teardown
+        // with the old 10s grace multiplied by the agent count (3 × 10s =
+        // 30s) was long enough to trip the supervisor's own shutdown
+        // watchdog and leave a network orphaned. 3s keeps total teardown
+        // bounded (agents that ignore SIGTERM are SIGKILLed after 3s each).
         let order = compose.startup_order()?;
-
         for agent_name in order.iter().rev() {
             println!("  Stopping {} ...", agent_name);
-            let _ = self.runtime.stop_agent(agent_name, false, 10).await;
+            let _ = self.runtime.stop_agent(agent_name, false, 3).await;
             tracing::info!(agent = %agent_name, "Agent stopped");
         }
-
         Ok(())
     }
 

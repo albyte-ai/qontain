@@ -217,6 +217,27 @@ impl Runtime for ContainerRuntime {
         tracing::info!(agent = %id_or_name, force, "Stopping agent");
 
         if let Some(agent) = self.state.get_agent(id_or_name)? {
+            // Docker-managed agent (pid 0): stop via the docker API. NEVER
+            // signal pid 0 — kill(0, sig) signals the whole process group.
+            if agent.pid == 0 {
+                #[cfg(feature = "docker")]
+                if let Some(docker) = &self.docker {
+                    if force {
+                        let _ = docker.kill(&agent.id).await;
+                    } else {
+                        let _ = docker.stop(&agent.id, _timeout as i64).await;
+                    }
+                    let _ = docker.remove(&agent.id, true).await;
+                    // Tear down the per-agent isolation network (created in
+                    // start_docker_agent as "qontain-<name>").
+                    let _ = docker
+                        .remove_network(&format!("qontain-{}", agent.name))
+                        .await;
+                }
+                self.state.remove_agent(&agent.id)?;
+                return Ok(());
+            }
+
             let pid = nix::unistd::Pid::from_raw(agent.pid as i32);
             if force {
                 let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
@@ -245,17 +266,25 @@ impl Runtime for ContainerRuntime {
         let agents = self.state.list_agents()?;
 
         if !agents.is_empty() {
-            return Ok(agents
-                .into_iter()
-                .map(|a| AgentInstance {
-                    id: a.id,
-                    name: a.name,
-                    image: a.image,
-                    status: if self.state.is_agent_alive(a.pid) {
+            let mut result = Vec::with_capacity(agents.len());
+            for a in agents {
+                let status = if a.pid == 0 {
+                    // Docker-managed: ask the daemon
+                    if self.is_agent_running(&a.id).await.unwrap_or(false) {
                         "running".to_string()
                     } else {
                         "stopped".to_string()
-                    },
+                    }
+                } else if self.state.is_agent_alive(a.pid) {
+                    "running".to_string()
+                } else {
+                    "stopped".to_string()
+                };
+                result.push(AgentInstance {
+                    id: a.id,
+                    name: a.name,
+                    image: a.image,
+                    status,
                     ports: a
                         .ports
                         .iter()
@@ -266,8 +295,9 @@ impl Runtime for ContainerRuntime {
                         })
                         .collect(),
                     started_at: a.started_at,
-                })
-                .collect());
+                });
+            }
+            return Ok(result);
         }
 
         #[cfg(feature = "docker")]
@@ -397,6 +427,28 @@ impl ContainerRuntime {
         self.state.get_agent(id_or_name)
     }
 
+    /// Liveness that understands both native (pid) and docker (pid 0)
+    /// agents. Docker liveness is checked against the docker daemon.
+    pub async fn is_agent_running(&self, id_or_name: &str) -> Result<bool> {
+        let Some(agent) = self.state.get_agent(id_or_name)? else {
+            return Ok(false);
+        };
+
+        if agent.pid != 0 {
+            return Ok(self.state.is_agent_alive(agent.pid));
+        }
+
+        #[cfg(feature = "docker")]
+        if let Some(docker) = &self.docker {
+            if let Ok(info) = docker.inspect_container(&agent.id).await {
+                return Ok(info.status.to_lowercase().contains("running"));
+            }
+            return Ok(false);
+        }
+
+        Ok(false)
+    }
+
     pub async fn new() -> Result<Self> {
         let state = crate::state::StateStore::new()?;
         let _ = state.cleanup_dead_agents();
@@ -449,6 +501,21 @@ impl ContainerRuntime {
             env.push(format!("{}={}", k, v));
         }
 
+        // Point standard LLM SDKs at the egress broker. Docker containers
+        // reach the host via host.docker.internal (mapped to host-gateway).
+        let mut extra_hosts = Vec::new();
+        if let Some(broker_port) = config.broker_port {
+            let base = format!("http://host.docker.internal:{}", broker_port);
+            env.push(format!(
+                "ANTHROPIC_BASE_URL={}/egress/api.anthropic.com",
+                base
+            ));
+            env.push(format!("OPENAI_BASE_URL={}/egress/api.openai.com/v1", base));
+            env.push(format!("QONTAIN_EGRESS={}/egress", base));
+            env.push(format!("QONTAIN_BROKER={}", base));
+            extra_hosts.push("host.docker.internal:host-gateway".to_string());
+        }
+
         let isolation = super::isolation::IsolationBackend::from_spec(spec)?;
         let (memory_bytes, cpu_quota) = match &isolation {
             super::isolation::IsolationBackend::Container(backend) => (
@@ -458,19 +525,62 @@ impl ContainerRuntime {
             _ => (None, None),
         };
 
+        // Empty entrypoint -> no command override, the image's CMD runs.
+        let command = if spec.entrypoint.is_empty() {
+            vec![]
+        } else {
+            vec![spec.entrypoint.clone()]
+        };
+
+        // Isolate each agent on its own bridge network so agents cannot
+        // reach each other by container IP (the "only declared ports"
+        // guarantee). NOT internal: the agent still needs the host gateway
+        // to reach the egress broker; direct internet is instead cut off by
+        // the broker allowlist. When brokered egress is disabled (broker_port
+        // is None) we leave the default network so the agent still works.
+        let network_mode = if config.broker_port.is_some() {
+            Some(docker.create_agent_network(&config.name, false).await?)
+        } else {
+            config.network.clone()
+        };
+
         let docker_config = qontain_docker::DockerContainerConfig {
             name: config.name.clone(),
-            image,
-            command: vec![spec.entrypoint.clone()],
+            image: image.clone(),
+            command,
             env,
             ports,
             volumes,
             memory_bytes,
             cpu_quota,
-            network_mode: config.network.clone(),
+            network_mode,
+            extra_hosts,
         };
 
         let container = docker.create_and_start(&docker_config).await?;
+
+        // Register in the state store so the orchestrator can look up the
+        // container IP for broker policy registration, and so ps/inspect/
+        // stop see docker agents uniformly with native ones.
+        let info = docker.inspect_container(&container.id).await?;
+        self.state.register_agent(crate::state::AgentState {
+            id: container.id.clone(),
+            name: config.name.clone(),
+            image,
+            // Docker manages the process; no host pid to signal. PID 0 is
+            // never alive, so liveness for docker agents is checked via
+            // the docker branch, not /proc.
+            pid: 0,
+            ports: parse_port_pairs(&config.ports).unwrap_or_default(),
+            started_at: chrono_now(),
+            isolation: "docker".to_string(),
+            cgroup_path: None,
+            container_ip: if info.ip_address.is_empty() {
+                None
+            } else {
+                Some(info.ip_address)
+            },
+        })?;
 
         tracing::info!(
             "Agent started in Docker: name={} id={}",
@@ -578,6 +688,20 @@ impl ContainerRuntime {
 
         Ok(agent_id)
     }
+}
+
+/// Parse "host:container" port args into pairs, skipping malformed entries.
+#[cfg(feature = "docker")]
+fn parse_port_pairs(port_args: &[String]) -> Result<Vec<(u16, u16)>> {
+    let mut ports = Vec::new();
+    for arg in port_args {
+        if let Some((h, c)) = arg.split_once(':')
+            && let (Ok(host), Ok(container)) = (h.parse::<u16>(), c.parse::<u16>())
+        {
+            ports.push((host, container));
+        }
+    }
+    Ok(ports)
 }
 
 fn chrono_now() -> String {
