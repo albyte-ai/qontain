@@ -10,6 +10,28 @@ pub struct ComposeSpec {
     pub agents: BTreeMap<String, AgentService>,
     #[serde(default)]
     pub networks: HashMap<String, NetworkConfig>,
+    /// Declared agent-to-agent channels: "researcher.findings -> coder".
+    /// Messages flow ONLY along declared wires; everything else is denied.
+    #[serde(default)]
+    pub wires: Vec<WireSpec>,
+}
+
+/// One wire declaration: `from: researcher.findings` / `to: coder`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireSpec {
+    /// Source as "agent.channel".
+    pub from: String,
+    /// Destination agent name.
+    pub to: String,
+}
+
+impl WireSpec {
+    /// Split "agent.channel" into (agent, channel).
+    pub fn source_parts(&self) -> anyhow::Result<(&str, &str)> {
+        self.from.split_once('.').ok_or_else(|| {
+            anyhow::anyhow!("Wire 'from' must be 'agent.channel', got '{}'", self.from)
+        })
+    }
 }
 
 fn default_version() -> String {
@@ -129,6 +151,27 @@ impl ComposeSpec {
                 if !all_host_ports.insert(host_port.to_string()) {
                     anyhow::bail!("Duplicate host port '{}' in agent '{}'", host_port, name);
                 }
+            }
+        }
+
+        for wire in &self.wires {
+            let (from_agent, channel) = wire.source_parts()?;
+            if !self.agents.contains_key(from_agent) {
+                anyhow::bail!(
+                    "Wire '{}' references source agent '{}' which is not defined",
+                    wire.from,
+                    from_agent
+                );
+            }
+            if !self.agents.contains_key(&wire.to) {
+                anyhow::bail!(
+                    "Wire '{}' references destination agent '{}' which is not defined",
+                    wire.from,
+                    wire.to
+                );
+            }
+            if channel.is_empty() {
+                anyhow::bail!("Wire '{}' has an empty channel name", wire.from);
             }
         }
 

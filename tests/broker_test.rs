@@ -49,6 +49,7 @@ fn policy(upstream: &SocketAddr, budget: Option<Budget>) -> AgentPolicy {
         source_ips: vec!["127.0.0.1".into()],
         allowed_hosts: vec![format!("127.0.0.1:{}", upstream.port())],
         budget,
+        tools_allowed: vec!["web-search".into()],
     }
 }
 
@@ -266,6 +267,7 @@ fn subdomain_matching_respects_dot_boundary() {
         source_ips: vec![],
         allowed_hosts: vec!["anthropic.com".into()],
         budget: None,
+        tools_allowed: vec![],
     };
     // Exposed via the private allows() — test through the public behavior:
     // we can't call allows() directly, so mirror the rule here to document it.

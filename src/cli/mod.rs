@@ -1,5 +1,6 @@
 mod build;
 mod compose;
+mod events;
 mod inspect;
 mod logs;
 mod ps;
@@ -39,6 +40,8 @@ pub enum Command {
     Inspect(inspect::InspectArgs),
     /// Stop a running agent
     Stop(stop::StopArgs),
+    /// Show the flight recorder for a run (egress, tool calls, channel messages)
+    Events(events::EventsArgs),
     /// Initialize a new Qontainfile in the current directory
     Init,
 }
@@ -59,6 +62,7 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
         Command::Logs(args) => logs::execute(args, runtime.as_ref()).await,
         Command::Inspect(args) => inspect::execute(args, runtime.as_ref()).await,
         Command::Stop(args) => stop::execute(args, runtime.as_ref()).await,
+        Command::Events(args) => events::execute(args).await,
         Command::Init => init_project().await,
     }
 }

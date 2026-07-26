@@ -29,6 +29,15 @@ pub enum ComposeAction {
         #[arg(short, long, default_value = "qontain-compose.yaml")]
         file: String,
     },
+    /// Re-run the topology against a recorded run's responses (no live egress)
+    Replay {
+        /// Run ID from `qontain events --list`
+        run_id: String,
+        #[arg(short, long, default_value = "qontain-compose.yaml")]
+        file: String,
+        #[arg(short, long, default_value_t = false)]
+        detach: bool,
+    },
 }
 
 pub async fn execute(args: ComposeArgs) -> anyhow::Result<()> {
@@ -54,6 +63,15 @@ pub async fn execute(args: ComposeArgs) -> anyhow::Result<()> {
             let compose = ComposeSpec::from_file(&file)?;
             let orchestrator = Orchestrator::new().await?;
             orchestrator.status(&compose).await?;
+        }
+        ComposeAction::Replay {
+            run_id,
+            file,
+            detach,
+        } => {
+            let compose = ComposeSpec::from_file(&file)?;
+            let orchestrator = Orchestrator::new().await?;
+            orchestrator.replay(&compose, &run_id, detach).await?;
         }
     }
     Ok(())

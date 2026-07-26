@@ -111,10 +111,24 @@ networks:
   agent-net:
     driver: bridge
     internal: true
+
+# Agents talk ONLY along declared wires (via the broker, logged)
+wires:
+  - from: researcher.findings
+    to: coder
+  - from: coder.review-request
+    to: reviewer
 ```
 
 ```bash
 qontain compose up -f qontain-compose.yaml
+
+# Inspect the flight recorder afterwards
+qontain events --list
+qontain events <run-id>
+
+# Re-run the whole topology against recorded LLM responses — free, offline
+qontain compose replay <run-id>
 ```
 
 ## Architecture
@@ -179,9 +193,11 @@ qontain init     Create a new Qontainfile
 - [ ] microVM backend (Firecracker/libkrun)
 - [ ] Container backend (OCI/runc fallback)
 - [x] Egress broker: per-agent attribution, hostname allowlist, token metering, budget admission control
-- [ ] Port proxy with traffic logging
-- [x] Budget enforcement engine (duration via monitor; tokens/cost via egress broker admission control)
-- [ ] Agent-to-agent service discovery
+- [x] Flight recorder: per-run event log of every egress/tool/channel event (`qontain events`)
+- [x] Deterministic replay: `qontain compose replay <run-id>` re-serves recorded LLM responses
+- [x] Budget enforcement engine (duration via monitor; tokens/cost/tool-calls via broker admission control)
+- [x] Agent-to-agent channels: declared `wires:` routed and logged through the broker
+- [x] Tool brokering: `tools_allowed` + `max_tool_calls` enforced host-side
 - [ ] Image registry (push/pull)
 - [ ] Web dashboard
 - [ ] Python/TypeScript SDKs for agent developers

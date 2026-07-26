@@ -346,3 +346,42 @@ agents:
     let result = Orchestrator::wait_ready("sick", &compose.agents["sick"], &deps).await;
     assert!(result.is_err());
 }
+
+#[tokio::test]
+async fn start_broker_wires_and_serves_from_compose() {
+    // Isolated HOME so the event log and usage store don't touch ~/.qontain
+    let home = tempfile::tempdir().unwrap();
+    unsafe {
+        std::env::set_var("HOME", home.path());
+    }
+
+    let compose = ComposeSpec::parse(
+        r#"
+agents:
+  researcher:
+    image: researcher:latest
+    ports: ["18201:8080"]
+  coder:
+    image: coder:latest
+    ports: ["18202:8080"]
+wires:
+  - from: researcher.findings
+    to: coder
+"#,
+    )
+    .unwrap();
+
+    let (_broker, port) = Orchestrator::start_broker(&compose, None).await.unwrap();
+    assert!(port > 0);
+
+    // The broker is live and healthy
+    let resp = reqwest::get(format!("http://127.0.0.1:{}/healthz", port))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    // The flight recorder file exists under this HOME
+    let events_dir = home.path().join(".qontain").join("events");
+    let count = std::fs::read_dir(&events_dir).unwrap().count();
+    assert_eq!(count, 1);
+}
