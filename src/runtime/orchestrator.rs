@@ -182,7 +182,9 @@ impl Orchestrator {
             None
         };
 
-        let mut budgets: Vec<(String, crate::spec::Budget, u64)> = Vec::new();
+        // (agent_id for state lookup/signaling, agent_name for usage lookup,
+        // budget, started_at). id and name differ (id is the container id).
+        let mut budgets: Vec<(String, String, crate::spec::Budget, u64)> = Vec::new();
 
         for agent_name in &order {
             let service = &compose.agents[agent_name];
@@ -228,7 +230,7 @@ impl Orchestrator {
             }
 
             if let Some(budget) = &service.budget {
-                budgets.push((agent_id, budget.clone(), now_secs()));
+                budgets.push((agent_id, agent_name.clone(), budget.clone(), now_secs()));
             }
 
             tracing::info!(

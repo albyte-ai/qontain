@@ -202,6 +202,18 @@ impl UsageStore {
         Ok(true)
     }
 
+    /// Unconditionally hold an egress reservation without a budget check.
+    /// Used for `on_exceed: warn`, where an over-budget request is allowed
+    /// through (soft limit) but must still be counted so accounting and the
+    /// eventual `release_egress` stay balanced.
+    pub fn force_reserve_egress(&self, agent: &str, est_tokens: u64, est_cost: f64) {
+        let key = (self.path.clone(), agent.to_string());
+        let mut res_map = reservations().lock().unwrap();
+        let entry = res_map.entry(key).or_default();
+        entry.tokens += est_tokens.max(1);
+        entry.cost += est_cost;
+    }
+
     /// Release a previously-held egress reservation (call once per admitted
     /// request, after the response is metered). Saturating so double-release
     /// or over-release can never underflow.

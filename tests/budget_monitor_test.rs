@@ -63,6 +63,7 @@ async fn monitor_kills_agent_on_duration_exceeded() {
     monitor
         .run(vec![(
             "over-budget".into(),
+            "over-budget-agent".into(),
             duration_budget(BudgetAction::Stop),
             past_start(),
         )])
@@ -91,6 +92,7 @@ async fn monitor_pauses_agent_when_action_is_pause() {
         monitor
             .run(vec![(
                 "pausey".into(),
+                "pausey-agent".into(),
                 duration_budget(BudgetAction::Pause),
                 past_start(),
             )])
@@ -129,6 +131,7 @@ async fn monitor_exits_when_no_agents_alive() {
         Duration::from_secs(2),
         monitor.run(vec![(
             "ghost".into(),
+            "ghost-agent".into(),
             duration_budget(BudgetAction::Stop),
             past_start(),
         )]),
@@ -158,7 +161,14 @@ async fn monitor_leaves_agent_alone_when_under_budget() {
 
     let monitor = BudgetMonitor::with_interval(store, Duration::from_millis(50));
     let handle = tokio::spawn(async move {
-        monitor.run(vec![("healthy".into(), generous, now)]).await;
+        monitor
+            .run(vec![(
+                "healthy".into(),
+                "healthy-agent".into(),
+                generous,
+                now,
+            )])
+            .await;
     });
 
     tokio::time::sleep(Duration::from_millis(400)).await;
@@ -169,4 +179,50 @@ async fn monitor_leaves_agent_alone_when_under_budget() {
     handle.abort();
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[tokio::test]
+async fn monitor_enforces_token_budget_from_usage_store() {
+    // Regression: the monitor previously built an all-zero UsageTracker and
+    // could only ever trip max_duration_secs. It must now load real usage
+    // (keyed by agent NAME) and kill on a token overage.
+    use qontain::state::usage::UsageStore;
+    let (store, _d1) = test_store();
+    let usage_dir = tempfile::tempdir().unwrap();
+    let usage = UsageStore::with_path(usage_dir.path().join("usage.json")).unwrap();
+
+    let mut child = spawn_sleeper();
+    let pid = child.id();
+    // id "tok1", name "tok1-agent" (matches register()'s naming)
+    register(&store, "tok1", pid);
+    // Record usage OVER the token budget, under the agent NAME.
+    usage.record("tok1-agent", 3000, 0, 0.0, 0, 0).unwrap();
+
+    let budget = Budget {
+        max_tokens: Some(1000),
+        max_cost_usd: None,
+        max_duration_secs: None, // ONLY token budget -> proves non-duration path
+        max_tool_calls: None,
+        on_exceed: BudgetAction::Stop,
+    };
+
+    let monitor = BudgetMonitor::with_usage(store, usage, Duration::from_millis(100));
+    monitor
+        .run(vec![(
+            "tok1".into(),
+            "tok1-agent".into(),
+            budget,
+            // started just now, so duration can't be what trips it
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )])
+        .await;
+
+    let status = child.wait().unwrap();
+    assert!(
+        !status.success(),
+        "monitor should have killed the over-token agent"
+    );
 }

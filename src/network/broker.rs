@@ -327,28 +327,61 @@ async fn handle_egress(
             est_cost,
         ) {
             Ok(true) => {}
+            // Over budget: honor the policy's on_exceed action. `warn` is a
+            // SOFT limit — log and let the request through (still reserving
+            // so accounting balances); `stop`/`pause` are HARD — deny with
+            // 429. Previously every action denied, silently breaking `warn`.
             Ok(false) => {
                 let usage = state.usage.get(&agent).unwrap_or_default();
-                tracing::warn!(
-                    agent = %agent,
-                    tokens = usage.total_tokens(),
-                    cost = usage.cost_usd,
-                    "Egress denied: budget exhausted"
-                );
-                state.log(
-                    events::kind::EGRESS_DENIED,
-                    &agent,
-                    serde_json::json!({
-                        "host": host,
-                        "reason": "budget_exhausted",
-                        "tokens": usage.total_tokens(),
-                        "cost_usd": usage.cost_usd,
-                    }),
-                );
-                return deny(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "budget exhausted: request denied by admission control",
-                );
+                match budget.on_exceed {
+                    crate::spec::BudgetAction::Warn => {
+                        tracing::warn!(
+                            agent = %agent,
+                            tokens = usage.total_tokens(),
+                            cost = usage.cost_usd,
+                            "Budget exceeded (on_exceed=warn) — allowing request"
+                        );
+                        state.log(
+                            events::kind::EGRESS_DENIED,
+                            &agent,
+                            serde_json::json!({
+                                "host": host,
+                                "reason": "budget_exceeded_warn",
+                                "action": "allowed",
+                                "tokens": usage.total_tokens(),
+                                "cost_usd": usage.cost_usd,
+                            }),
+                        );
+                        // Count this request's estimate even though we let it
+                        // through, so release_egress below stays balanced.
+                        state
+                            .usage
+                            .force_reserve_egress(&agent, est_tokens, est_cost);
+                    }
+                    crate::spec::BudgetAction::Stop | crate::spec::BudgetAction::Pause => {
+                        tracing::warn!(
+                            agent = %agent,
+                            tokens = usage.total_tokens(),
+                            cost = usage.cost_usd,
+                            action = ?budget.on_exceed,
+                            "Egress denied: budget exhausted"
+                        );
+                        state.log(
+                            events::kind::EGRESS_DENIED,
+                            &agent,
+                            serde_json::json!({
+                                "host": host,
+                                "reason": "budget_exhausted",
+                                "tokens": usage.total_tokens(),
+                                "cost_usd": usage.cost_usd,
+                            }),
+                        );
+                        return deny(
+                            StatusCode::TOO_MANY_REQUESTS,
+                            "budget exhausted: request denied by admission control",
+                        );
+                    }
+                }
             }
             Err(e) => {
                 tracing::error!(agent = %agent, error = %e, "Usage store reserve failed");
