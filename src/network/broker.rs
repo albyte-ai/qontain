@@ -462,10 +462,10 @@ async fn handle_egress(
     // 1000-token budget). The reservation is released and reconciled with
     // actual usage after the response. `est_*` stay in scope for release.
     let (est_tokens, est_cost) = estimate_request_cost(&body);
-    let has_budget = policy
-        .budget
-        .as_ref()
-        .is_some_and(|b| b.max_tokens.is_some() || b.max_cost_usd.is_some());
+    // The reservation held for this request (if any budget applies), freed
+    // on every exit path below. An individual id (not a running sum) so a
+    // lost release just expires via TTL instead of corrupting a counter.
+    let mut reservation: Option<crate::state::usage::ReservationId> = None;
     if let Some(budget) = &policy.budget {
         match state.usage.try_reserve_egress(
             &agent,
@@ -474,12 +474,12 @@ async fn handle_egress(
             est_tokens,
             est_cost,
         ) {
-            Ok(true) => {}
+            Ok(Some(id)) => reservation = Some(id),
             // Over budget: honor the policy's on_exceed action. `warn` is a
             // SOFT limit — log and let the request through (still reserving
             // so accounting balances); `stop`/`pause` are HARD — deny with
             // 429. Previously every action denied, silently breaking `warn`.
-            Ok(false) => {
+            Ok(None) => {
                 let usage = state.usage.get(&agent).unwrap_or_default();
                 match budget.on_exceed {
                     crate::spec::BudgetAction::Warn => {
@@ -502,9 +502,11 @@ async fn handle_egress(
                         );
                         // Count this request's estimate even though we let it
                         // through, so release_egress below stays balanced.
-                        state
-                            .usage
-                            .force_reserve_egress(&agent, est_tokens, est_cost);
+                        reservation = Some(
+                            state
+                                .usage
+                                .force_reserve_egress(&agent, est_tokens, est_cost),
+                        );
                     }
                     crate::spec::BudgetAction::Stop | crate::spec::BudgetAction::Pause => {
                         tracing::warn!(
@@ -546,8 +548,8 @@ async fn handle_egress(
         let mut replay = state.replay.write().await;
         if let Some(cache) = replay.as_mut() {
             // Replay spends no real budget: release the reservation.
-            if has_budget {
-                state.usage.release_egress(&agent, est_tokens, est_cost);
+            if let Some(id) = reservation {
+                state.usage.release_egress(&agent, id);
             }
             return match cache.next_for(&agent) {
                 Some((status, recorded_body)) => {
@@ -589,8 +591,8 @@ async fn handle_egress(
         Err(e) => {
             tracing::error!(%req_id, agent = %agent, %url, error = %e, "Upstream request failed");
             state.metrics.inc_upstream_error();
-            if has_budget {
-                state.usage.release_egress(&agent, est_tokens, est_cost);
+            if let Some(id) = reservation {
+                state.usage.release_egress(&agent, id);
             }
             return deny(StatusCode::BAD_GATEWAY, "upstream request failed");
         }
@@ -617,6 +619,7 @@ async fn handle_egress(
     let meter_host = host.clone();
     let meter_path = path.clone();
     let meter_req_id = req_id.clone();
+    let meter_reservation = reservation;
 
     tokio::spawn(async move {
         let mut upstream = response.bytes_stream();
@@ -673,10 +676,8 @@ async fn handle_egress(
             tracing::error!(req_id = %meter_req_id, agent = %meter_agent, error = %e, "Failed to record usage");
         }
         meter_state.metrics.add_usage(prompt, completion, cost);
-        if has_budget {
-            meter_state
-                .usage
-                .release_egress(&meter_agent, est_tokens, est_cost);
+        if let Some(id) = meter_reservation {
+            meter_state.usage.release_egress(&meter_agent, id);
         }
 
         tracing::info!(
