@@ -136,8 +136,11 @@ pub async fn build_broker(
     config: &BrokerConfig,
     addr: SocketAddr,
     token: Option<String>,
+    metrics_auth: bool,
 ) -> anyhow::Result<(SocketAddr, qontain::network::broker::BoundBroker, String)> {
-    let broker = EgressBroker::new(UsageStore::new()?).with_auth_token(token);
+    let broker = EgressBroker::new(UsageStore::new()?)
+        .with_auth_token(token)
+        .with_metrics_auth(metrics_auth);
 
     let run_id = format!("broker-{}", &uuid::Uuid::new_v4().to_string()[..8]);
     let log = std::sync::Arc::new(qontain::state::events::EventLog::create(&run_id)?);
@@ -181,8 +184,10 @@ pub async fn execute(args: BrokerArgs) -> anyhow::Result<()> {
     // args so it isn't captured in logs or `ps`). Empty/unset = auth off.
     let token = std::env::var("QONTAIN_BROKER_TOKEN").ok();
     let auth_on = token.as_deref().is_some_and(|t| !t.is_empty());
+    // Opt-in: also gate /metrics behind the token (default open for scrapers).
+    let metrics_auth = std::env::var("QONTAIN_METRICS_AUTH").is_ok_and(|v| v == "1");
 
-    let (local, bound, run_id) = build_broker(&config, addr, token).await?;
+    let (local, bound, run_id) = build_broker(&config, addr, token, metrics_auth).await?;
     println!("qontain broker listening on {local}");
     println!("  flight recorder: {run_id}");
     println!("  agents: {}", config.agents.len());
@@ -194,7 +199,14 @@ pub async fn execute(args: BrokerArgs) -> anyhow::Result<()> {
     if let Some(c) = config.max_total_cost_usd {
         println!("  aggregate cost breaker: ${c:.2}");
     }
-    println!("  metrics: http://{local}/metrics   health: http://{local}/healthz");
+    println!(
+        "  metrics: http://{local}/metrics ({})   health: http://{local}/healthz",
+        if metrics_auth && auth_on {
+            "auth"
+        } else {
+            "open"
+        }
+    );
     println!(
         "  breaker: POST http://{local}/control/breaker {{\"tripped\":true|false}} (auth-gated)"
     );
@@ -274,9 +286,10 @@ wires:
 "#,
         )
         .unwrap();
-        let (local, bound, _run) = build_broker(&cfg, SocketAddr::from(([127, 0, 0, 1], 0)), None)
-            .await
-            .unwrap();
+        let (local, bound, _run) =
+            build_broker(&cfg, SocketAddr::from(([127, 0, 0, 1], 0)), None, false)
+                .await
+                .unwrap();
         tokio::spawn(async move {
             let _ = bound.serve().await;
         });
@@ -311,7 +324,7 @@ wires:
 "#,
         )
         .unwrap();
-        let r = build_broker(&cfg, SocketAddr::from(([127, 0, 0, 1], 0)), None).await;
+        let r = build_broker(&cfg, SocketAddr::from(([127, 0, 0, 1], 0)), None, false).await;
         assert!(r.is_err(), "malformed wire should fail build_broker");
     }
 
@@ -339,6 +352,7 @@ wires: []
             &cfg,
             SocketAddr::from(([127, 0, 0, 1], 0)),
             Some("tok".into()),
+            false,
         )
         .await
         .unwrap();

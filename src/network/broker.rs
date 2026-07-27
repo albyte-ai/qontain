@@ -129,6 +129,11 @@ pub struct EgressBroker {
     /// require `Authorization: Bearer <token>`; health/metrics stay open.
     /// None = auth disabled (single-tenant / trusted-network default).
     auth_token: Option<Arc<String>>,
+    /// Opt-in: also require the bearer token on `/metrics`. Off by default so
+    /// Prometheus scraping works unchanged; turn on when the fleet's spend /
+    /// token totals shouldn't be readable by anything that reaches the port.
+    /// Only meaningful when `auth_token` is set. `/healthz` is always open.
+    metrics_auth: bool,
     /// Circuit breaker: when tripped, ALL protected requests are denied with
     /// 503. Set by the aggregate cost/error breaker or a manual kill switch.
     tripped: Arc<std::sync::atomic::AtomicBool>,
@@ -183,6 +188,7 @@ struct BrokerState {
     replay: Arc<RwLock<Option<ReplayCache>>>,
     metrics: Arc<crate::network::metrics::BrokerMetrics>,
     auth_token: Option<Arc<String>>,
+    metrics_auth: bool,
     tripped: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -276,6 +282,7 @@ impl EgressBroker {
             replay: Arc::new(RwLock::new(None)),
             metrics: Arc::new(crate::network::metrics::BrokerMetrics::new()),
             auth_token: None,
+            metrics_auth: false,
             tripped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
@@ -285,6 +292,13 @@ impl EgressBroker {
     /// var doesn't silently create an un-authenticatable broker.
     pub fn with_auth_token(mut self, token: Option<String>) -> Self {
         self.auth_token = token.filter(|t| !t.is_empty()).map(Arc::new);
+        self
+    }
+
+    /// Opt in to requiring the bearer token on `/metrics` too (default off,
+    /// so scraping works unchanged). No effect unless an auth token is set.
+    pub fn with_metrics_auth(mut self, require: bool) -> Self {
+        self.metrics_auth = require;
         self
     }
 
@@ -342,6 +356,7 @@ impl EgressBroker {
             replay: self.replay.clone(),
             metrics: self.metrics.clone(),
             auth_token: self.auth_token.clone(),
+            metrics_auth: self.metrics_auth,
             tripped: self.tripped.clone(),
         };
 
@@ -391,13 +406,23 @@ impl BoundBroker {
 }
 
 /// GET /metrics — Prometheus text exposition. Scrapeable by any Prometheus /
-/// OTel-collector sidecar, on EC2, ECS, or k8s.
-async fn handle_metrics(State(state): State<BrokerState>) -> impl IntoResponse {
-    (
-        StatusCode::OK,
-        [("content-type", "text/plain; version=0.0.4")],
-        state.metrics.render_prometheus(),
-    )
+/// OTel-collector sidecar, on EC2, ECS, or k8s. Open by default; requires
+/// the bearer token only when `metrics_auth` is opted in (the totals reveal
+/// fleet spend/usage, which shouldn't leak on a shared host).
+async fn handle_metrics(
+    State(state): State<BrokerState>,
+    headers: HeaderMap,
+) -> axum::http::Response<axum::body::Body> {
+    if state.metrics_auth
+        && let Err(resp) = state.check_auth(&headers)
+    {
+        return *resp;
+    }
+    axum::http::Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/plain; version=0.0.4")
+        .body(axum::body::Body::from(state.metrics.render_prometheus()))
+        .unwrap_or_else(|_| deny(StatusCode::INTERNAL_SERVER_ERROR, "metrics render failed"))
 }
 
 /// GET /control/breaker — report the circuit-breaker state. Auth-gated (it

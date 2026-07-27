@@ -255,3 +255,103 @@ async fn breaker_control_rejects_malformed_body() {
         .unwrap();
     assert_eq!(r.status(), 422);
 }
+
+#[tokio::test]
+async fn metrics_open_by_default_even_with_auth_on() {
+    // Auth token set, but metrics_auth NOT enabled -> /metrics stays open so
+    // Prometheus scraping works unchanged. /healthz always open.
+    let dir = tempfile::tempdir().unwrap();
+    let up = upstream().await;
+    let broker = EgressBroker::new_insecure_for_tests(
+        UsageStore::with_path(dir.path().join("u.json")).unwrap(),
+    )
+    .with_auth_token(Some("s3cret".into()));
+    broker.register(policy(&up)).await;
+    let addr = serve(broker).await;
+    let c = reqwest::Client::new();
+    assert_eq!(
+        c.get(format!("http://{}/metrics", addr))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        c.get(format!("http://{}/healthz", addr))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+}
+
+#[tokio::test]
+async fn metrics_auth_opt_in_requires_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let up = upstream().await;
+    let broker = EgressBroker::new_insecure_for_tests(
+        UsageStore::with_path(dir.path().join("u.json")).unwrap(),
+    )
+    .with_auth_token(Some("s3cret".into()))
+    .with_metrics_auth(true);
+    broker.register(policy(&up)).await;
+    let addr = serve(broker).await;
+    let c = reqwest::Client::new();
+
+    // Now /metrics requires the token.
+    assert_eq!(
+        c.get(format!("http://{}/metrics", addr))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let ok = c
+        .get(format!("http://{}/metrics", addr))
+        .header("authorization", "Bearer s3cret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 200);
+    assert!(
+        ok.text()
+            .await
+            .unwrap()
+            .contains("qontain_egress_requests_total")
+    );
+    // /healthz still open even with metrics_auth on.
+    assert_eq!(
+        c.get(format!("http://{}/healthz", addr))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+}
+
+#[tokio::test]
+async fn metrics_auth_flag_noop_without_token() {
+    // metrics_auth requested but no token set -> still open (nothing to
+    // authenticate against; must not lock out with an unsatisfiable gate).
+    let dir = tempfile::tempdir().unwrap();
+    let up = upstream().await;
+    let broker = EgressBroker::new_insecure_for_tests(
+        UsageStore::with_path(dir.path().join("u.json")).unwrap(),
+    )
+    .with_metrics_auth(true); // no with_auth_token
+    broker.register(policy(&up)).await;
+    let addr = serve(broker).await;
+    assert_eq!(
+        reqwest::Client::new()
+            .get(format!("http://{}/metrics", addr))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+}
