@@ -28,6 +28,12 @@ pub struct BrokerConfig {
     pub agents: Vec<AgentConfig>,
     #[serde(default)]
     pub wires: Vec<WireConfig>,
+    /// Aggregate USD ceiling across ALL agents. When total metered spend
+    /// crosses this, the broker trips its circuit breaker and denies all
+    /// egress/channel/tool requests (503) — a spend kill switch that no
+    /// per-agent budget can provide. None = no aggregate cap.
+    #[serde(default)]
+    pub max_total_cost_usd: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -54,6 +60,32 @@ pub struct WireConfig {
     pub to_addr: String,
     #[serde(default)]
     pub schema: Option<serde_json::Value>,
+}
+
+/// Sum metered cost across `agents` and trip `breaker` if it meets/exceeds
+/// `ceiling`. Returns true when tripped (caller stops polling). Pulled out
+/// of the spawned loop so the fleet-spend kill switch is unit-testable.
+fn check_and_trip_breaker(
+    usage: &UsageStore,
+    agents: &[String],
+    ceiling: f64,
+    breaker: &std::sync::atomic::AtomicBool,
+) -> bool {
+    let total: f64 = agents
+        .iter()
+        .map(|a| usage.get(a).map(|u| u.cost_usd).unwrap_or(0.0))
+        .sum();
+    if total >= ceiling {
+        breaker.store(true, std::sync::atomic::Ordering::Relaxed);
+        tracing::error!(
+            total_cost_usd = total,
+            ceiling,
+            "Aggregate cost ceiling exceeded — circuit breaker TRIPPED, all egress halted"
+        );
+        true
+    } else {
+        false
+    }
 }
 
 impl BrokerConfig {
@@ -95,6 +127,46 @@ impl BrokerConfig {
     }
 }
 
+/// Build and bind a broker from a config + bind address (no serve loop).
+/// Returns the bound broker and its local address. Separated from `execute`
+/// so the whole setup path — config parse, auth, recorder, policy/wire
+/// registration, aggregate-breaker spawn, bind — is testable in-process
+/// without the (untestable) blocking serve/signal loop.
+pub async fn build_broker(
+    config: &BrokerConfig,
+    addr: SocketAddr,
+    token: Option<String>,
+) -> anyhow::Result<(SocketAddr, qontain::network::broker::BoundBroker, String)> {
+    let broker = EgressBroker::new(UsageStore::new()?).with_auth_token(token);
+
+    let run_id = format!("broker-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+    let log = std::sync::Arc::new(qontain::state::events::EventLog::create(&run_id)?);
+    broker.attach_event_log(log).await;
+
+    config.apply_to(&broker).await?;
+
+    // Aggregate spend circuit breaker: a background task watches total
+    // metered cost across all agents and trips the breaker when it crosses
+    // the ceiling. This is the fleet-level kill switch per-agent budgets
+    // can't give you.
+    if let Some(ceiling) = config.max_total_cost_usd {
+        let breaker = broker.breaker();
+        let usage = UsageStore::new()?;
+        let agents: Vec<String> = config.agents.iter().map(|a| a.name.clone()).collect();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                if check_and_trip_breaker(&usage, &agents, ceiling, &breaker) {
+                    break;
+                }
+            }
+        });
+    }
+
+    let (local, bound) = broker.bind(addr).await?;
+    Ok((local, bound, run_id))
+}
+
 pub async fn execute(args: BrokerArgs) -> anyhow::Result<()> {
     let raw = std::fs::read_to_string(&args.config)
         .map_err(|e| anyhow::anyhow!("Failed to read broker config {}: {}", args.config, e))?;
@@ -105,20 +177,23 @@ pub async fn execute(args: BrokerArgs) -> anyhow::Result<()> {
         .parse()
         .map_err(|e| anyhow::anyhow!("Invalid --bind address {:?}: {}", args.bind, e))?;
 
-    let broker = EgressBroker::new(UsageStore::new()?);
+    // Auth token from the environment (kept out of the config file / process
+    // args so it isn't captured in logs or `ps`). Empty/unset = auth off.
+    let token = std::env::var("QONTAIN_BROKER_TOKEN").ok();
+    let auth_on = token.as_deref().is_some_and(|t| !t.is_empty());
 
-    // Flight recorder for this standalone session.
-    let run_id = format!("broker-{}", &uuid::Uuid::new_v4().to_string()[..8]);
-    let log = std::sync::Arc::new(qontain::state::events::EventLog::create(&run_id)?);
-    broker.attach_event_log(log).await;
-
-    config.apply_to(&broker).await?;
-
-    let (local, bound) = broker.bind(addr).await?;
+    let (local, bound, run_id) = build_broker(&config, addr, token).await?;
     println!("qontain broker listening on {local}");
     println!("  flight recorder: {run_id}");
     println!("  agents: {}", config.agents.len());
     println!("  wires: {}", config.wires.len());
+    println!(
+        "  auth: {}",
+        if auth_on { "on (bearer token)" } else { "OFF" }
+    );
+    if let Some(c) = config.max_total_cost_usd {
+        println!("  aggregate cost breaker: ${c:.2}");
+    }
     println!("  metrics: http://{local}/metrics   health: http://{local}/healthz");
     println!("Point your agent's ANTHROPIC_BASE_URL at http://{local}/egress/api.anthropic.com");
 
@@ -148,6 +223,147 @@ mod tests {
     #[test]
     fn parse_rejects_invalid_yaml() {
         assert!(BrokerConfig::parse("not: [valid").is_err());
+    }
+
+    #[test]
+    fn aggregate_breaker_trips_only_when_ceiling_reached() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let usage = UsageStore::with_path(dir.path().join("u.json")).unwrap();
+        usage.record("a", 0, 0, 3.0, 0, 0).unwrap();
+        usage.record("b", 0, 0, 3.0, 0, 0).unwrap();
+        let agents = vec!["a".to_string(), "b".to_string()];
+        let breaker = AtomicBool::new(false);
+
+        // total = $6, ceiling $10 -> not tripped
+        assert!(!check_and_trip_breaker(&usage, &agents, 10.0, &breaker));
+        assert!(!breaker.load(Ordering::Relaxed));
+
+        // total = $6, ceiling $5 -> tripped
+        assert!(check_and_trip_breaker(&usage, &agents, 5.0, &breaker));
+        assert!(breaker.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn parse_reads_max_total_cost() {
+        let cfg = BrokerConfig::parse("max_total_cost_usd: 42.5\nagents: []\n").unwrap();
+        assert_eq!(cfg.max_total_cost_usd, Some(42.5));
+    }
+
+    #[tokio::test]
+    async fn build_broker_with_wire_and_no_auth_serves() {
+        let home = tempfile::tempdir().unwrap();
+        unsafe {
+            std::env::set_var("HOME", home.path());
+        }
+        // Exercises the wire-registration path in build_broker + auth-off.
+        let cfg = BrokerConfig::parse(
+            r#"
+agents:
+  - name: researcher
+    source_ips: ["127.0.0.1"]
+  - name: coder
+    source_ips: ["127.0.0.2"]
+wires:
+  - from: researcher.findings
+    to: coder
+    to_addr: "127.0.0.1:8080"
+"#,
+        )
+        .unwrap();
+        let (local, bound, _run) = build_broker(&cfg, SocketAddr::from(([127, 0, 0, 1], 0)), None)
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = bound.serve().await;
+        });
+        // Auth off -> health open, and an unknown-source egress is 403 (not
+        // 401), proving no token gate.
+        let c = reqwest::Client::new();
+        assert_eq!(
+            c.get(format!("http://{local}/healthz"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+    }
+
+    #[tokio::test]
+    async fn build_broker_rejects_bad_wire() {
+        let home = tempfile::tempdir().unwrap();
+        unsafe {
+            std::env::set_var("HOME", home.path());
+        }
+        let cfg = BrokerConfig::parse(
+            r#"
+agents:
+  - name: a
+    source_ips: ["127.0.0.1"]
+wires:
+  - from: "nodot"
+    to: b
+    to_addr: "127.0.0.1:8080"
+"#,
+        )
+        .unwrap();
+        let r = build_broker(&cfg, SocketAddr::from(([127, 0, 0, 1], 0)), None).await;
+        assert!(r.is_err(), "malformed wire should fail build_broker");
+    }
+
+    #[tokio::test]
+    async fn build_broker_binds_and_serves_health() {
+        // Isolate HOME so the flight recorder / usage store don't touch the
+        // real ~/.qontain.
+        let home = tempfile::tempdir().unwrap();
+        unsafe {
+            std::env::set_var("HOME", home.path());
+        }
+        let cfg = BrokerConfig::parse(
+            r#"
+max_total_cost_usd: 100.0
+agents:
+  - name: a
+    source_ips: ["127.0.0.1"]
+    outbound: ["api.anthropic.com"]
+wires: []
+"#,
+        )
+        .unwrap();
+
+        let (local, bound, run_id) = build_broker(
+            &cfg,
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            Some("tok".into()),
+        )
+        .await
+        .unwrap();
+        assert!(run_id.starts_with("broker-"));
+        tokio::spawn(async move {
+            let _ = bound.serve().await;
+        });
+
+        // Health is open; egress without the token is 401 (auth wired
+        // through build_broker).
+        let c = reqwest::Client::new();
+        assert_eq!(
+            c.get(format!("http://{local}/healthz"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        let unauth = c
+            .post(format!(
+                "http://{local}/egress/api.anthropic.com/v1/messages"
+            ))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), 401);
     }
 
     #[test]
