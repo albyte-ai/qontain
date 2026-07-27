@@ -91,3 +91,69 @@ async fn stop_and_remove_lifecycle() {
     let running = docker.list_running("").await.unwrap();
     assert!(!running.iter().any(|c| c.name == name));
 }
+
+/// The kill-all fix: a pid-0 docker agent routed through the docker-aware
+/// ContainerRuntime::stop_agent(force) must stop the CONTAINER and remove
+/// its per-agent network — not just delete the state entry (the old bug
+/// left containers running and qontain-<name> networks orphaned).
+#[tokio::test]
+async fn stop_agent_force_reaps_docker_container_and_network() {
+    use qontain::runtime::container::{ContainerRuntime, Runtime};
+    use qontain::state::{AgentState, StateStore};
+
+    let Some(docker) = backend().await else {
+        eprintln!("SKIP: no docker daemon");
+        return;
+    };
+
+    // Isolate HOME so state.json is a fresh tempdir.
+    let home = tempfile::tempdir().unwrap();
+    unsafe {
+        std::env::set_var("HOME", home.path());
+    }
+
+    let name = "qontain-it-killall";
+    let net = format!("qontain-{name}");
+    let _ = docker.remove(name, true).await;
+    let _ = docker.remove_network(&net).await;
+
+    // Start a real container + its per-agent network, exactly like the
+    // docker start path does.
+    docker.create_agent_network(name, false).await.unwrap();
+    let mut cfg = base_config(name);
+    cfg.network_mode = Some(net.clone());
+    let running = docker.create_and_start(&cfg).await.unwrap();
+
+    // Register it in state as a docker agent (pid 0), as the runtime does.
+    let store = StateStore::with_path(home.path().join(".qontain").join("state.json")).unwrap();
+    store
+        .register_agent(AgentState {
+            id: running.id.clone(),
+            name: name.into(),
+            image: "busybox:latest".into(),
+            pid: 0,
+            ports: vec![],
+            started_at: "0".into(),
+            isolation: "docker".into(),
+            cgroup_path: None,
+            container_ip: None,
+        })
+        .unwrap();
+
+    // The kill-all teardown path: force stop_agent via the runtime.
+    let runtime = ContainerRuntime::new().await.unwrap();
+    runtime.stop_agent(&running.id, true, 0).await.unwrap();
+
+    // Container must be gone (not merely de-tracked).
+    let still_running = docker.list_running("").await.unwrap();
+    assert!(
+        !still_running.iter().any(|c| c.name == name),
+        "kill-all left the docker container running"
+    );
+    // Per-agent network must be gone (removing it again should error = absent).
+    let net_removed = docker.remove_network(&net).await.is_err();
+    assert!(net_removed, "kill-all leaked the per-agent network {net}");
+
+    // State entry cleared too.
+    assert!(store.get_agent(&running.id).unwrap().is_none());
+}
