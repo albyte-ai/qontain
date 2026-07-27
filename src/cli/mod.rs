@@ -1,3 +1,4 @@
+mod broker;
 mod build;
 mod compose;
 mod events;
@@ -45,6 +46,8 @@ pub enum Command {
     Events(events::EventsArgs),
     /// Live per-agent usage: tokens, cost, requests, tool calls, budget left
     Top(top::TopArgs),
+    /// Run the egress broker standalone as a sidecar (ECS/k8s/EC2), config-driven
+    Broker(broker::BrokerArgs),
     /// Initialize a new Qontainfile in the current directory
     Init,
 }
@@ -67,6 +70,7 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
         Command::Stop(args) => stop::execute(args, runtime.as_ref()).await,
         Command::Events(args) => events::execute(args).await,
         Command::Top(args) => top::execute(args).await,
+        Command::Broker(args) => broker::execute(args).await,
         Command::Init => init_project().await,
     }
 }

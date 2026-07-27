@@ -1,6 +1,7 @@
 pub mod broker;
 pub mod firewall;
 pub mod metering;
+pub mod metrics;
 pub mod proxy;
 
 use serde::{Deserialize, Serialize};
