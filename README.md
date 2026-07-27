@@ -177,6 +177,7 @@ qontain compose replay <run-id>
 | `QONTAIN_BROKER_BIND` | IP the egress broker binds (default `0.0.0.0`). Set to `127.0.0.1` or the docker-gateway IP to restrict the broker to local/agent traffic on the docker backend. |
 | `QONTAIN_MAX_REQUEST_BYTES` | Max inbound egress request body (default 32 MB). Raise for very large vision/context requests; bounds per-request memory. |
 | `QONTAIN_LOG_FORMAT` | Set to `json` for structured JSON logs (log aggregation on EC2/ECS/k8s); default is human-readable. Levels via `RUST_LOG`. |
+| `QONTAIN_BROKER_TOKEN` | When set, the broker requires `Authorization: Bearer <token>` on egress/channel/tool routes (health/metrics stay open). Unset/empty = auth off. |
 | `QONTAIN_TOOL_<NAME>` | Host-side HTTP endpoint backing a broker tool (e.g. `QONTAIN_TOOL_WEB_SEARCH=http://127.0.0.1:9201`). |
 | `QONTAIN_MOCK_RUNTIME=1` | Run without a real backend (used by tests). |
 
@@ -190,6 +191,7 @@ qontain ps       List running agents
 qontain top      Live per-agent usage: tokens, cost, tool calls, budget left
 qontain events   Flight recorder: every egress/tool/channel event per run
 qontain broker   Run the egress broker standalone as a sidecar (ECS/k8s/EC2)
+qontain kill-all Global kill switch: stop every agent + supervisor on the host
 qontain logs     View agent output and port communication
 qontain inspect  Network traffic, token usage, tool calls
 qontain stop     Stop a running agent
@@ -216,6 +218,8 @@ qontain init     Create a new Qontainfile
 - [x] Streaming relay: SSE/token-stream responses are forwarded chunk-by-chunk (not buffered), metered from the stream tail
 - [x] Standalone governance sidecar: `qontain broker` runs the egress broker config-driven, deployable next to agents in any ECS task / k8s pod / EC2 host
 - [x] Observability: Prometheus `/metrics` (egress/denied/tokens/cost/tool counters), JSON logs (`QONTAIN_LOG_FORMAT=json`), per-request correlation IDs threaded through logs + flight recorder
+- [x] Broker authentication: optional shared-secret bearer token (`QONTAIN_BROKER_TOKEN`), constant-time compare, health/metrics stay open
+- [x] Kill switch + circuit breaker: `qontain kill-all` (host-wide), and an aggregate spend ceiling (`max_total_cost_usd`) that trips the broker into deny-all (503)
 - [x] Flight recorder: per-run event log of every egress/tool/channel event (`qontain events`)
 - [x] Deterministic replay: `qontain compose replay <run-id>` re-serves recorded LLM responses
 - [x] Budget enforcement engine (duration via monitor; tokens/cost/tool-calls via broker admission control)

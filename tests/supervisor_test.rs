@@ -19,6 +19,7 @@ fn supervisor_state_lifecycle() {
         broker_port: Some(40123),
         compose_file: compose.to_string_lossy().to_string(),
         started_at: 1_700_000_000,
+        state_file: None,
     })
     .unwrap();
 
@@ -45,6 +46,7 @@ fn supervisor_state_lifecycle() {
         broker_port: None,
         compose_file: a.to_string_lossy().to_string(),
         started_at: 0,
+        state_file: None,
     })
     .unwrap();
     assert!(supervisor::read(a).unwrap().is_some());
@@ -55,4 +57,38 @@ fn supervisor_state_lifecycle() {
     let path = supervisor::state_path(c).unwrap();
     std::fs::write(&path, "definitely not json").unwrap();
     assert!(supervisor::read(c).unwrap().is_none());
+
+    // --- list_all + remove_stale (kept in this one sequential test because
+    // HOME is process-global; a separate #[test] would race the shared
+    // supervisors dir under parallel execution). ---
+    // Clear whatever the earlier steps wrote so the count is deterministic.
+    for s in supervisor::list_all().unwrap() {
+        supervisor::remove_stale(&s).unwrap();
+    }
+    supervisor::write(&SupervisorState {
+        pid: 111,
+        broker_port: Some(9900),
+        compose_file: "/list-a/compose.yaml".into(),
+        started_at: 1,
+        state_file: None,
+    })
+    .unwrap();
+    supervisor::write(&SupervisorState {
+        pid: 222,
+        broker_port: None,
+        compose_file: "/list-b/compose.yaml".into(),
+        started_at: 2,
+        state_file: None,
+    })
+    .unwrap();
+
+    let mut all = supervisor::list_all().unwrap();
+    assert_eq!(all.len(), 2);
+    // list_all populates the on-disk path so removal is exact.
+    assert!(all.iter().all(|s| s.state_file.is_some()));
+
+    // remove_stale deletes the exact file it was loaded from.
+    all.sort_by_key(|s| s.pid);
+    supervisor::remove_stale(&all[0]).unwrap();
+    assert_eq!(supervisor::list_all().unwrap().len(), 1);
 }

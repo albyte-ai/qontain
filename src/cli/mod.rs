@@ -3,6 +3,7 @@ mod build;
 mod compose;
 mod events;
 mod inspect;
+mod kill_all;
 mod logs;
 mod ps;
 mod run;
@@ -48,6 +49,8 @@ pub enum Command {
     Top(top::TopArgs),
     /// Run the egress broker standalone as a sidecar (ECS/k8s/EC2), config-driven
     Broker(broker::BrokerArgs),
+    /// Global kill switch: stop every agent and supervisor on this host
+    KillAll(kill_all::KillAllArgs),
     /// Initialize a new Qontainfile in the current directory
     Init,
 }
@@ -71,6 +74,7 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
         Command::Events(args) => events::execute(args).await,
         Command::Top(args) => top::execute(args).await,
         Command::Broker(args) => broker::execute(args).await,
+        Command::KillAll(args) => kill_all::execute(args).await,
         Command::Init => init_project().await,
     }
 }

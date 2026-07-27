@@ -125,6 +125,13 @@ pub struct EgressBroker {
     /// Replay mode: recorded egress responses served instead of upstream.
     replay: Arc<RwLock<Option<ReplayCache>>>,
     metrics: Arc<crate::network::metrics::BrokerMetrics>,
+    /// Optional shared-secret bearer token. When set, egress/channels/tools
+    /// require `Authorization: Bearer <token>`; health/metrics stay open.
+    /// None = auth disabled (single-tenant / trusted-network default).
+    auth_token: Option<Arc<String>>,
+    /// Circuit breaker: when tripped, ALL protected requests are denied with
+    /// 503. Set by the aggregate cost/error breaker or a manual kill switch.
+    tripped: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Recorded egress responses from a prior run, keyed per-agent in original
@@ -175,6 +182,52 @@ struct BrokerState {
     events: Arc<RwLock<Option<Arc<EventLog>>>>,
     replay: Arc<RwLock<Option<ReplayCache>>>,
     metrics: Arc<crate::network::metrics::BrokerMetrics>,
+    auth_token: Option<Arc<String>>,
+    tripped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl BrokerState {
+    /// Check the bearer token when auth is enabled. Uses a constant-time
+    /// comparison so the token can't be recovered by timing. Returns Ok(())
+    /// when auth is disabled or the token matches.
+    fn check_auth(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<(), Box<axum::http::Response<axum::body::Body>>> {
+        let Some(expected) = &self.auth_token else {
+            return Ok(()); // auth disabled
+        };
+        let presented = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .unwrap_or("");
+        if constant_time_eq(presented.as_bytes(), expected.as_bytes()) {
+            Ok(())
+        } else {
+            Err(Box::new(deny(
+                StatusCode::UNAUTHORIZED,
+                "missing or invalid bearer token",
+            )))
+        }
+    }
+
+    /// True if the circuit breaker has tripped (deny-all).
+    fn is_tripped(&self) -> bool {
+        self.tripped.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Length-independent constant-time byte comparison for secret tokens.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 impl BrokerState {
@@ -222,12 +275,29 @@ impl EgressBroker {
             events: Arc::new(RwLock::new(None)),
             replay: Arc::new(RwLock::new(None)),
             metrics: Arc::new(crate::network::metrics::BrokerMetrics::new()),
+            auth_token: None,
+            tripped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// Require `Authorization: Bearer <token>` on egress/channels/tools.
+    /// An empty token is treated as "no auth" so a misconfigured empty env
+    /// var doesn't silently create an un-authenticatable broker.
+    pub fn with_auth_token(mut self, token: Option<String>) -> Self {
+        self.auth_token = token.filter(|t| !t.is_empty()).map(Arc::new);
+        self
     }
 
     /// Shared metrics handle (for tests / external inspection).
     pub fn metrics(&self) -> Arc<crate::network::metrics::BrokerMetrics> {
         self.metrics.clone()
+    }
+
+    /// Handle to the circuit-breaker flag. Trip it (store `true`) to make the
+    /// broker deny all protected requests with 503 — a kill switch. Cloneable
+    /// so a monitor task or signal handler can trip it out-of-band.
+    pub fn breaker(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.tripped.clone()
     }
 
     /// Attach a flight recorder. All subsequent broker activity is logged.
@@ -271,6 +341,8 @@ impl EgressBroker {
             events: self.events.clone(),
             replay: self.replay.clone(),
             metrics: self.metrics.clone(),
+            auth_token: self.auth_token.clone(),
+            tripped: self.tripped.clone(),
         };
 
         let router = axum::Router::new()
@@ -333,6 +405,19 @@ async fn handle_egress(
     // Correlation id for this request, threaded through every log line and
     // flight-recorder event so one egress call can be traced end to end.
     let req_id = next_req_id();
+
+    // --- 0. Circuit breaker + auth gate (before any work) ---
+    if state.is_tripped() {
+        state.metrics.inc_egress_denied();
+        return deny(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "broker circuit breaker tripped: egress halted",
+        );
+    }
+    if let Err(resp) = state.check_auth(&headers) {
+        state.metrics.inc_egress_denied();
+        return *resp;
+    }
 
     // --- 1. Attribution: which agent is this? ---
     let policy = {
@@ -650,9 +735,20 @@ async fn handle_channel(
     State(state): State<BrokerState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(channel): Path<String>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
     let source_ip = peer.ip().to_string();
+
+    if state.is_tripped() {
+        return deny(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "broker circuit breaker tripped: channels halted",
+        );
+    }
+    if let Err(resp) = state.check_auth(&headers) {
+        return *resp;
+    }
 
     let policy = {
         let policies = state.policies.read().await;
@@ -769,9 +865,21 @@ async fn handle_tool(
     State(state): State<BrokerState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(tool): Path<String>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
     let source_ip = peer.ip().to_string();
+
+    if state.is_tripped() {
+        return deny(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "broker circuit breaker tripped: tools halted",
+        );
+    }
+    if let Err(resp) = state.check_auth(&headers) {
+        state.metrics.inc_tool_denied();
+        return *resp;
+    }
 
     let policy = {
         let policies = state.policies.read().await;

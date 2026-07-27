@@ -13,6 +13,11 @@ pub struct SupervisorState {
     pub broker_port: Option<u16>,
     pub compose_file: String,
     pub started_at: u64,
+    /// Absolute path of the state file this was loaded from. Populated by
+    /// `list_all`; skipped in (de)serialization since it's derived, not
+    /// stored. Lets the kill switch delete the exact file it found.
+    #[serde(skip)]
+    pub state_file: Option<PathBuf>,
 }
 
 fn supervisors_dir() -> Result<PathBuf> {
@@ -50,4 +55,36 @@ pub fn remove(compose_file: &Path) -> Result<()> {
         fs::remove_file(&path)?;
     }
     Ok(())
+}
+
+/// All recorded supervisors on this host (one per compose file). Used by the
+/// global kill switch (`qontain kill-all`) to reach every running run.
+pub fn list_all() -> Result<Vec<SupervisorState>> {
+    let dir = supervisors_dir()?;
+    let mut out = Vec::new();
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        if entry.path().extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if let Ok(content) = fs::read_to_string(entry.path())
+            && let Ok(mut state) = serde_json::from_str::<SupervisorState>(&content)
+        {
+            state.state_file = Some(entry.path());
+            out.push(state);
+        }
+    }
+    Ok(out)
+}
+
+/// Remove the exact state file a `SupervisorState` was loaded from (via
+/// `list_all`). Falls back to the compose-file-derived path if unknown.
+pub fn remove_stale(state: &SupervisorState) -> Result<()> {
+    if let Some(path) = &state.state_file {
+        if path.exists() {
+            fs::remove_file(path)?;
+        }
+        return Ok(());
+    }
+    remove(Path::new(&state.compose_file))
 }

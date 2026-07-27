@@ -112,3 +112,44 @@ fn ureq_get_body(url: &str) -> Result<(u16, String), ()> {
     let body = resp.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
     Ok((code, body))
 }
+
+#[test]
+fn kill_all_with_no_state_reports_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let out = bin()
+        .env("HOME", home.path())
+        .args(["kill-all", "--yes"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Nothing to kill"), "stdout: {stdout}");
+}
+
+#[test]
+fn kill_all_signals_recorded_supervisor_and_clears_dead_state() {
+    let home = tempfile::tempdir().unwrap();
+    // Plant a supervisor state file with a dead pid (99999999) so kill-all
+    // treats it as stale and removes it (no live process to signal).
+    let dir = home.path().join(".qontain").join("supervisors");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("deadbeefdeadbeef.json"),
+        r#"{"pid":99999999,"broker_port":null,"compose_file":"/tmp/x/compose.yaml","started_at":0}"#,
+    )
+    .unwrap();
+
+    let out = bin()
+        .env("HOME", home.path())
+        .args(["kill-all", "--yes"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    // Stale state file should be gone after the sweep.
+    let remaining = std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(remaining, 0, "stale supervisor state not cleaned");
+}

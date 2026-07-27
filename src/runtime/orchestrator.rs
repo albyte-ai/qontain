@@ -116,6 +116,7 @@ impl Orchestrator {
             broker_port,
             compose_file: compose_file.to_string(),
             started_at: now_secs(),
+            state_file: None,
         })?;
         println!("Supervisor running (pid {})", std::process::id());
 
