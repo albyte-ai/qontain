@@ -195,6 +195,9 @@ pub async fn execute(args: BrokerArgs) -> anyhow::Result<()> {
         println!("  aggregate cost breaker: ${c:.2}");
     }
     println!("  metrics: http://{local}/metrics   health: http://{local}/healthz");
+    println!(
+        "  breaker: POST http://{local}/control/breaker {{\"tripped\":true|false}} (auth-gated)"
+    );
     println!("Point your agent's ANTHROPIC_BASE_URL at http://{local}/egress/api.anthropic.com");
 
     // Serve until SIGTERM/SIGINT so it behaves as a well-mannered sidecar
