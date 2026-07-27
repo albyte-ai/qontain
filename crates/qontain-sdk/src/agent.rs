@@ -56,8 +56,31 @@ impl AgentBuilder {
 }
 
 impl Agent {
+    /// Validate handler paths before they reach `axum::Router::route`, which
+    /// PANICS on a path without a leading slash or a duplicate path. Since
+    /// handlers come from user code, we surface these as clean errors rather
+    /// than panicking inside `serve()` after the agent is already built.
+    fn validate_routes(&self) -> Result<()> {
+        let mut seen = std::collections::HashSet::new();
+        for (path, _) in &self.handlers {
+            if !path.starts_with('/') {
+                anyhow::bail!("Handler path {:?} must start with '/'", path);
+            }
+            if path == "/health" {
+                anyhow::bail!("Handler path '/health' is reserved for the built-in health check");
+            }
+            if !seen.insert(path.as_str()) {
+                anyhow::bail!("Duplicate handler path {:?}", path);
+            }
+        }
+        Ok(())
+    }
+
     pub async fn serve(self) -> Result<()> {
         tracing::info!(name = %self.name, port = self.port, "Agent starting");
+
+        // Fail cleanly on bad routes instead of letting Router::route panic.
+        self.validate_routes()?;
 
         let addr = std::net::SocketAddr::from(([0, 0, 0, 0], self.port));
 
