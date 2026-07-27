@@ -575,10 +575,20 @@ async fn handle_egress(
     let url = format!("{}://{}/{}", state.upstream_scheme, host, path);
     let mut request = state.client.request(method, &url).body(body.to_vec());
 
+    // When broker auth is enabled, the inbound `Authorization` header was OUR
+    // bearer token (agent -> broker leg) — it must NOT be forwarded upstream,
+    // or (a) the qontain shared secret leaks to every upstream and (b) it
+    // clobbers the agent's real API-key auth. It's hop-by-hop for this leg.
+    // When auth is OFF, `Authorization` is the agent's own API key (e.g.
+    // OpenAI) and must pass through, so only strip it when auth is on.
+    let strip_authorization = state.auth_token.is_some();
     for (name, value) in headers.iter() {
         // Host is set by reqwest from the URL; hop-by-hop headers dropped.
         let n = name.as_str().to_ascii_lowercase();
         if n == "host" || n == "content-length" || n == "connection" {
+            continue;
+        }
+        if strip_authorization && n == "authorization" {
             continue;
         }
         request = request.header(name, value);
