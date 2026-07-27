@@ -264,7 +264,7 @@ qontain init     Create a new Qontainfile
 - [x] Standalone governance sidecar: `qontain broker` runs the egress broker config-driven, deployable next to agents in any ECS task / k8s pod / EC2 host
 - [x] Observability: Prometheus `/metrics` (egress/denied/tokens/cost/tool counters), JSON logs (`QONTAIN_LOG_FORMAT=json`), per-request correlation IDs threaded through logs + flight recorder
 - [x] Broker authentication: optional shared-secret bearer token (`QONTAIN_BROKER_TOKEN`), constant-time compare, health/metrics stay open
-- [x] Kill switch + circuit breaker: `qontain kill-all` (host-wide), and an aggregate spend ceiling (`max_total_cost_usd`) that trips the broker into deny-all (503)
+- [x] Kill switch + circuit breaker: `qontain kill-all` (host-wide), an aggregate spend ceiling (`max_total_cost_usd`) that trips the broker into deny-all (503), and a runtime, auth-gated control endpoint (`POST /control/breaker {"tripped":bool}`) to trip/reset without a restart
 - [x] Flight recorder: per-run event log of every egress/tool/channel event (`qontain events`)
 - [x] Deterministic replay: `qontain compose replay <run-id>` re-serves recorded LLM responses
 - [x] Budget enforcement engine (duration via monitor; tokens/cost/tool-calls via broker admission control)

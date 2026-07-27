@@ -149,3 +149,109 @@ async fn circuit_breaker_halts_all_egress_with_503() {
         200
     );
 }
+
+#[tokio::test]
+async fn breaker_control_endpoint_trips_and_resets_at_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let up = upstream().await;
+    let broker = EgressBroker::new_insecure_for_tests(
+        UsageStore::with_path(dir.path().join("u.json")).unwrap(),
+    );
+    broker.register(policy(&up)).await;
+    let addr = serve(broker).await;
+    let c = reqwest::Client::new();
+    let egress = format!("http://{}/egress/127.0.0.1:{}/v1/messages", addr, up.port());
+    let ctl = format!("http://{}/control/breaker", addr);
+
+    // Initially healthy: egress flows, breaker reports not tripped.
+    assert_eq!(
+        c.post(&egress).body("{}").send().await.unwrap().status(),
+        200
+    );
+    let g = c.get(&ctl).send().await.unwrap();
+    assert_eq!(g.status(), 200);
+    assert!(g.text().await.unwrap().contains("\"tripped\":false"));
+
+    // Trip via the control endpoint (no restart).
+    let t = c
+        .post(&ctl)
+        .body(r#"{"tripped":true}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(t.status(), 200);
+    assert!(t.text().await.unwrap().contains("\"tripped\":true"));
+
+    // Egress now halted with 503.
+    assert_eq!(
+        c.post(&egress).body("{}").send().await.unwrap().status(),
+        503
+    );
+
+    // Reset via the endpoint — egress flows again WITHOUT a restart.
+    let r = c
+        .post(&ctl)
+        .body(r#"{"tripped":false}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        c.post(&egress).body("{}").send().await.unwrap().status(),
+        200
+    );
+}
+
+#[tokio::test]
+async fn breaker_control_requires_auth_when_enabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let up = upstream().await;
+    let broker = EgressBroker::new_insecure_for_tests(
+        UsageStore::with_path(dir.path().join("u.json")).unwrap(),
+    )
+    .with_auth_token(Some("s3cret".into()));
+    broker.register(policy(&up)).await;
+    let addr = serve(broker).await;
+    let c = reqwest::Client::new();
+    let ctl = format!("http://{}/control/breaker", addr);
+
+    // No token -> 401 on both GET and POST (can't read or flip state).
+    assert_eq!(c.get(&ctl).send().await.unwrap().status(), 401);
+    assert_eq!(
+        c.post(&ctl)
+            .body(r#"{"tripped":true}"#)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+
+    // With token -> works.
+    let t = c
+        .post(&ctl)
+        .header("authorization", "Bearer s3cret")
+        .body(r#"{"tripped":true}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(t.status(), 200);
+}
+
+#[tokio::test]
+async fn breaker_control_rejects_malformed_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let up = upstream().await;
+    let broker = EgressBroker::new_insecure_for_tests(
+        UsageStore::with_path(dir.path().join("u.json")).unwrap(),
+    );
+    broker.register(policy(&up)).await;
+    let addr = serve(broker).await;
+    let r = reqwest::Client::new()
+        .post(format!("http://{}/control/breaker", addr))
+        .body("not json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 422);
+}

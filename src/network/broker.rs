@@ -348,6 +348,13 @@ impl EgressBroker {
         let router = axum::Router::new()
             .route("/healthz", axum::routing::get(|| async { "ok" }))
             .route("/metrics", axum::routing::get(handle_metrics))
+            // Runtime circuit-breaker control (auth-gated): GET reads state,
+            // POST {"tripped":bool} trips (incident kill switch) or resets it
+            // WITHOUT restarting the broker (which would drop every agent).
+            .route(
+                "/control/breaker",
+                axum::routing::get(handle_breaker_get).post(handle_breaker_post),
+            )
             .route("/egress/{host}/{*path}", axum::routing::any(handle_egress))
             .route("/channels/{channel}", axum::routing::post(handle_channel))
             .route("/tools/{tool}", axum::routing::post(handle_tool))
@@ -391,6 +398,57 @@ async fn handle_metrics(State(state): State<BrokerState>) -> impl IntoResponse {
         [("content-type", "text/plain; version=0.0.4")],
         state.metrics.render_prometheus(),
     )
+}
+
+/// GET /control/breaker — report the circuit-breaker state. Auth-gated (it
+/// reveals whether egress is currently halted).
+async fn handle_breaker_get(
+    State(state): State<BrokerState>,
+    headers: HeaderMap,
+) -> axum::http::Response<axum::body::Body> {
+    if let Err(resp) = state.check_auth(&headers) {
+        return *resp;
+    }
+    breaker_state_response(&state)
+}
+
+/// POST /control/breaker {"tripped": bool} — trip (manual incident kill
+/// switch) or reset the circuit breaker at runtime, without restarting the
+/// broker. Auth-gated. Before this, a tripped breaker (e.g. from the
+/// aggregate spend ceiling) could ONLY be cleared by a full restart, which
+/// drops every agent.
+async fn handle_breaker_post(
+    State(state): State<BrokerState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> axum::http::Response<axum::body::Body> {
+    if let Err(resp) = state.check_auth(&headers) {
+        return *resp;
+    }
+    let tripped = match serde_json::from_slice::<serde_json::Value>(&body) {
+        Ok(v) => v.get("tripped").and_then(|t| t.as_bool()),
+        Err(_) => None,
+    };
+    let Some(tripped) = tripped else {
+        return deny(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "body must be JSON with a boolean \"tripped\" field",
+        );
+    };
+    state
+        .tripped
+        .store(tripped, std::sync::atomic::Ordering::Relaxed);
+    tracing::warn!(tripped, "Circuit breaker set via control endpoint");
+    breaker_state_response(&state)
+}
+
+fn breaker_state_response(state: &BrokerState) -> axum::http::Response<axum::body::Body> {
+    let body = serde_json::json!({ "tripped": state.is_tripped() }).to_string();
+    axum::http::Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body))
+        .unwrap_or_else(|_| deny(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"))
 }
 
 async fn handle_egress(
