@@ -124,6 +124,7 @@ pub struct EgressBroker {
     events: Arc<RwLock<Option<Arc<EventLog>>>>,
     /// Replay mode: recorded egress responses served instead of upstream.
     replay: Arc<RwLock<Option<ReplayCache>>>,
+    metrics: Arc<crate::network::metrics::BrokerMetrics>,
 }
 
 /// Recorded egress responses from a prior run, keyed per-agent in original
@@ -173,6 +174,7 @@ struct BrokerState {
     upstream_scheme: &'static str,
     events: Arc<RwLock<Option<Arc<EventLog>>>>,
     replay: Arc<RwLock<Option<ReplayCache>>>,
+    metrics: Arc<crate::network::metrics::BrokerMetrics>,
 }
 
 impl BrokerState {
@@ -183,6 +185,20 @@ impl BrokerState {
             log.append(kind, agent, detail);
         }
     }
+}
+
+/// Generate a short correlation id for one broker request. Cheap, no deps:
+/// a monotonic counter mixed with the low bits of a coarse timestamp so ids
+/// stay unique across restarts within a run and are easy to grep.
+fn next_req_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0);
+    format!("req-{:x}{:04x}", t & 0xffff_ffff, n & 0xffff)
 }
 
 impl EgressBroker {
@@ -205,7 +221,13 @@ impl EgressBroker {
             upstream_scheme,
             events: Arc::new(RwLock::new(None)),
             replay: Arc::new(RwLock::new(None)),
+            metrics: Arc::new(crate::network::metrics::BrokerMetrics::new()),
         }
+    }
+
+    /// Shared metrics handle (for tests / external inspection).
+    pub fn metrics(&self) -> Arc<crate::network::metrics::BrokerMetrics> {
+        self.metrics.clone()
     }
 
     /// Attach a flight recorder. All subsequent broker activity is logged.
@@ -248,10 +270,12 @@ impl EgressBroker {
             upstream_scheme: self.upstream_scheme,
             events: self.events.clone(),
             replay: self.replay.clone(),
+            metrics: self.metrics.clone(),
         };
 
         let router = axum::Router::new()
             .route("/healthz", axum::routing::get(|| async { "ok" }))
+            .route("/metrics", axum::routing::get(handle_metrics))
             .route("/egress/{host}/{*path}", axum::routing::any(handle_egress))
             .route("/channels/{channel}", axum::routing::post(handle_channel))
             .route("/tools/{tool}", axum::routing::post(handle_tool))
@@ -287,6 +311,16 @@ impl BoundBroker {
     }
 }
 
+/// GET /metrics — Prometheus text exposition. Scrapeable by any Prometheus /
+/// OTel-collector sidecar, on EC2, ECS, or k8s.
+async fn handle_metrics(State(state): State<BrokerState>) -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [("content-type", "text/plain; version=0.0.4")],
+        state.metrics.render_prometheus(),
+    )
+}
+
 async fn handle_egress(
     State(state): State<BrokerState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -296,6 +330,9 @@ async fn handle_egress(
     body: Bytes,
 ) -> impl IntoResponse {
     let source_ip = peer.ip().to_string();
+    // Correlation id for this request, threaded through every log line and
+    // flight-recorder event so one egress call can be traced end to end.
+    let req_id = next_req_id();
 
     // --- 1. Attribution: which agent is this? ---
     let policy = {
@@ -303,11 +340,12 @@ async fn handle_egress(
         policies.get(&source_ip).cloned()
     };
     let Some(policy) = policy else {
-        tracing::warn!(%source_ip, %host, "Egress denied: unknown source");
+        tracing::warn!(%req_id, %source_ip, %host, "Egress denied: unknown source");
+        state.metrics.inc_egress_denied();
         state.log(
             events::kind::EGRESS_DENIED,
             "unknown",
-            serde_json::json!({"host": host, "reason": "unknown_source", "source_ip": source_ip}),
+            serde_json::json!({"req_id": req_id, "host": host, "reason": "unknown_source", "source_ip": source_ip}),
         );
         return deny(
             StatusCode::FORBIDDEN,
@@ -319,11 +357,12 @@ async fn handle_egress(
     // --- 2. Allowlist: checked per-request against the hostname, so DNS
     // rotation can never silently break or bypass the policy. ---
     if !policy.allows(&host) {
-        tracing::warn!(agent = %agent, %host, "Egress denied: host not in allowlist");
+        tracing::warn!(%req_id, agent = %agent, %host, "Egress denied: host not in allowlist");
+        state.metrics.inc_egress_denied();
         state.log(
             events::kind::EGRESS_DENIED,
             &agent,
-            serde_json::json!({"host": host, "reason": "not_in_allowlist"}),
+            serde_json::json!({"req_id": req_id, "host": host, "reason": "not_in_allowlist"}),
         );
         return deny(
             StatusCode::FORBIDDEN,
@@ -384,16 +423,19 @@ async fn handle_egress(
                     }
                     crate::spec::BudgetAction::Stop | crate::spec::BudgetAction::Pause => {
                         tracing::warn!(
+                            %req_id,
                             agent = %agent,
                             tokens = usage.total_tokens(),
                             cost = usage.cost_usd,
                             action = ?budget.on_exceed,
                             "Egress denied: budget exhausted"
                         );
+                        state.metrics.inc_egress_denied();
                         state.log(
                             events::kind::EGRESS_DENIED,
                             &agent,
                             serde_json::json!({
+                                "req_id": req_id,
                                 "host": host,
                                 "reason": "budget_exhausted",
                                 "tokens": usage.total_tokens(),
@@ -460,13 +502,17 @@ async fn handle_egress(
     let response = match request.send().await {
         Ok(r) => r,
         Err(e) => {
-            tracing::error!(agent = %agent, %url, error = %e, "Upstream request failed");
+            tracing::error!(%req_id, agent = %agent, %url, error = %e, "Upstream request failed");
+            state.metrics.inc_upstream_error();
             if has_budget {
                 state.usage.release_egress(&agent, est_tokens, est_cost);
             }
             return deny(StatusCode::BAD_GATEWAY, "upstream request failed");
         }
     };
+
+    // Admitted and forwarded.
+    state.metrics.inc_egress();
 
     let status = response.status();
     let response_headers = response.headers().clone();
@@ -485,6 +531,7 @@ async fn handle_egress(
     let meter_agent = agent.clone();
     let meter_host = host.clone();
     let meter_path = path.clone();
+    let meter_req_id = req_id.clone();
 
     tokio::spawn(async move {
         let mut upstream = response.bytes_stream();
@@ -538,8 +585,9 @@ async fn handle_egress(
                 .usage
                 .record(&meter_agent, prompt, completion, cost, total_in, bytes_out)
         {
-            tracing::error!(agent = %meter_agent, error = %e, "Failed to record usage");
+            tracing::error!(req_id = %meter_req_id, agent = %meter_agent, error = %e, "Failed to record usage");
         }
+        meter_state.metrics.add_usage(prompt, completion, cost);
         if has_budget {
             meter_state
                 .usage
@@ -547,6 +595,7 @@ async fn handle_egress(
         }
 
         tracing::info!(
+            req_id = %meter_req_id,
             agent = %meter_agent, host = %meter_host, status = %status,
             prompt_tokens = prompt, completion_tokens = completion, cost_usd = cost,
             "Egress request completed"
@@ -556,6 +605,7 @@ async fn handle_egress(
             events::kind::EGRESS,
             &meter_agent,
             serde_json::json!({
+                "req_id": meter_req_id,
                 "host": meter_host,
                 "path": meter_path,
                 "status": status.as_u16(),
@@ -626,6 +676,7 @@ async fn handle_channel(
     };
     let Some(wire) = wire else {
         tracing::warn!(agent = %agent, %channel, "Channel denied: no declared wire");
+        state.metrics.inc_channel_denied();
         return deny(
             StatusCode::FORBIDDEN,
             "no declared wire for this agent and channel",
@@ -638,6 +689,7 @@ async fn handle_channel(
         let parsed: serde_json::Value = match serde_json::from_slice(&body) {
             Ok(v) => v,
             Err(e) => {
+                state.metrics.inc_channel_denied();
                 state.log(
                     events::kind::CHANNEL_MESSAGE,
                     &agent,
@@ -655,6 +707,7 @@ async fn handle_channel(
         let violations = crate::spec::schema::validate(schema, &parsed);
         if !violations.is_empty() {
             tracing::warn!(agent = %agent, %channel, ?violations, "Channel payload rejected by schema");
+            state.metrics.inc_channel_denied();
             state.log(
                 events::kind::CHANNEL_MESSAGE,
                 &agent,
@@ -691,6 +744,7 @@ async fn handle_channel(
     let status = response.status();
     let response_body = response.bytes().await.unwrap_or_default();
 
+    state.metrics.inc_channel();
     state.log(
         events::kind::CHANNEL_MESSAGE,
         &agent,
@@ -734,6 +788,7 @@ async fn handle_tool(
     // --- tools_allowed enforcement ---
     if !policy.tools_allowed.iter().any(|t| t == &tool) {
         tracing::warn!(agent = %agent, %tool, "Tool denied: not in tools_allowed");
+        state.metrics.inc_tool_denied();
         state.log(
             events::kind::TOOL_CALL,
             &agent,
@@ -756,6 +811,7 @@ async fn handle_tool(
         Ok(true) => {}
         Ok(false) => {
             tracing::warn!(agent = %agent, "Tool denied: max_tool_calls reached");
+            state.metrics.inc_tool_denied();
             state.log(
                 events::kind::TOOL_CALL,
                 &agent,
@@ -807,6 +863,7 @@ async fn handle_tool(
     let status = response.status();
     let response_body = response.bytes().await.unwrap_or_default();
 
+    state.metrics.inc_tool_call();
     state.log(
         events::kind::TOOL_CALL,
         &agent,
