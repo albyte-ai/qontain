@@ -170,6 +170,51 @@ qontain compose replay <run-id>
 | **Firewall** | Default-deny network policy. Only declared outbound destinations are allowed. |
 | **Compose** | Multi-agent topologies with dependency ordering and shared networks |
 
+## Operational model & scope
+
+qontain is a **single-node runtime + governance primitive**, not a
+clustered control plane. Read this before deploying it as anything more.
+
+**State is node-local.** All runtime state lives under `~/.qontain` on the
+host running qontain:
+
+| Path | Contents | Written by |
+|------|----------|------------|
+| `~/.qontain/state.json` | Running agents (id, pid, ports, container IP) | runtime |
+| `~/.qontain/usage.json` | Per-agent token/cost/tool/byte totals | egress broker (atomic write + advisory `flock`) |
+| `~/.qontain/events/<run>.jsonl` | Flight recorder (append-only, newest 100 runs kept) | broker |
+| `~/.qontain/supervisors/*.json` | Detached-supervisor registry | `compose up --detach` |
+
+There is **no shared/replicated store and no cross-node coordination.** Two
+qontain processes on different hosts do not see each other's agents, usage,
+or budgets. Budgets, metering, and the aggregate circuit breaker are
+enforced **per broker process**, so run one broker per trust/accounting
+boundary and scope budgets to it.
+
+**Failure semantics (by design):**
+- **Broker/supervisor crash** drops in-flight egress *reservations* (those
+  requests died with the process); the authoritative recorded usage on disk
+  survives, so budgets are never *under*-counted across a restart. A hung
+  request's reservation is swept after a 10-minute TTL.
+- **State files** are written atomically (temp file + rename). `usage.json`
+  additionally takes an advisory `flock` around its read-modify-write, so
+  concurrent broker writers on the *same host* can't lose updates. Neither
+  guarantee extends across hosts (no shared-filesystem locking assumption).
+- Recorded usage is best-effort durable, not transactional — a crash mid
+  write loses at most the last increment, never the whole file.
+
+**How to scale it:** don't rebuild orchestration — compose qontain into the
+platform you already have.
+- **Per-node isolation + governance:** run `qontain run` / `compose` on each
+  EC2 host or in each ECS task / k8s pod.
+- **Governance-only sidecar:** where the platform already isolates (ECS/EKS),
+  run `qontain broker` as a sidecar; agents route egress through it for
+  attribution, allowlist, budget admission, metering, and flight recording —
+  no redundant sandboxing. One broker (and its budget/breaker) per
+  task/pod/tenant.
+- Let ECS/EKS/k8s own scheduling, placement, autoscaling, restart, and HA.
+  qontain deliberately does not.
+
 ## Environment
 
 | Variable | Effect |
