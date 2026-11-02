@@ -199,6 +199,13 @@ impl Runtime for ContainerRuntime {
             if spec.runtime.isolation == IsolationType::MicroVM
                 || spec.runtime.isolation == IsolationType::Container
             {
+                if spec.runtime.isolation == IsolationType::MicroVM {
+                    tracing::warn!(
+                        agent = %config.name,
+                        "isolation: microvm requested, but the microVM backend is not wired yet; \
+                         running with native namespace isolation instead"
+                    );
+                }
                 return self.start_native_agent(spec, config).await;
             }
         }
