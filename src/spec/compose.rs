@@ -1,5 +1,5 @@
 use super::Budget;
-use super::agent::HealthCheck;
+use super::agent::{HealthCheck, IsolationType};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -73,6 +73,9 @@ pub struct AgentService {
     /// native backend's firewall). Empty means no external egress.
     #[serde(default)]
     pub outbound: Vec<String>,
+    /// Sandbox for this agent. Defaults to `container` for compose agents.
+    #[serde(default)]
+    pub isolation: Option<IsolationType>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
