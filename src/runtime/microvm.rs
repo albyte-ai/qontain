@@ -74,6 +74,7 @@ pub fn exec_from_env() -> Result<()> {
     };
     exit_on_stop_signals();
     let vm = qontain_krun::MicroVM::configure(&config)?;
+    qontain_native::seccomp::apply_vmm_seccomp_filter()?;
     vm.start(&config)
 }
 

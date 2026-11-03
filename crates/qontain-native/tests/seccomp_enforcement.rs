@@ -80,3 +80,83 @@ fn filter_blocks_denied_syscall_and_allows_permitted() {
         other => panic!("unexpected child exit code {other}"),
     }
 }
+
+/// Exit codes from the forked VMM-filter probe: 0 = every check held.
+#[test]
+fn vmm_filter_blocks_namespaces_and_mounts_but_keeps_threads_and_files() {
+    match unsafe { libc::fork() } {
+        0 => {
+            let code = (|| {
+                if qontain_native::seccomp::apply_vmm_seccomp_filter().is_err() {
+                    return 10;
+                }
+                let errno = || std::io::Error::last_os_error().raw_os_error();
+                if unsafe { libc::unshare(libc::CLONE_NEWUSER) } == 0
+                    || errno() != Some(libc::EPERM)
+                {
+                    return 11;
+                }
+                let target = c"/tmp";
+                if unsafe {
+                    libc::mount(
+                        c"none".as_ptr(),
+                        target.as_ptr(),
+                        c"tmpfs".as_ptr(),
+                        0,
+                        std::ptr::null(),
+                    )
+                } == 0
+                    || errno() != Some(libc::EPERM)
+                {
+                    return 12;
+                }
+                if unsafe { libc::syscall(libc::SYS_clone3, std::ptr::null::<u8>(), 0) } != -1
+                    || errno() != Some(libc::ENOSYS)
+                {
+                    return 13;
+                }
+                if unsafe {
+                    libc::syscall(
+                        libc::SYS_clone,
+                        (libc::CLONE_NEWNET | libc::SIGCHLD) as libc::c_ulong,
+                        0,
+                        0,
+                        0,
+                        0,
+                    )
+                } != -1
+                    || errno() != Some(libc::EPERM)
+                {
+                    return 14;
+                }
+                // Threads (clone3 -> clone fallback) and plain file I/O still work.
+                if std::thread::spawn(|| 7).join().ok() != Some(7) {
+                    return 15;
+                }
+                let path = std::env::temp_dir().join(format!("vmm-seccomp-{}", std::process::id()));
+                if std::fs::write(&path, b"ok").is_err()
+                    || std::fs::read(&path).ok().as_deref() != Some(b"ok")
+                {
+                    return 16;
+                }
+                let _ = std::fs::remove_file(&path);
+                0
+            })();
+            unsafe { libc::_exit(code) }
+        }
+        pid if pid > 0 => {
+            let mut status = 0;
+            unsafe { libc::waitpid(pid, &mut status, 0) };
+            assert!(
+                libc::WIFEXITED(status),
+                "probe did not exit normally: {status}"
+            );
+            assert_eq!(
+                libc::WEXITSTATUS(status),
+                0,
+                "VMM filter check failed (see exit code)"
+            );
+        }
+        _ => panic!("fork failed"),
+    }
+}

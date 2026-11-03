@@ -229,3 +229,143 @@ mod tests {
         }
     }
 }
+
+/// Syscalls a VMM never needs and that matter most after a guest escape:
+/// mounts and namespaces, cross-process memory, kernel modules and kexec,
+/// eBPF, perf, io_uring, keyrings, userfaultfd, credentials, clocks, reboot.
+/// The VMM's virtiofs passthrough uses a wide, guest-driven set of file
+/// syscalls, so this is a deny-list rather than an allowlist.
+const VMM_DENIED_SYSCALLS: &[i64] = &[
+    libc::SYS_mount,
+    libc::SYS_umount2,
+    libc::SYS_pivot_root,
+    libc::SYS_chroot,
+    libc::SYS_fsopen,
+    libc::SYS_fsconfig,
+    libc::SYS_fsmount,
+    libc::SYS_fspick,
+    libc::SYS_move_mount,
+    libc::SYS_open_tree,
+    libc::SYS_mount_setattr,
+    libc::SYS_unshare,
+    libc::SYS_setns,
+    libc::SYS_ptrace,
+    libc::SYS_process_vm_readv,
+    libc::SYS_process_vm_writev,
+    libc::SYS_kcmp,
+    libc::SYS_kexec_load,
+    libc::SYS_kexec_file_load,
+    libc::SYS_init_module,
+    libc::SYS_finit_module,
+    libc::SYS_delete_module,
+    libc::SYS_bpf,
+    libc::SYS_perf_event_open,
+    libc::SYS_io_uring_setup,
+    libc::SYS_io_uring_enter,
+    libc::SYS_io_uring_register,
+    libc::SYS_keyctl,
+    libc::SYS_add_key,
+    libc::SYS_request_key,
+    libc::SYS_userfaultfd,
+    libc::SYS_open_by_handle_at,
+    libc::SYS_setuid,
+    libc::SYS_setgid,
+    libc::SYS_setreuid,
+    libc::SYS_setregid,
+    libc::SYS_setresuid,
+    libc::SYS_setresgid,
+    libc::SYS_setfsuid,
+    libc::SYS_setfsgid,
+    libc::SYS_setgroups,
+    libc::SYS_capset,
+    libc::SYS_clock_settime,
+    libc::SYS_clock_adjtime,
+    libc::SYS_settimeofday,
+    libc::SYS_adjtimex,
+    libc::SYS_reboot,
+    libc::SYS_swapon,
+    libc::SYS_swapoff,
+    libc::SYS_acct,
+    libc::SYS_quotactl,
+    libc::SYS_personality,
+    libc::SYS_syslog,
+    libc::SYS_vhangup,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_iopl,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_ioperm,
+];
+
+const NAMESPACE_CLONE_FLAGS: &[libc::c_int] = &[
+    libc::CLONE_NEWNS,
+    libc::CLONE_NEWCGROUP,
+    libc::CLONE_NEWUTS,
+    libc::CLONE_NEWIPC,
+    libc::CLONE_NEWUSER,
+    libc::CLONE_NEWPID,
+    libc::CLONE_NEWNET,
+];
+
+/// Seccomp for the per-agent VMM (`qontain __krun-exec`).
+pub fn apply_vmm_seccomp_filter() -> Result<()> {
+    for filter in build_vmm_filters()? {
+        apply_filter_all_threads(&filter)
+            .map_err(|e| anyhow::anyhow!("Failed to apply VMM seccomp filter: {:?}", e))?;
+    }
+    tracing::info!("VMM seccomp filter applied (deny-list)");
+    Ok(())
+}
+
+fn build_vmm_filters() -> Result<Vec<BpfProgram>> {
+    use seccompiler::{SeccompCmpArgLen, SeccompCmpOp, SeccompCondition};
+
+    let arch = std::env::consts::ARCH.try_into().map_err(|_| {
+        anyhow::anyhow!(
+            "Unsupported architecture for seccomp: {}",
+            std::env::consts::ARCH
+        )
+    })?;
+    let compile = |rules, action| -> Result<BpfProgram> {
+        SeccompFilter::new(rules, SeccompAction::Allow, action, arch)
+            .map_err(|e| anyhow::anyhow!("Failed to build VMM seccomp filter: {:?}", e))?
+            .try_into()
+            .map_err(|e| anyhow::anyhow!("Failed to compile VMM seccomp BPF: {:?}", e))
+    };
+
+    let mut denied: BTreeMap<i64, Vec<SeccompRule>> =
+        VMM_DENIED_SYSCALLS.iter().map(|&nr| (nr, vec![])).collect();
+    let namespace_clones = NAMESPACE_CLONE_FLAGS
+        .iter()
+        .map(|&flag| {
+            let flag = flag as u64;
+            SeccompCondition::new(
+                0,
+                SeccompCmpArgLen::Qword,
+                SeccompCmpOp::MaskedEq(flag),
+                flag,
+            )
+            .and_then(|c| SeccompRule::new(vec![c]))
+            .map_err(|e| anyhow::anyhow!("Invalid clone rule: {:?}", e))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    denied.insert(libc::SYS_clone, namespace_clones);
+
+    // clone3 takes its flags by pointer, which seccomp cannot inspect.
+    // ENOSYS makes libc fall back to clone(), whose flags are checked above.
+    let clone3: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::from([(libc::SYS_clone3, vec![])]);
+
+    Ok(vec![
+        compile(denied, SeccompAction::Errno(libc::EPERM as u32))?,
+        compile(clone3, SeccompAction::Errno(libc::ENOSYS as u32))?,
+    ])
+}
+
+#[cfg(test)]
+mod vmm_filter_tests {
+    use super::*;
+
+    #[test]
+    fn vmm_filters_compile() {
+        assert_eq!(build_vmm_filters().unwrap().len(), 2);
+    }
+}

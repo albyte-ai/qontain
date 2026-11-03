@@ -258,7 +258,7 @@ qontain init     Create a new Qontainfile
 ## Roadmap
 
 - [x] CLI structure and spec format
-- [x] microVM backend (libkrun): build with `--features krun` on a host with libkrun and `/dev/kvm`; `isolation: microvm` then boots each agent in a KVM guest inside its native sandbox (same network namespace, egress policy and cgroup). Without KVM or the feature it falls back to native namespace isolation with a warning
+- [x] microVM backend (libkrun): build with `--features krun` on a host with libkrun and `/dev/kvm`; `isolation: microvm` then boots each agent in a KVM guest inside its native sandbox (same network namespace, egress policy and cgroup). The VMM runs under a seccomp deny-list that blocks mounts, namespace creation, ptrace, kernel modules, kexec, eBPF, perf, io_uring, keyrings, userfaultfd, credential and clock changes. Without KVM or the feature it falls back to native namespace isolation with a warning
 - [x] Container backend: native Linux namespace isolation with OCI image pull (default), plus Docker (`--features docker`)
 - [x] Egress broker: per-agent attribution, hostname allowlist, token metering, budget admission control
 - [x] Streaming relay: SSE/token-stream responses are forwarded chunk-by-chunk (not buffered), metered from the stream tail
