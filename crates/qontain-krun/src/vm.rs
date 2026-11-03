@@ -37,6 +37,7 @@ impl MicroVM {
         unsafe {
             ffi::krun_set_log_level(0);
         }
+        request_guest_amx_permission();
 
         let ctx_id = unsafe { ffi::krun_create_ctx() };
         if ctx_id < 0 {
@@ -187,6 +188,32 @@ impl MicroVM {
         Ok(fd)
     }
 }
+
+/// libkrun advertises AMX to the guest, but KVM only lets a guest enable
+/// AMX tile state if the VMM process requested permission first. Without it
+/// the guest kernel takes a #GP in fpu__init_cpu_xstate and panics during
+/// boot on AMX-capable hosts (Sapphire Rapids and later).
+#[cfg(target_arch = "x86_64")]
+fn request_guest_amx_permission() {
+    const ARCH_REQ_XCOMP_GUEST_PERM: libc::c_long = 0x1025;
+    const XFEATURE_XTILEDATA: libc::c_long = 18;
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_arch_prctl,
+            ARCH_REQ_XCOMP_GUEST_PERM,
+            XFEATURE_XTILEDATA,
+        )
+    };
+    if ret != 0 {
+        tracing::debug!(
+            error = %std::io::Error::last_os_error(),
+            "guest AMX permission not granted (expected on CPUs without AMX)"
+        );
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn request_guest_amx_permission() {}
 
 impl Drop for MicroVM {
     fn drop(&mut self) {

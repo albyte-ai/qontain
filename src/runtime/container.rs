@@ -178,6 +178,11 @@ pub struct ContainerRuntime {
     #[cfg(feature = "docker")]
     docker: Option<qontain_docker::DockerBackend>,
     state: crate::state::StateStore,
+    /// Live sandbox handles by agent id. Dropping one kills the agent and
+    /// removes its veth, iptables rules and cgroup, so each must live until
+    /// the agent is stopped.
+    #[cfg(feature = "native")]
+    sandboxes: std::sync::Mutex<std::collections::HashMap<String, qontain_native::NativeContainer>>,
 }
 
 #[async_trait]
@@ -199,14 +204,16 @@ impl Runtime for ContainerRuntime {
             if spec.runtime.isolation == IsolationType::MicroVM
                 || spec.runtime.isolation == IsolationType::Container
             {
-                if spec.runtime.isolation == IsolationType::MicroVM {
+                let use_vm = spec.runtime.isolation == IsolationType::MicroVM && microvm_ready();
+                if spec.runtime.isolation == IsolationType::MicroVM && !use_vm {
                     tracing::warn!(
                         agent = %config.name,
-                        "isolation: microvm requested, but the microVM backend is not wired yet; \
-                         running with native namespace isolation instead"
+                        "isolation: microvm requested, but this build or host cannot run microVMs \
+                         (needs the krun feature and /dev/kvm); running with native namespace \
+                         isolation instead"
                     );
                 }
-                return self.start_native_agent(spec, config).await;
+                return self.start_native_agent(spec, config, use_vm).await;
             }
         }
 
@@ -250,6 +257,22 @@ impl Runtime for ContainerRuntime {
                 let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
             } else {
                 let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
+            }
+            #[cfg(feature = "native")]
+            {
+                let sandbox = self.sandboxes.lock().unwrap().remove(&agent.id);
+                if let Some(sandbox) = sandbox {
+                    if !force {
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(_timeout);
+                        while self.state.is_agent_alive(agent.pid)
+                            && std::time::Instant::now() < deadline
+                        {
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        }
+                    }
+                    drop(sandbox);
+                }
             }
             self.state.remove_agent(&agent.id)?;
             return Ok(());
@@ -420,14 +443,35 @@ impl Runtime for ContainerRuntime {
         anyhow::bail!("No running agent found")
     }
 
-    async fn attach(&self, _container_id: &str) -> Result<()> {
+    async fn attach(&self, container_id: &str) -> Result<()> {
         println!("(attached - press Ctrl+C to detach)");
-        tokio::signal::ctrl_c().await?;
-        Ok(())
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let ctrl_c = tokio::signal::ctrl_c();
+        tokio::pin!(ctrl_c);
+        loop {
+            tokio::select! {
+                result = &mut ctrl_c => return result.map_err(Into::into),
+                _ = sigterm.recv() => return Ok(()),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
+                    if self.agent_exited(container_id).await {
+                        return Ok(());
+                    }
+                }
+            }
+        }
     }
 }
 
 impl ContainerRuntime {
+    async fn agent_exited(&self, id: &str) -> bool {
+        #[cfg(feature = "native")]
+        if let Some(sandbox) = self.sandboxes.lock().unwrap().get_mut(id) {
+            return !matches!(sandbox.try_wait(), Ok(None));
+        }
+        !self.is_agent_running(id).await.unwrap_or(true)
+    }
+
     /// Raw state record for an agent (includes container IP for broker
     /// policy registration). None for docker/mock agents not in state.
     pub fn agent_state(&self, id_or_name: &str) -> Result<Option<crate::state::AgentState>> {
@@ -466,7 +510,7 @@ impl ContainerRuntime {
         if let Ok(dead) = state.cleanup_dead_agents_returning() {
             #[cfg(feature = "native")]
             for agent in &dead {
-                if agent.isolation == "native" {
+                if agent.isolation == "native" || agent.isolation == "microvm" {
                     let _ = qontain_native::cleanup_orphaned_veth(&agent.name);
                 }
             }
@@ -479,11 +523,20 @@ impl ContainerRuntime {
             if docker.is_some() {
                 tracing::info!("Docker backend connected");
             }
-            Ok(Self { docker, state })
+            Ok(Self {
+                docker,
+                state,
+                #[cfg(feature = "native")]
+                sandboxes: Default::default(),
+            })
         }
 
         #[cfg(not(feature = "docker"))]
-        Ok(Self { state })
+        Ok(Self {
+            state,
+            #[cfg(feature = "native")]
+            sandboxes: Default::default(),
+        })
     }
 
     #[cfg(feature = "docker")]
@@ -612,7 +665,12 @@ impl ContainerRuntime {
     }
 
     #[cfg(feature = "native")]
-    async fn start_native_agent(&self, spec: &AgentSpec, config: &StartConfig) -> Result<String> {
+    async fn start_native_agent(
+        &self,
+        spec: &AgentSpec,
+        config: &StartConfig,
+        use_vm: bool,
+    ) -> Result<String> {
         if std::env::var("QONTAIN_MOCK_RUNTIME").is_ok_and(|v| v == "1") {
             let id = uuid::Uuid::new_v4().to_string();
             tracing::info!("Mock native start: name={} id={}", config.name, id);
@@ -668,20 +726,33 @@ impl ContainerRuntime {
         // Allowed outbound from permissions
         let allowed_outbound = spec.permissions.network.outbound.clone();
 
+        let root_path = rootfs_path.to_string_lossy().to_string();
+        let vmm = if use_vm {
+            microvm_launch(&root_path, spec, memory_mb, &env, &ports)?
+        } else {
+            None
+        };
+        let cgroup_memory_mb = if vmm.is_some() {
+            memory_mb + VMM_MEMORY_OVERHEAD_MB
+        } else {
+            memory_mb
+        };
+
         let native_config = qontain_native::NativeContainerConfig {
             name: config.name.clone(),
-            root_path: rootfs_path.to_string_lossy().to_string(),
+            root_path,
             entrypoint: spec.entrypoint.clone(),
             args: vec![],
             env,
             workdir: "/".to_string(),
-            memory_bytes: (memory_mb as u64) * 1024 * 1024,
+            memory_bytes: (cgroup_memory_mb as u64) * 1024 * 1024,
             cpu_millicores: (cpus * 1000.0) as u32,
             pids_max: 256,
             ports,
             volumes,
             allowed_outbound,
             broker_port: config.broker_port,
+            vmm,
         };
 
         let container = qontain_native::NativeContainer::start(&native_config)?;
@@ -695,7 +766,7 @@ impl ContainerRuntime {
             pid: container.pid,
             ports: parse_port_args_native(&config.ports).unwrap_or_default(),
             started_at: chrono_now(),
-            isolation: "native".to_string(),
+            isolation: if use_vm { "microvm" } else { "native" }.to_string(),
             cgroup_path: Some(container.cgroup.path().to_string_lossy().to_string()),
             container_ip: Some(container.container_ip().to_string()),
         })?;
@@ -706,8 +777,61 @@ impl ContainerRuntime {
             container.pid
         );
 
+        self.sandboxes
+            .lock()
+            .unwrap()
+            .insert(agent_id.clone(), container);
+
         Ok(agent_id)
     }
+}
+
+/// Guest RAM is allocated inside the sandbox's cgroup, so the cgroup needs
+/// headroom for the VMM's own threads and virtio buffers on top of it.
+#[cfg(feature = "native")]
+const VMM_MEMORY_OVERHEAD_MB: u32 = 256;
+
+#[cfg(feature = "krun")]
+fn microvm_ready() -> bool {
+    super::microvm::kvm_available()
+}
+
+#[cfg(all(feature = "native", not(feature = "krun")))]
+fn microvm_ready() -> bool {
+    false
+}
+
+#[cfg(feature = "krun")]
+fn microvm_launch(
+    root_path: &str,
+    spec: &AgentSpec,
+    memory_mb: u32,
+    env: &[String],
+    ports: &[(u16, u16)],
+) -> Result<Option<qontain_native::VmmLaunch>> {
+    let launch = super::microvm::VmLaunch {
+        vcpus: (spec.runtime.resources.cpus.ceil() as u8).max(1),
+        memory_mb,
+        root_path: root_path.to_string(),
+        workdir: "/".to_string(),
+        exec_path: spec.entrypoint.clone(),
+        args: vec![],
+        env: env.to_vec(),
+        ports: ports.iter().map(|&(_, guest)| guest).collect(),
+        volumes: vec![],
+    };
+    Ok(Some(launch.into_vmm()?))
+}
+
+#[cfg(all(feature = "native", not(feature = "krun")))]
+fn microvm_launch(
+    _root_path: &str,
+    _spec: &AgentSpec,
+    _memory_mb: u32,
+    _env: &[String],
+    _ports: &[(u16, u16)],
+) -> Result<Option<qontain_native::VmmLaunch>> {
+    Ok(None)
 }
 
 /// Parse "host:container" port args into pairs, skipping malformed entries.

@@ -46,7 +46,7 @@ qontain-oci = { path = "crates/qontain-oci" }
 default = ["native"]
 native = ["dep:qontain-native"]
 docker = ["dep:qontain-docker"]
-krun = ["dep:qontain-krun"]
+krun = ["dep:qontain-krun", "native"]
 
 [dev-dependencies]
 libc = "0.2"

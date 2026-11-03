@@ -110,6 +110,7 @@ fn build_allowlist_filter() -> Result<BpfProgram> {
         libc::SYS_exit_group,
         libc::SYS_epoll_wait,
         libc::SYS_epoll_ctl,
+        libc::SYS_open,
         libc::SYS_openat,
         libc::SYS_mkdirat,
         libc::SYS_newfstatat,

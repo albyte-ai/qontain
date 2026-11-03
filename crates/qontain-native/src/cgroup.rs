@@ -22,7 +22,12 @@ impl Cgroup {
     /// resource limits **before** any process is added.
     pub fn create(name: &str, limits: &CgroupLimits) -> Result<Self> {
         let base = cgroup_base_path()?;
-        let path = base.join("qontain").join(name);
+        let parent = base.join("qontain");
+        let path = parent.join(name);
+
+        fs::create_dir_all(&parent)
+            .map_err(|e| anyhow::anyhow!("Failed to create cgroup at {:?}: {}", parent, e))?;
+        enable_child_controllers(&parent)?;
 
         fs::create_dir_all(&path)
             .map_err(|e| anyhow::anyhow!("Failed to create cgroup at {:?}: {}", path, e))?;
@@ -120,4 +125,21 @@ fn cgroup_base_path() -> Result<PathBuf> {
         "cgroupv2 not found at /sys/fs/cgroup. \
          qontain native isolation requires cgroupv2 (Linux 4.15+)"
     )
+}
+
+/// A cgroup v2 child only gets `memory.max`, `cpu.max` and `pids.max` if its
+/// parent lists those controllers in `cgroup.subtree_control`.
+fn enable_child_controllers(parent: &Path) -> Result<()> {
+    let control = parent.join("cgroup.subtree_control");
+    for controller in ["cpu", "memory", "pids"] {
+        fs::write(&control, format!("+{controller}")).map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to enable {controller} controller in {:?}: {}",
+                control,
+                e
+            )
+        })?;
+    }
+    let _ = fs::write(&control, "+io");
+    Ok(())
 }

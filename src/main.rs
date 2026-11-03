@@ -4,12 +4,18 @@ use clap::Parser;
 use cli::Cli;
 use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     init_logging();
 
+    // The per-agent VMM must run outside the tokio runtime: libkrun takes
+    // over the process and never returns on success.
+    #[cfg(feature = "krun")]
+    if std::env::args().nth(1).as_deref() == Some(qontain::runtime::microvm::EXEC_SUBCOMMAND) {
+        return qontain::runtime::microvm::exec_from_env();
+    }
+
     let cli = Cli::parse();
-    cli::execute(cli).await
+    tokio::runtime::Runtime::new()?.block_on(cli::execute(cli))
 }
 
 /// Initialize logging. Set `QONTAIN_LOG_FORMAT=json` for structured JSON

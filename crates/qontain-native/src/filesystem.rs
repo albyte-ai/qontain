@@ -1,6 +1,5 @@
 use anyhow::Result;
 use nix::mount::{MsFlags, mount};
-use nix::sys::stat::Mode;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::Path;
@@ -35,14 +34,7 @@ pub fn setup_rootfs(config: &RootfsConfig) -> Result<()> {
     }
 
     // 1. Private mount propagation
-    mount(
-        None::<&str>,
-        "/",
-        None::<&str>,
-        MsFlags::MS_REC | MsFlags::MS_PRIVATE,
-        None::<&str>,
-    )
-    .map_err(|e| anyhow::anyhow!("Failed to make mount private: {}", e))?;
+    make_mounts_private()?;
 
     // 2. Bind-mount rootfs to itself (required by pivot_root)
     mount(
@@ -82,39 +74,7 @@ pub fn setup_rootfs(config: &RootfsConfig) -> Result<()> {
     setup_minimal_dev(root)?;
 
     // 4. Apply bind mounts (volumes)
-    for bind in &config.mounts {
-        let target = root.join(bind.container_path.trim_start_matches('/'));
-        fs::create_dir_all(&target)?;
-
-        mount(
-            Some(bind.host_path.as_str()),
-            &target,
-            None::<&str>,
-            MsFlags::MS_BIND | MsFlags::MS_REC,
-            None::<&str>,
-        )
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "Failed to bind mount {} -> {:?}: {}",
-                bind.host_path,
-                target,
-                e
-            )
-        })?;
-
-        // If read-only, remount with MS_RDONLY (bind mounts ignore rdonly on
-        // the first mount call -- you must remount).
-        if bind.read_only {
-            mount(
-                None::<&str>,
-                &target,
-                None::<&str>,
-                MsFlags::MS_BIND | MsFlags::MS_REC | MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY,
-                None::<&str>,
-            )
-            .map_err(|e| anyhow::anyhow!("Failed to remount {:?} read-only: {}", target, e))?;
-        }
-    }
+    bind_volumes(root, &config.mounts)?;
 
     // 5. pivot_root
     let old_root = root.join(".old_root");
@@ -150,26 +110,20 @@ fn setup_minimal_dev(root: &Path) -> Result<()> {
     )
     .map_err(|e| anyhow::anyhow!("Failed to mount tmpfs on /dev: {}", e))?;
 
-    // Create device nodes
-    // (major, minor, name)
-    let devices: &[(u32, u32, &str)] = &[
-        (1, 3, "null"),
-        (1, 5, "zero"),
-        (1, 8, "random"),
-        (1, 9, "urandom"),
-        (5, 0, "tty"),
-    ];
-
-    for &(major, minor, name) in devices {
+    // mknod is never permitted inside a user namespace, so bind-mount the
+    // host's device nodes onto empty files instead.
+    for name in ["null", "zero", "random", "urandom", "tty"] {
         let path = dev_path.join(name);
-        let dev = nix::sys::stat::makedev(major as u64, minor as u64);
-        nix::sys::stat::mknod(
+        fs::File::create(&path)
+            .map_err(|e| anyhow::anyhow!("Failed to create /dev/{}: {}", name, e))?;
+        mount(
+            Some(format!("/dev/{name}").as_str()),
             &path,
-            nix::sys::stat::SFlag::S_IFCHR,
-            Mode::from_bits_truncate(0o666),
-            dev,
+            None::<&str>,
+            MsFlags::MS_BIND,
+            None::<&str>,
         )
-        .map_err(|e| anyhow::anyhow!("Failed to mknod /dev/{}: {}", name, e))?;
+        .map_err(|e| anyhow::anyhow!("Failed to bind /dev/{}: {}", name, e))?;
     }
 
     // /dev/pts for pseudo-terminals
@@ -212,5 +166,57 @@ fn setup_minimal_dev(root: &Path) -> Result<()> {
         .map_err(|e| anyhow::anyhow!("Failed to symlink /dev/stderr: {}", e))?;
 
     tracing::info!("Minimal /dev populated");
+    Ok(())
+}
+
+/// Make every mount in the current mount namespace private, so mounts made
+/// afterwards never propagate back to the host.
+pub fn make_mounts_private() -> Result<()> {
+    mount(
+        None::<&str>,
+        "/",
+        None::<&str>,
+        MsFlags::MS_REC | MsFlags::MS_PRIVATE,
+        None::<&str>,
+    )
+    .map_err(|e| anyhow::anyhow!("Failed to make mount private: {}", e))?;
+    Ok(())
+}
+
+/// Bind-mount each volume under `root`.
+pub fn bind_volumes(root: &Path, mounts: &[BindMount]) -> Result<()> {
+    for bind in mounts {
+        let target = root.join(bind.container_path.trim_start_matches('/'));
+        fs::create_dir_all(&target)?;
+
+        mount(
+            Some(bind.host_path.as_str()),
+            &target,
+            None::<&str>,
+            MsFlags::MS_BIND | MsFlags::MS_REC,
+            None::<&str>,
+        )
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to bind mount {} -> {:?}: {}",
+                bind.host_path,
+                target,
+                e
+            )
+        })?;
+
+        // If read-only, remount with MS_RDONLY (bind mounts ignore rdonly on
+        // the first mount call -- you must remount).
+        if bind.read_only {
+            mount(
+                None::<&str>,
+                &target,
+                None::<&str>,
+                MsFlags::MS_BIND | MsFlags::MS_REC | MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY,
+                None::<&str>,
+            )
+            .map_err(|e| anyhow::anyhow!("Failed to remount {:?} read-only: {}", target, e))?;
+        }
+    }
     Ok(())
 }

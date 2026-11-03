@@ -4,4 +4,6 @@ pub mod healthcheck;
 pub mod image;
 pub mod isolation;
 pub mod logs;
+#[cfg(feature = "krun")]
+pub mod microvm;
 pub mod orchestrator;

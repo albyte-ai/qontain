@@ -23,6 +23,7 @@ fn native_container_config_construction() {
         ],
         allowed_outbound: vec!["api.anthropic.com".into()],
         broker_port: Some(15353),
+        vmm: None,
     };
 
     assert_eq!(config.name, "test-agent");

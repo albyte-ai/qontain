@@ -48,45 +48,6 @@ impl IsolationBackend {
         }
     }
 
-    #[cfg(feature = "krun")]
-    pub fn start_microvm(
-        &self,
-        root_path: &str,
-        exec_path: &str,
-        args: &[String],
-        env: &[String],
-        ports: &[(u16, u16)],
-        volumes: &[String],
-        workdir: &str,
-    ) -> Result<()> {
-        match self {
-            Self::MicroVM(backend) => {
-                let config = qontain_krun::MicroVMConfig {
-                    vcpus: backend.vcpus as u8,
-                    memory_mb: backend.memory_mb,
-                    root_path: root_path.to_string(),
-                    workdir: workdir.to_string(),
-                    exec_path: exec_path.to_string(),
-                    args: args.to_vec(),
-                    env: env.to_vec(),
-                    port_map: ports
-                        .iter()
-                        .map(|(host, guest)| qontain_krun::PortMap {
-                            host_port: *host,
-                            guest_port: *guest,
-                        })
-                        .collect(),
-                    volumes: volumes.to_vec(),
-                };
-
-                let vm = qontain_krun::MicroVM::configure(&config)?;
-                vm.start(&config)?;
-                Ok(())
-            }
-            _ => anyhow::bail!("start_microvm called on non-MicroVM backend"),
-        }
-    }
-
     #[cfg(feature = "docker")]
     pub async fn start_container(
         &self,
