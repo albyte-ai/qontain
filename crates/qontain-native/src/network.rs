@@ -1,10 +1,10 @@
 use anyhow::Result;
+use std::collections::HashSet;
+use std::os::fd::AsRawFd;
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
 
-/// Global atomic counter so every container gets a unique /24 subnet.
-/// Starts at 1 so the first container gets 10.200.1.0/24.
-static SUBNET_COUNTER: AtomicU32 = AtomicU32::new(1);
+/// Host-wide lock serialising subnet allocation across qontain processes.
+const SUBNET_LOCK_PATH: &str = "/run/qontain-network.lock";
 
 /// Fixed virtual address agents use to reach the qontain egress broker.
 /// Link-local (RFC 3927) so it can never collide with a real destination;
@@ -41,15 +41,23 @@ pub struct ContainerNetwork {
 }
 
 impl ContainerNetwork {
-    /// Unique subnet for this container instance.
-    fn allocate_subnet() -> (String, String, String) {
-        let id = SUBNET_COUNTER.fetch_add(1, Ordering::Relaxed);
-        // We use the third octet for uniqueness: 10.200.<id>.0/24
-        // container gets .2, host side gets .1
-        let host_ip = format!("10.200.{}.1", id);
-        let container_ip = format!("10.200.{}.2", id);
-        let subnet = format!("10.200.{}.0/24", id);
-        (host_ip, container_ip, subnet)
+    /// Pick a 10.200.<id>.0/24 not assigned to any interface on the host.
+    /// The kernel's address table is the source of truth, so a crashed run
+    /// never leaves a stale reservation behind. Call with `SubnetLock` held
+    /// until the host address is assigned.
+    fn allocate_subnet() -> Result<(String, String, String)> {
+        let output = Command::new("ip")
+            .args(["-4", "-o", "addr", "show"])
+            .output()
+            .map_err(|e| anyhow::anyhow!("Failed to run 'ip addr show': {}", e))?;
+        let used = used_subnet_ids(&String::from_utf8_lossy(&output.stdout));
+        let id = pick_free_subnet_id(&used)
+            .ok_or_else(|| anyhow::anyhow!("No free 10.200.x.0/24 subnet left on this host"))?;
+        Ok((
+            format!("10.200.{}.1", id),
+            format!("10.200.{}.2", id),
+            format!("10.200.{}.0/24", id),
+        ))
     }
 
     /// Set up the host side of the network: create veth pair, assign host IP,
@@ -58,7 +66,8 @@ impl ContainerNetwork {
     pub fn setup_host_side(config: &NetworkConfig) -> Result<Self> {
         let veth_host = veth_host_name(&config.container_name);
         let veth_container = veth_container_name(&config.container_name);
-        let (host_ip, container_ip, subnet) = Self::allocate_subnet();
+        let subnet_lock = SubnetLock::acquire()?;
+        let (host_ip, container_ip, subnet) = Self::allocate_subnet()?;
 
         // Create veth pair (both ends start in the host namespace)
         run_cmd(
@@ -88,6 +97,7 @@ impl ContainerNetwork {
             "ip",
             &["addr", "add", &format!("{}/24", host_ip), "dev", &veth_host],
         )?;
+        drop(subnet_lock);
         run_cmd("ip", &["link", "set", &veth_host, "up"])?;
 
         // Enable IP forwarding (idempotent)
@@ -344,6 +354,43 @@ pub fn cleanup_orphaned_veth(container_name: &str) -> bool {
 }
 
 /// Generate a deterministic, IFNAMSIZ-safe (<=15 chars) host-side veth name.
+/// Exclusive flock on SUBNET_LOCK_PATH; released when dropped.
+struct SubnetLock {
+    _file: std::fs::File,
+}
+
+impl SubnetLock {
+    fn acquire() -> Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(SUBNET_LOCK_PATH)
+            .map_err(|e| anyhow::anyhow!("Failed to open {}: {}", SUBNET_LOCK_PATH, e))?;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            anyhow::bail!(
+                "Failed to lock {}: {}",
+                SUBNET_LOCK_PATH,
+                std::io::Error::last_os_error()
+            );
+        }
+        Ok(Self { _file: file })
+    }
+}
+
+/// Third octets of every 10.200.x.y address in `ip -4 -o addr show` output.
+fn used_subnet_ids(ip_addr_output: &str) -> HashSet<u8> {
+    ip_addr_output
+        .split_whitespace()
+        .filter_map(|token| token.strip_prefix("10.200."))
+        .filter_map(|rest| rest.split('.').next()?.parse().ok())
+        .collect()
+}
+
+fn pick_free_subnet_id(used: &HashSet<u8>) -> Option<u8> {
+    (1..=254).find(|id| !used.contains(id))
+}
+
 fn veth_host_name(container_name: &str) -> String {
     format!("qvh-{}", veth_suffix(container_name))
 }
@@ -393,6 +440,19 @@ fn run_iptables_rule<S: AsRef<str>>(
 #[cfg(test)]
 mod veth_name_tests {
     use super::*;
+
+    #[test]
+    fn subnet_ids_come_from_assigned_addresses() {
+        let output = "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever\n\
+                      7: qvh-0a1b2c3d4e5    inet 10.200.1.1/24 scope global qvh-0a1b2c3d4e5\n\
+                      9: qvh-ffeeddccbba    inet 10.200.3.1/24 scope global qvh-ffeeddccbba\n\
+                      2: ens5    inet 10.42.0.88/26 brd 10.42.0.127 scope global ens5\n";
+        let used = used_subnet_ids(output);
+        assert_eq!(used, HashSet::from([1, 3]));
+        assert_eq!(pick_free_subnet_id(&used), Some(2));
+        assert_eq!(pick_free_subnet_id(&HashSet::new()), Some(1));
+        assert_eq!(pick_free_subnet_id(&(1..=254).collect()), None);
+    }
 
     #[test]
     fn names_sharing_a_long_prefix_do_not_collide() {
