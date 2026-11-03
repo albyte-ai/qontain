@@ -54,6 +54,7 @@ jobs:
       - run: cargo test
       - run: cargo test -p qontain-oci
       - run: cargo test -p qontain-native
+      - run: cargo test -p qontain-sdk
 
   coverage:
     name: Coverage
