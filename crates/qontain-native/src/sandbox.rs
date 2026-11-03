@@ -1,7 +1,7 @@
 use crate::cgroup::{Cgroup, CgroupLimits};
 use crate::filesystem::{BindMount, RootfsConfig, bind_volumes, make_mounts_private, setup_rootfs};
 use crate::namespace::{self, NamespaceConfig};
-use crate::network::{ContainerNetwork, NetworkConfig, PortForward};
+use crate::network::{ContainerNetwork, NetworkConfig};
 use anyhow::Result;
 use nix::sys::wait::waitpid;
 use nix::unistd::{ForkResult, Pid, fork};
@@ -214,14 +214,6 @@ impl NativeContainer {
         // --- Step 7: Set up host-side networking and move veth ---
         let network = ContainerNetwork::setup_host_side(&NetworkConfig {
             container_name: config.name.clone(),
-            allowed_ports: config
-                .ports
-                .iter()
-                .map(|(host, container)| PortForward {
-                    host_port: *host,
-                    container_port: *container,
-                })
-                .collect(),
             deny_all_outbound: true,
             allowed_outbound: config.allowed_outbound.clone(),
             broker_port: config.broker_port,

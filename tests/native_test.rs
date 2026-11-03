@@ -2,7 +2,7 @@ use qontain_native::NativeContainerConfig;
 use qontain_native::cgroup::CgroupLimits;
 use qontain_native::filesystem::{BindMount, RootfsConfig};
 use qontain_native::namespace::NamespaceConfig;
-use qontain_native::network::{NetworkConfig, PortForward};
+use qontain_native::network::NetworkConfig;
 
 #[test]
 fn native_container_config_construction() {
@@ -96,42 +96,27 @@ fn namespace_config_construction() {
 }
 
 #[test]
-fn network_config_with_ports() {
+fn network_config_with_outbound_allowlist() {
     let config = NetworkConfig {
         container_name: "my-agent-12345678".into(),
-        allowed_ports: vec![
-            PortForward {
-                host_port: 8080,
-                container_port: 80,
-            },
-            PortForward {
-                host_port: 9090,
-                container_port: 9090,
-            },
-        ],
         deny_all_outbound: true,
         allowed_outbound: vec!["api.openai.com".into(), "api.anthropic.com".into()],
         broker_port: Some(15353),
     };
 
-    assert_eq!(config.allowed_ports.len(), 2);
-    assert_eq!(config.allowed_ports[0].host_port, 8080);
-    assert_eq!(config.allowed_ports[0].container_port, 80);
     assert!(config.deny_all_outbound);
     assert_eq!(config.allowed_outbound.len(), 2);
 }
 
 #[test]
-fn network_config_deny_all_no_ports() {
+fn network_config_deny_all() {
     let config = NetworkConfig {
         container_name: "isolated-agent".into(),
-        allowed_ports: vec![],
         deny_all_outbound: true,
         allowed_outbound: vec![],
         broker_port: None,
     };
 
-    assert!(config.allowed_ports.is_empty());
     assert!(config.allowed_outbound.is_empty());
 }
 
@@ -177,24 +162,6 @@ fn rootfs_config_construction() {
     assert!(!config.mounts[0].read_only);
     assert!(config.mounts[1].read_only);
     assert_eq!(config.mounts[1].container_path, "/models");
-}
-
-#[test]
-fn port_forward_symmetric() {
-    let pf = PortForward {
-        host_port: 8080,
-        container_port: 8080,
-    };
-    assert_eq!(pf.host_port, pf.container_port);
-}
-
-#[test]
-fn port_forward_asymmetric() {
-    let pf = PortForward {
-        host_port: 3000,
-        container_port: 80,
-    };
-    assert_ne!(pf.host_port, pf.container_port);
 }
 
 #[test]
