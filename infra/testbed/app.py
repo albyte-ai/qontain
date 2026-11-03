@@ -15,6 +15,9 @@ from aws_cdk import aws_s3 as s3
 from constructs import Construct
 
 INSTANCE_TYPE = os.environ.get("TESTBED_INSTANCE_TYPE", "c8i.large")
+# EC2 offers nested virtualization only on these; other KVM hosts must be
+# bare metal (e.g. c7g.metal for Graviton, c6a.metal for AMD).
+NESTED_VIRT_FAMILIES = {"c8i", "m8i", "r8i", "c8i-flex", "m8i-flex", "r8i-flex"}
 VOLUME_GIB = 40
 AVAILABILITY_ZONE = os.environ.get("TESTBED_AZ", "us-east-1a")
 
@@ -76,13 +79,18 @@ class TestbedStack(cdk.Stack):
             ],
         )
 
+        instance_type = ec2.InstanceType(INSTANCE_TYPE)
         instance = ec2.Instance(
             self,
             "Instance",
             vpc=vpc,
             vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS),
-            instance_type=ec2.InstanceType(INSTANCE_TYPE),
-            machine_image=ec2.MachineImage.latest_amazon_linux2023(),
+            instance_type=instance_type,
+            machine_image=ec2.MachineImage.latest_amazon_linux2023(
+                cpu_type=ec2.AmazonLinuxCpuType.ARM_64
+                if instance_type.architecture == ec2.InstanceArchitecture.ARM_64
+                else ec2.AmazonLinuxCpuType.X86_64
+            ),
             security_group=sg,
             role=role,
             associate_public_ip_address=False,
@@ -115,9 +123,10 @@ class TestbedStack(cdk.Stack):
                 ),
             ),
         )
-        nested_virt.add_property_override(
-            "LaunchTemplateData.CpuOptions.NestedVirtualization", "enabled"
-        )
+        if INSTANCE_TYPE.split(".")[0] in NESTED_VIRT_FAMILIES:
+            nested_virt.add_property_override(
+                "LaunchTemplateData.CpuOptions.NestedVirtualization", "enabled"
+            )
         cfn_instance: ec2.CfnInstance = instance.node.default_child
         cfn_instance.launch_template = ec2.CfnInstance.LaunchTemplateSpecificationProperty(
             launch_template_id=nested_virt.ref,
