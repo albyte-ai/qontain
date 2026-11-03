@@ -131,4 +131,66 @@ async fn container_runtime_lifecycle_with_mock_native_backend() {
 
     let status = child2.wait().unwrap();
     assert!(!status.success());
+
+    // --- microvm without the krun feature/KVM falls back to native (mock) ---
+    let microvm_spec = AgentSpec::parse(
+        r#"
+name: vm-agent
+version: "1.0"
+runtime:
+  base: python:3.12-slim
+  isolation: microvm
+model: none
+entrypoint: agent.py
+"#,
+    )
+    .unwrap();
+    let vm_config = StartConfig {
+        name: "vm-agent".into(),
+        ..config.clone()
+    };
+    assert!(
+        !runtime
+            .start_agent(&microvm_spec, &vm_config)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // --- attach returns on its own once the agent is gone ---
+    let mut child3 = std::process::Command::new("sleep")
+        .arg("1")
+        .spawn()
+        .unwrap();
+    store
+        .register_agent(AgentState {
+            id: "attach-id".into(),
+            name: "attach-agent".into(),
+            image: "img:latest".into(),
+            pid: child3.id(),
+            ports: vec![],
+            started_at: "0".into(),
+            isolation: "native".into(),
+            cgroup_path: None,
+            container_ip: None,
+        })
+        .unwrap();
+    let reaper = std::thread::spawn(move || child3.wait());
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        runtime.attach("attach-id"),
+    )
+    .await
+    .expect("attach should return when the agent exits")
+    .unwrap();
+    reaper.join().unwrap().unwrap();
+
+    // attach to an agent that was never registered returns immediately
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        runtime.attach("never-existed"),
+    )
+    .await
+    .expect("attach should not wait for an unknown agent")
+    .unwrap();
 }
