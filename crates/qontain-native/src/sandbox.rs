@@ -373,24 +373,49 @@ fn child1_entry(
             grandchild_entry(config, pipe2);
         }
         Ok(ForkResult::Parent { child }) => {
-            // Child1 becomes the "init shim": just wait for grandchild
-            match waitpid(child, None) {
-                Ok(nix::sys::wait::WaitStatus::Exited(_, code)) => {
-                    std::process::exit(code);
-                }
-                Ok(nix::sys::wait::WaitStatus::Signaled(_, sig, _)) => {
-                    std::process::exit(128 + sig as i32);
-                }
-                Ok(_) => std::process::exit(1),
-                Err(e) => {
-                    eprintln!("qontain: waitpid for grandchild failed: {}", e);
-                    std::process::exit(1);
+            // Child1 becomes the "init shim": forward stop signals to the
+            // workload (so `qontain stop` is graceful) and wait for it.
+            forward_stop_signals_to(child);
+            loop {
+                match waitpid(child, None) {
+                    Ok(nix::sys::wait::WaitStatus::Exited(_, code)) => {
+                        std::process::exit(code);
+                    }
+                    Ok(nix::sys::wait::WaitStatus::Signaled(_, sig, _)) => {
+                        std::process::exit(128 + sig as i32);
+                    }
+                    Ok(_) | Err(nix::errno::Errno::EINTR) => continue,
+                    Err(e) => {
+                        eprintln!("qontain: waitpid for grandchild failed: {}", e);
+                        std::process::exit(1);
+                    }
                 }
             }
         }
         Err(e) => {
             eprintln!("qontain: second fork failed: {}", e);
             std::process::exit(1);
+        }
+    }
+}
+
+static WORKLOAD_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+extern "C" fn forward_signal(signal: libc::c_int) {
+    let pid = WORKLOAD_PID.load(std::sync::atomic::Ordering::Relaxed);
+    if pid > 0 {
+        unsafe {
+            libc::kill(pid, signal);
+        }
+    }
+}
+
+fn forward_stop_signals_to(workload: Pid) {
+    WORKLOAD_PID.store(workload.as_raw(), std::sync::atomic::Ordering::Relaxed);
+    use nix::sys::signal::{SigHandler, Signal, signal};
+    for sig in [Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP] {
+        unsafe {
+            let _ = signal(sig, SigHandler::Handler(forward_signal));
         }
     }
 }

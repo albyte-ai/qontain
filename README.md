@@ -181,7 +181,7 @@ host running qontain:
 | Path | Contents | Written by |
 |------|----------|------------|
 | `~/.qontain/state.json` | Running agents (id, pid, ports, container IP) | runtime |
-| `~/.qontain/usage.json` | Per-agent token/cost/tool/byte totals | egress broker (atomic write + advisory `flock`) |
+| `~/.qontain/usage.json` | Per-agent token/cost/tool/byte totals for the current run (reset when a live `compose up` starts) | egress broker (atomic write + advisory `flock`) |
 | `~/.qontain/events/<run>.jsonl` | Flight recorder (append-only, newest 100 runs kept) | broker |
 | `~/.qontain/supervisors/*.json` | Detached-supervisor registry | `compose up --detach` |
 
@@ -274,6 +274,8 @@ qontain init     Create a new Qontainfile
 - [x] `qontain top`: live per-agent tokens/cost/tool-calls with budget remaining
 - [x] Tool brokering: `tools_allowed` + `max_tool_calls` enforced host-side
 - [x] Detached supervisor: `compose up --detach` keeps broker/recorder/budgets alive in a background process; `compose down` stops it
+- [x] Detached agents: `run -d` hands native and microVM agents to a background qontain process (log in `~/.qontain/logs/run-<name>.log`) that holds the sandbox; `stop` sends SIGTERM, which reaches native agents, ends a microVM immediately (libkrun has no orderly guest shutdown on Linux), and escalates to SIGKILL after the timeout
+- [x] Compose isolation: per-agent `isolation:` (`container` by default, or `microvm`)
 - [ ] Image registry (push/pull)
 - [ ] Web dashboard
 - [ ] Python/TypeScript SDKs for agent developers

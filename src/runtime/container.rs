@@ -253,27 +253,30 @@ impl Runtime for ContainerRuntime {
             }
 
             let pid = nix::unistd::Pid::from_raw(agent.pid as i32);
-            if force {
-                let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
-            } else {
-                let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
-            }
             #[cfg(feature = "native")]
-            {
-                let sandbox = self.sandboxes.lock().unwrap().remove(&agent.id);
-                if let Some(sandbox) = sandbox {
-                    if !force {
-                        let deadline =
-                            std::time::Instant::now() + std::time::Duration::from_secs(_timeout);
-                        while self.state.is_agent_alive(agent.pid)
-                            && std::time::Instant::now() < deadline
-                        {
-                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                        }
-                    }
-                    drop(sandbox);
+            let mut sandbox = self.sandboxes.lock().unwrap().remove(&agent.id);
+            let mut alive = || {
+                // Our own sandbox's init is our child, and a zombie still
+                // has a /proc entry, so poll it directly.
+                #[cfg(feature = "native")]
+                if let Some(s) = sandbox.as_mut() {
+                    return matches!(s.try_wait(), Ok(None));
+                }
+                self.state.is_agent_alive(agent.pid)
+            };
+            if !force {
+                let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(_timeout);
+                while alive() && std::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
             }
+            // Force stop, or the agent ignored SIGTERM until the deadline.
+            if alive() {
+                let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
+            }
+            #[cfg(feature = "native")]
+            drop(sandbox);
             self.state.remove_agent(&agent.id)?;
             return Ok(());
         }

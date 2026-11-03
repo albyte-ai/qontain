@@ -180,6 +180,15 @@ impl Orchestrator {
         // --- Egress broker: the semantic gateway every agent's outbound
         // LLM/API traffic transits. Lives in this process — the foreground
         // run or the detached supervisor.
+        // Budgets are per run: a live run starts every agent from zero.
+        // Replay spends nothing, so it leaves recorded usage alone.
+        if !mock && replay.is_none() {
+            let usage = UsageStore::new()?;
+            for agent_name in &order {
+                usage.reset(agent_name)?;
+            }
+        }
+
         let broker = if !mock {
             Some(Self::start_broker(compose, replay).await?)
         } else {

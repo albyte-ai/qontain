@@ -87,6 +87,46 @@ run_agent vm-a & run_agent vm-b & wait
 expect vm-a egress reached
 expect vm-b egress reached
 
+# Detached agents keep running after `run -d` returns, and `stop` reaches
+# them: a native agent's SIGTERM trap runs, and the microVM agent exits.
+cat > "$work/trap.sh" <<'EOF'
+#!/bin/sh
+trap 'echo got-term; exit 0' TERM
+echo trap-ready
+while :; do sleep 1; done
+EOF
+chmod 755 "$work/trap.sh"
+for pair in "bg-native container" "bg-vm microvm"; do
+  set -- $pair
+  qontainfile "$1" "$2" '[]'
+  sed -i "s|entrypoint: /probe/probe.sh|entrypoint: /probe/trap.sh|" "$work/$1.yaml"
+  "$qontain" run -d --file "$work/$1.yaml" --name "$1" "$1" > "$work/$1.start" 2>&1 || true
+  log=$(sed -n 's/.*log \(.*\))$/\1/p' "$work/$1.start")
+  for _ in $(seq 30); do grep -q trap-ready "$log" 2>/dev/null && break; sleep 1; done
+  if grep -q trap-ready "$log" 2>/dev/null; then
+    echo "ok   $1: still running after run -d returned"
+  else
+    echo "FAIL $1: not running after run -d: $(cat "$work/$1.start")"
+    failures=$((failures + 1))
+  fi
+  "$qontain" stop "$1" > /dev/null 2>&1 || true
+  for _ in $(seq 20); do pgrep -f "run $1 --name $1" > /dev/null || break; sleep 1; done
+  if pgrep -f "run $1 --name $1" > /dev/null; then
+    echo "FAIL $1: background process still alive after stop"
+    failures=$((failures + 1))
+  else
+    echo "ok   $1: background process exited after stop"
+  fi
+  if [ "$2" = container ]; then
+    if grep -q got-term "$log"; then
+      echo "ok   $1: SIGTERM reached the agent"
+    else
+      echo "FAIL $1: agent never saw SIGTERM"
+      failures=$((failures + 1))
+    fi
+  fi
+done
+
 leftovers=$(( $(ip -br link | grep -c '^qv' || true) \
   + $(iptables -S | grep -c 10.200. || true) \
   + $(iptables -t nat -S | grep -c 10.200. || true) ))

@@ -72,6 +72,23 @@ pub fn exec_from_env() -> Result<()> {
             .collect(),
         volumes: launch.volumes,
     };
+    exit_on_stop_signals();
     let vm = qontain_krun::MicroVM::configure(&config)?;
     vm.start(&config)
+}
+
+extern "C" fn exit_with_signal(signal: nix::libc::c_int) {
+    unsafe { nix::libc::_exit(128 + signal) }
+}
+
+/// The VMM is PID 1 of the agent's PID namespace, which ignores any signal
+/// it has no handler for. libkrun's orderly guest shutdown is macOS-only, so
+/// a stop signal ends the VM immediately rather than being dropped.
+fn exit_on_stop_signals() {
+    use nix::sys::signal::{SigHandler, Signal, signal};
+    for sig in [Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP] {
+        unsafe {
+            let _ = signal(sig, SigHandler::Handler(exit_with_signal));
+        }
+    }
 }
