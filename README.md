@@ -241,6 +241,7 @@ qontain top      Live per-agent usage: tokens, cost, tool calls, budget left
 qontain events   Flight recorder: every egress/tool/channel event per run
 qontain broker   Run the egress broker standalone as a sidecar (ECS/k8s/EC2)
 qontain kill-all Global kill switch: stop every agent + supervisor on the host
+qontain dashboard Read-only web dashboard on 127.0.0.1:7300
 qontain logs     View agent output and port communication
 qontain inspect  Network traffic, token usage, tool calls
 qontain stop     Stop a running agent
@@ -280,7 +281,7 @@ qontain init     Create a new Qontainfile
 - [x] Detached agents: `run -d` hands native and microVM agents to a background qontain process (log in `~/.qontain/logs/run-<name>.log`) that holds the sandbox; `stop` sends SIGTERM, which reaches native agents, ends a microVM immediately (libkrun has no orderly guest shutdown on Linux), and escalates to SIGKILL after the timeout
 - [x] Compose isolation: per-agent `isolation:` (`container` by default, or `microvm`)
 - [x] Image registry (push/pull): an agent image is an OCI artifact (config = the agent spec, one layer = the build context) that any OCI registry can store. `run <image>` mounts the context read-only at `/app` and runs from there. Credentials come from `QONTAIN_REGISTRY_USER`/`QONTAIN_REGISTRY_PASSWORD` or `~/.docker/config.json`; `localhost` registries use plain HTTP
-- [ ] Web dashboard
+- [x] Web dashboard: `qontain dashboard` serves agents, usage against budgets, compose runs with their circuit breaker, and the flight recorder. It is read-only, binds loopback only (use `ssh -L 7300:127.0.0.1:7300 <host>` to view it remotely), refuses non-loopback Host headers, and sends a strict CSP
 - [x] Python/TypeScript SDKs for agent developers (`sdk/python`, `sdk/typescript`): broker client (tools, channels, egress URLs, typed denial errors) and agent server (routes, channel receivers, `/health`), no runtime dependencies
 
 ## License

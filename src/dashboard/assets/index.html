@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>qontain dashboard</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header>
+    <h1>qontain</h1>
+    <p class="muted" id="updated" aria-live="polite">Loading…</p>
+  </header>
+  <main>
+    <section aria-labelledby="kpi-title">
+      <h2 id="kpi-title" class="visually-hidden">Fleet totals</h2>
+      <div class="kpis" id="kpis"></div>
+    </section>
+
+    <section aria-labelledby="agents-title">
+      <h2 id="agents-title">Agents</h2>
+      <table>
+        <thead><tr><th>Name</th><th>Status</th><th>Isolation</th><th>Image</th><th>Ports</th><th>Started</th></tr></thead>
+        <tbody id="agents"></tbody>
+      </table>
+    </section>
+
+    <section aria-labelledby="budgets-title">
+      <h2 id="budgets-title">Usage and budgets</h2>
+      <p class="muted">Usage for each agent's current run. Meters appear where the compose file sets a limit.</p>
+      <div id="budgets" class="budgets"></div>
+    </section>
+
+    <section aria-labelledby="runs-title">
+      <h2 id="runs-title">Compose runs</h2>
+      <table>
+        <thead><tr><th>Compose file</th><th>Supervisor</th><th>Broker port</th><th>Circuit breaker</th></tr></thead>
+        <tbody id="runs"></tbody>
+      </table>
+    </section>
+
+    <section aria-labelledby="events-title">
+      <h2 id="events-title">Flight recorder</h2>
+      <label for="recording">Run</label>
+      <select id="recording"></select>
+      <table>
+        <thead><tr><th class="num">Seq</th><th>Time</th><th>Kind</th><th>Agent</th><th>Detail</th></tr></thead>
+        <tbody id="events"></tbody>
+      </table>
+    </section>
+  </main>
+</body>
+</html>

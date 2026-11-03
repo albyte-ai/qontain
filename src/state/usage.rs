@@ -326,6 +326,11 @@ impl UsageStore {
         }
     }
 
+    /// Recorded usage of every agent.
+    pub fn all(&self) -> Result<HashMap<String, AgentUsage>> {
+        Ok(self.load()?.agents)
+    }
+
     pub fn reset(&self, agent: &str) -> Result<()> {
         self.with_lock(|file| {
             file.agents.remove(agent);
