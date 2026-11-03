@@ -15,15 +15,7 @@ unsafe extern "C" {
         argv: *const *const c_char,
         envp: *const *const c_char,
     ) -> i32;
-    pub fn krun_set_env(ctx_id: u32, envp: *const *const c_char) -> i32;
     pub fn krun_set_mapped_volumes(ctx_id: u32, mapped_volumes: *const *const c_char) -> i32;
-    pub fn krun_add_virtiofs2(
-        ctx_id: u32,
-        tag: *const c_char,
-        path: *const c_char,
-        shm_size: u64,
-    ) -> i32;
-    pub fn krun_set_rlimits(ctx_id: u32, rlimits: *const *const c_char) -> i32;
     pub fn krun_get_shutdown_eventfd(ctx_id: u32) -> i32;
     pub fn krun_start_enter(ctx_id: u32) -> i32;
 }

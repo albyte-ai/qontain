@@ -74,6 +74,14 @@ impl ContainerNetwork {
                 &veth_container,
             ],
         )?;
+        // From here on, an early return drops `net`, whose Drop removes the
+        // veth pair and every iptables rule added so far.
+        let mut net = Self {
+            veth_host: veth_host.clone(),
+            container_ip: container_ip.clone(),
+            subnet: subnet.clone(),
+            iptables_rules: Vec::new(),
+        };
 
         // Configure host side
         run_cmd(
@@ -87,7 +95,6 @@ impl ContainerNetwork {
             .map_err(|e| anyhow::anyhow!("Failed to enable IP forwarding: {}", e))?;
 
         // Build iptables rules, tracking each one for cleanup
-        let mut iptables_rules: Vec<(String, String, Vec<String>)> = Vec::new();
 
         // Port forwarding (DNAT + FORWARD ACCEPT)
         for port in &config.allowed_ports {
@@ -102,7 +109,8 @@ impl ContainerNetwork {
                 format!("{}:{}", container_ip, port.container_port),
             ];
             run_iptables_rule("-A", "nat", "PREROUTING", &dnat_args)?;
-            iptables_rules.push(("nat".into(), "PREROUTING".into(), dnat_args));
+            net.iptables_rules
+                .push(("nat".into(), "PREROUTING".into(), dnat_args));
 
             let fwd_args = vec![
                 "-p".into(),
@@ -115,7 +123,8 @@ impl ContainerNetwork {
                 "ACCEPT".into(),
             ];
             run_iptables_rule("-A", "filter", "FORWARD", &fwd_args)?;
-            iptables_rules.push(("filter".into(), "FORWARD".into(), fwd_args));
+            net.iptables_rules
+                .push(("filter".into(), "FORWARD".into(), fwd_args));
         }
 
         // Broker redirect: container -> 169.254.169.253:any  ==>  host gateway:broker_port.
@@ -135,7 +144,8 @@ impl ContainerNetwork {
                 format!("{}:{}", host_ip, broker_port),
             ];
             run_iptables_rule("-A", "nat", "PREROUTING", &dnat_args)?;
-            iptables_rules.push(("nat".into(), "PREROUTING".into(), dnat_args));
+            net.iptables_rules
+                .push(("nat".into(), "PREROUTING".into(), dnat_args));
         }
 
         // Outbound policy
@@ -151,13 +161,15 @@ impl ContainerNetwork {
                     "ACCEPT".into(),
                 ];
                 run_iptables_rule("-I", "filter", "FORWARD", &allow_args)?;
-                iptables_rules.push(("filter".into(), "FORWARD".into(), allow_args));
+                net.iptables_rules
+                    .push(("filter".into(), "FORWARD".into(), allow_args));
             }
 
             // Drop everything else from this subnet
             let drop_args = vec!["-s".into(), subnet.clone(), "-j".into(), "DROP".into()];
             run_iptables_rule("-A", "filter", "FORWARD", &drop_args)?;
-            iptables_rules.push(("filter".into(), "FORWARD".into(), drop_args));
+            net.iptables_rules
+                .push(("filter".into(), "FORWARD".into(), drop_args));
         }
 
         // Masquerade outbound
@@ -168,7 +180,8 @@ impl ContainerNetwork {
             "MASQUERADE".into(),
         ];
         run_iptables_rule("-A", "nat", "POSTROUTING", &masq_args)?;
-        iptables_rules.push(("nat".into(), "POSTROUTING".into(), masq_args));
+        net.iptables_rules
+            .push(("nat".into(), "POSTROUTING".into(), masq_args));
 
         tracing::info!(
             veth_host = %veth_host,
@@ -177,12 +190,7 @@ impl ContainerNetwork {
             "Host-side network configured"
         );
 
-        Ok(Self {
-            veth_host,
-            container_ip,
-            subnet,
-            iptables_rules,
-        })
+        Ok(net)
     }
 
     /// Move the container-side veth into the child's network namespace and
@@ -207,8 +215,7 @@ impl ContainerNetwork {
         run_cmd(
             "nsenter",
             &[
-                "--net",
-                &format!("/proc/{}/ns/net", child_pid),
+                &format!("--net=/proc/{}/ns/net", child_pid),
                 "--",
                 "ip",
                 "addr",
@@ -221,8 +228,7 @@ impl ContainerNetwork {
         run_cmd(
             "nsenter",
             &[
-                "--net",
-                &format!("/proc/{}/ns/net", child_pid),
+                &format!("--net=/proc/{}/ns/net", child_pid),
                 "--",
                 "ip",
                 "link",
@@ -234,8 +240,7 @@ impl ContainerNetwork {
         run_cmd(
             "nsenter",
             &[
-                "--net",
-                &format!("/proc/{}/ns/net", child_pid),
+                &format!("--net=/proc/{}/ns/net", child_pid),
                 "--",
                 "ip",
                 "link",
@@ -249,8 +254,7 @@ impl ContainerNetwork {
         run_cmd(
             "nsenter",
             &[
-                "--net",
-                &format!("/proc/{}/ns/net", child_pid),
+                &format!("--net=/proc/{}/ns/net", child_pid),
                 "--",
                 "ip",
                 "route",
@@ -341,16 +345,22 @@ pub fn cleanup_orphaned_veth(container_name: &str) -> bool {
 
 /// Generate a deterministic, IFNAMSIZ-safe (<=15 chars) host-side veth name.
 fn veth_host_name(container_name: &str) -> String {
-    // "qvh-" (4) + up to 11 chars from name = max 15
-    let limit = container_name.len().min(11);
-    format!("qvh-{}", &container_name[..limit])
+    format!("qvh-{}", veth_suffix(container_name))
 }
 
 /// Generate a deterministic, IFNAMSIZ-safe container-side veth name.
 fn veth_container_name(container_name: &str) -> String {
-    // "qvc-" (4) + up to 11 chars from name = max 15
-    let limit = container_name.len().min(11);
-    format!("qvc-{}", &container_name[..limit])
+    format!("qvc-{}", veth_suffix(container_name))
+}
+
+/// 11 hex chars of an FNV-1a hash of the full name: agent names share long
+/// prefixes (`probe-<uuid>`), so truncating them collides, while a hash keeps
+/// the name deterministic for orphan cleanup and within IFNAMSIZ (15).
+fn veth_suffix(container_name: &str) -> String {
+    let hash = container_name.bytes().fold(0xcbf29ce484222325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+    });
+    format!("{:011x}", hash & 0xfff_ffff_ffff)
 }
 
 fn run_cmd(cmd: &str, args: &[&str]) -> Result<()> {
@@ -378,4 +388,18 @@ fn run_iptables_rule<S: AsRef<str>>(
     let owned: Vec<&str> = rule_args.iter().map(|s| s.as_ref()).collect();
     args.extend_from_slice(&owned);
     run_cmd("iptables", &args)
+}
+
+#[cfg(test)]
+mod veth_name_tests {
+    use super::*;
+
+    #[test]
+    fn names_sharing_a_long_prefix_do_not_collide() {
+        let a = veth_host_name("probe-microvm-198d3f7e");
+        let b = veth_host_name("probe-microvm-cf0bad67");
+        assert_ne!(a, b);
+        assert_eq!(a, veth_host_name("probe-microvm-198d3f7e"));
+        assert!(a.len() <= 15 && veth_container_name("probe-microvm-198d3f7e").len() <= 15);
+    }
 }

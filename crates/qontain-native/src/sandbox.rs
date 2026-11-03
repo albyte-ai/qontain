@@ -1,5 +1,5 @@
 use crate::cgroup::{Cgroup, CgroupLimits};
-use crate::filesystem::{BindMount, RootfsConfig, setup_rootfs};
+use crate::filesystem::{BindMount, RootfsConfig, bind_volumes, make_mounts_private, setup_rootfs};
 use crate::namespace::{self, NamespaceConfig};
 use crate::network::{ContainerNetwork, NetworkConfig, PortForward};
 use anyhow::Result;
@@ -26,12 +26,27 @@ pub struct NativeContainerConfig {
     /// Host-side egress broker port. When set, container traffic to
     /// BROKER_VIRTUAL_IP is DNAT'd to the host gateway at this port.
     pub broker_port: Option<u16>,
+    /// When set, the sandbox runs this host-side VMM instead of pivoting
+    /// into `root_path`. The VMM keeps the sandbox's network namespace,
+    /// cgroup and uid, and boots the workload in a KVM guest. Seccomp is not
+    /// applied to it because the container filter does not allow KVM ioctls.
+    pub vmm: Option<VmmLaunch>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VmmLaunch {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: Vec<String>,
 }
 
 pub struct NativeContainer {
     pub pid: u32,
     pub name: String,
     pub cgroup: Cgroup,
+    /// Set once the init process has been reaped, so Drop never signals a
+    /// pid that may since have been reused.
+    reaped: bool,
     /// Held for its `Drop` implementation which cleans up iptables rules and
     /// the veth pair.  Also exposes the container IP via `container_ip()`.
     network: ContainerNetwork,
@@ -144,6 +159,8 @@ impl NativeContainer {
         // pipe2: parent -> grandchild (tells grandchild that veth has been moved in)
         let pipe1 = SyncPipe::new()?;
         let pipe2 = SyncPipe::new()?;
+        // child1 -> parent: namespaces exist, so uid/gid maps can be written
+        let ns_ready = SyncPipe::new()?;
 
         // --- Step 3: First fork ---
         let child1_pid = match unsafe { fork() } {
@@ -152,8 +169,9 @@ impl NativeContainer {
                 // Close write ends we don't own
                 pipe1.close_write();
                 pipe2.close_write();
+                ns_ready.close_read();
 
-                child1_entry(config, &pipe1, &pipe2);
+                child1_entry(config, &pipe1, &pipe2, &ns_ready);
             }
             Ok(ForkResult::Parent { child }) => child,
             Err(e) => {
@@ -165,6 +183,11 @@ impl NativeContainer {
         // Close read ends we don't own
         pipe1.close_read();
         pipe2.close_read();
+        ns_ready.close_write();
+        if let Err(e) = ns_ready.wait() {
+            let _ = nix::sys::signal::kill(child1_pid, nix::sys::signal::Signal::SIGKILL);
+            anyhow::bail!("container namespace setup failed: {}", e);
+        }
 
         // --- Step 5: Write uid_map / gid_map for child1 ---
         let host_uid = nix::unistd::getuid().as_raw();
@@ -231,6 +254,7 @@ impl NativeContainer {
             pid,
             name: config.name.clone(),
             cgroup,
+            reaped: false,
             network,
         })
     }
@@ -245,6 +269,27 @@ impl NativeContainer {
             nix::sys::wait::WaitStatus::Signaled(_, signal, _) => Ok(128 + signal as i32),
             _ => Ok(-1),
         }
+    }
+
+    /// Reap the init process if it has exited, without blocking. Returns its
+    /// exit code once it is gone.
+    pub fn try_wait(&mut self) -> Result<Option<i32>> {
+        if self.reaped {
+            return Ok(Some(-1));
+        }
+        let status = waitpid(
+            Pid::from_raw(self.pid as i32),
+            Some(nix::sys::wait::WaitPidFlag::WNOHANG),
+        )
+        .map_err(|e| anyhow::anyhow!("Failed to poll container process: {}", e))?;
+        let code = match status {
+            nix::sys::wait::WaitStatus::StillAlive => return Ok(None),
+            nix::sys::wait::WaitStatus::Exited(_, code) => code,
+            nix::sys::wait::WaitStatus::Signaled(_, signal, _) => 128 + signal as i32,
+            _ => return Ok(None),
+        };
+        self.reaped = true;
+        Ok(Some(code))
     }
 
     /// Send SIGKILL to the container init process.
@@ -273,6 +318,9 @@ impl Drop for NativeContainer {
         // ContainerNetwork::drop handles iptables cleanup and veth deletion.
         // Cgroup::drop handles cgroup directory removal.
         // We just make sure the child is dead.
+        if self.reaped {
+            return;
+        }
         let _ = nix::sys::signal::kill(
             Pid::from_raw(self.pid as i32),
             nix::sys::signal::Signal::SIGKILL,
@@ -286,7 +334,12 @@ impl Drop for NativeContainer {
 // ---------------------------------------------------------------------------
 
 /// This function runs in the first child and never returns.
-fn child1_entry(config: &NativeContainerConfig, pipe1: &SyncPipe, pipe2: &SyncPipe) -> ! {
+fn child1_entry(
+    config: &NativeContainerConfig,
+    pipe1: &SyncPipe,
+    pipe2: &SyncPipe,
+    ns_ready: &SyncPipe,
+) -> ! {
     // Die if parent process exits (prevents orphaned containers)
     unsafe {
         libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
@@ -300,6 +353,10 @@ fn child1_entry(config: &NativeContainerConfig, pipe1: &SyncPipe, pipe2: &SyncPi
     };
     if let Err(e) = namespace::enter_namespaces(&ns_config) {
         eprintln!("qontain: namespace setup failed: {}", e);
+        std::process::exit(1);
+    }
+    if let Err(e) = ns_ready.signal() {
+        eprintln!("qontain: failed to signal parent: {}", e);
         std::process::exit(1);
     }
 
@@ -355,6 +412,10 @@ fn grandchild_entry(config: &NativeContainerConfig, pipe2: &SyncPipe) -> ! {
         std::process::exit(1);
     }
 
+    if let Some(vmm) = &config.vmm {
+        exec_vmm(config, vmm);
+    }
+
     // Set up rootfs with pivot_root, mount /proc, /dev, /tmp
     let rootfs_config = RootfsConfig {
         root_path: config.root_path.clone(),
@@ -385,6 +446,7 @@ fn grandchild_entry(config: &NativeContainerConfig, pipe2: &SyncPipe) -> ! {
         eprintln!("qontain: failed to drop privileges: {}", e);
         std::process::exit(1);
     }
+    rearm_parent_death_signal();
 
     // Apply seccomp filter (deny-by-default with allowlist)
     if let Err(e) = crate::seccomp::apply_container_seccomp_filter() {
@@ -422,6 +484,70 @@ fn grandchild_entry(config: &NativeContainerConfig, pipe2: &SyncPipe) -> ! {
         Ok(infallible) => match infallible {},
         Err(e) => {
             eprintln!("qontain: execve failed: {}", e);
+            std::process::exit(1);
+        }
+    }
+}
+
+/// The kernel clears PR_SET_PDEATHSIG when the uid changes, so it has to be
+/// set again after dropping privileges or the workload outlives qontain.
+fn rearm_parent_death_signal() {
+    unsafe {
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+    }
+}
+
+/// libkrun cannot map volumes on Linux, so they are bind-mounted into the
+/// guest root inside this sandbox's private mount namespace before the VMM
+/// starts.
+fn exec_vmm(config: &NativeContainerConfig, vmm: &VmmLaunch) -> ! {
+    let mounts: Vec<BindMount> = config
+        .volumes
+        .iter()
+        .map(|(host, container, ro)| BindMount {
+            host_path: host.clone(),
+            container_path: container.clone(),
+            read_only: *ro,
+        })
+        .collect();
+    let mounted = make_mounts_private()
+        .and_then(|()| bind_volumes(std::path::Path::new(&config.root_path), &mounts));
+    if let Err(e) = mounted {
+        eprintln!("qontain: volume setup failed: {}", e);
+        std::process::exit(1);
+    }
+
+    if let Err(e) = std::env::set_current_dir("/") {
+        eprintln!("qontain: failed to set workdir: {}", e);
+        std::process::exit(1);
+    }
+    if let Err(e) = namespace::drop_privileges(1000, 1000) {
+        eprintln!("qontain: failed to drop privileges: {}", e);
+        std::process::exit(1);
+    }
+    rearm_parent_death_signal();
+
+    let to_cstrings = |items: &[String]| -> Vec<CString> {
+        items
+            .iter()
+            .filter_map(|s| CString::new(s.as_str()).ok())
+            .collect()
+    };
+    let program = match CString::new(vmm.program.as_str()) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("qontain: invalid VMM path: {}", e);
+            std::process::exit(1);
+        }
+    };
+    let mut argv = vec![program.clone()];
+    argv.extend(to_cstrings(&vmm.args));
+    let envp = to_cstrings(&vmm.env);
+
+    match nix::unistd::execve(&program, &argv, &envp) {
+        Ok(infallible) => match infallible {},
+        Err(e) => {
+            eprintln!("qontain: VMM execve failed: {}", e);
             std::process::exit(1);
         }
     }
