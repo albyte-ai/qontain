@@ -1,5 +1,6 @@
 use qontain::runtime::orchestrator::Orchestrator;
 use qontain::spec::ComposeSpec;
+use qontain::spec::agent::IsolationType;
 
 extern crate libc;
 
@@ -385,4 +386,23 @@ wires:
     let events_dir = home.path().join(".qontain").join("events");
     let count = std::fs::read_dir(&events_dir).unwrap().count();
     assert_eq!(count, 1);
+}
+
+#[test]
+fn build_agent_spec_honours_compose_isolation() {
+    let compose = ComposeSpec::parse(
+        r#"
+agents:
+  sandboxed:
+    image: alpine:3.22
+    isolation: microvm
+  plain:
+    image: alpine:3.22
+"#,
+    )
+    .unwrap();
+    let vm = Orchestrator::build_agent_spec("sandboxed", &compose.agents["sandboxed"]);
+    assert_eq!(vm.runtime.isolation, IsolationType::MicroVM);
+    let plain = Orchestrator::build_agent_spec("plain", &compose.agents["plain"]);
+    assert_eq!(plain.runtime.isolation, IsolationType::Container);
 }

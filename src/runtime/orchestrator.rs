@@ -39,7 +39,10 @@ impl Orchestrator {
             description: String::new(),
             runtime: RuntimeConfig {
                 base: image,
-                isolation: IsolationType::Container,
+                isolation: service
+                    .isolation
+                    .clone()
+                    .unwrap_or(IsolationType::Container),
                 resources: ResourceLimits::default(),
             },
             model: "none".to_string(),
