@@ -186,6 +186,22 @@ mod tests {
     }
 
     #[test]
+    fn only_non_docker_live_agents_need_a_background_supervisor() {
+        let spec = |isolation: &str| {
+            AgentSpec::parse(&format!(
+                "name: a\nversion: \"1\"\nruntime:\n  base: alpine\n  isolation: {isolation}\nmodel: none\nentrypoint: a.sh\n"
+            ))
+            .unwrap()
+        };
+        let mock = std::env::var("QONTAIN_MOCK_RUNTIME").is_ok_and(|v| v == "1");
+        assert_eq!(needs_background_supervisor(&spec("microvm")), !mock);
+        assert_eq!(
+            needs_background_supervisor(&spec("container")),
+            !mock && !cfg!(feature = "docker")
+        );
+    }
+
+    #[test]
     fn foreground_args_drop_detach_and_pin_the_name() {
         let argv = foreground_args(&args(), "worker-abc").unwrap();
         assert_eq!(
