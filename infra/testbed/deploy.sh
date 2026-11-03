@@ -51,7 +51,13 @@ if [ "${1:-}" = "--plan" ]; then
   exit 0
 fi
 
+# A stack still in REVIEW_IN_PROGRESS is being created by this change set.
+stack_status=$(aws cloudformation describe-stacks --stack-name "$stack" \
+  --query 'Stacks[0].StackStatus' --output text)
 aws cloudformation execute-change-set --change-set-name "$change_set"
-aws cloudformation wait stack-update-complete --stack-name "$stack" 2>/dev/null \
-  || aws cloudformation wait stack-create-complete --stack-name "$stack"
+if [ "$stack_status" = REVIEW_IN_PROGRESS ]; then
+  aws cloudformation wait stack-create-complete --stack-name "$stack"
+else
+  aws cloudformation wait stack-update-complete --stack-name "$stack"
+fi
 aws cloudformation describe-stacks --stack-name "$stack" --query 'Stacks[0].[StackStatus,Outputs]' --output text

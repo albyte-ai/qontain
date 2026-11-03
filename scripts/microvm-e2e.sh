@@ -127,6 +127,52 @@ for pair in "bg-native container" "bg-vm microvm"; do
   fi
 done
 
+# Published ports listen on 127.0.0.1 only, and agents cannot reach host
+# services other than the broker.
+host_ip=$(hostname -I | awk '{print $1}')
+cat > "$work/serve.sh" <<'EOF'
+#!/bin/sh
+( while :; do echo pong | nc -l -p 8080; done ) &
+for target in "$HOST_IP" 10.200.0.1; do
+  if timeout 6 nc -z -w 4 "$target" 22; then echo "ssh_$target=reached"; else echo "ssh_$target=blocked"; fi
+done
+echo serving
+sleep 60
+EOF
+chmod 755 "$work/serve.sh"
+probe_port() { # port -> reply text or "refused"
+  python3 - "$1" "$2" <<'PYEOF'
+import socket, sys
+try:
+    s = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=4)
+    s.sendall(b"ping\n")
+    print(s.recv(16).decode().strip() or "empty")
+except OSError:
+    print("refused")
+PYEOF
+}
+port=18180
+for pair in "pub-vm microvm" "pub-native container"; do
+  set -- $pair
+  port=$((port + 1))
+  qontainfile "$1" "$2" '[]'
+  sed -i "s|entrypoint: /probe/probe.sh|entrypoint: /probe/serve.sh|" "$work/$1.yaml"
+  sed -i "s|^  HOLD_SECS: .*|&\n  HOST_IP: \"$host_ip\"|" "$work/$1.yaml"
+  "$qontain" run -d --file "$work/$1.yaml" --name "$1" -p "$port:8080" "$1" > "$work/$1.start" 2>&1 || true
+  log=$(sed -n 's/.*log \(.*\))$/\1/p' "$work/$1.start")
+  for _ in $(seq 40); do grep -q serving "$log" 2>/dev/null && break; sleep 1; done
+  reply=$(probe_port 127.0.0.1 "$port")
+  if [ "$reply" = pong ]; then echo "ok   $1: port $port answers on 127.0.0.1"; else echo "FAIL $1: 127.0.0.1:$port gave $reply"; failures=$((failures + 1)); fi
+  reply=$(probe_port "$host_ip" "$port")
+  if [ "$reply" = refused ]; then echo "ok   $1: port $port refused on $host_ip"; else echo "FAIL $1: $host_ip:$port gave $reply"; failures=$((failures + 1)); fi
+  for target in "$host_ip" 10.200.0.1; do
+    if grep -qx "ssh_$target=blocked" "$log"; then echo "ok   $1: host ssh on $target blocked from the agent"
+    else echo "FAIL $1: host ssh on $target: $(grep "^ssh_$target=" "$log" || echo none)"; failures=$((failures + 1)); fi
+  done
+  "$qontain" stop "$1" > /dev/null 2>&1 || true
+  for _ in $(seq 20); do pgrep -f "run $1 --name $1" > /dev/null || break; sleep 1; done
+done
+
 leftovers=$(( $(ip -br link | grep -c '^qv' || true) \
   + $(iptables -S | grep -c 10.200. || true) \
   + $(iptables -t nat -S | grep -c 10.200. || true) ))
