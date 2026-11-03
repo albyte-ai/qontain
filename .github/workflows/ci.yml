@@ -40,6 +40,9 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy -- -D warnings
+      # Type-checks the microVM backend; linking needs libkrun, which the
+      # runner does not have, so it is exercised by scripts/microvm-e2e.sh.
+      - run: cargo clippy --features krun -- -D warnings
 
   test:
     name: Test
@@ -50,6 +53,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test
       - run: cargo test -p qontain-oci
+      - run: cargo test -p qontain-native
 
   coverage:
     name: Coverage

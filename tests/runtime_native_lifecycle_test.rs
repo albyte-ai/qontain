@@ -185,6 +185,46 @@ entrypoint: agent.py
     .unwrap();
     reaper.join().unwrap().unwrap();
 
+    // agent_state exposes the raw record; pid 0 (externally managed) agents
+    // are not running unless their manager says so
+    store
+        .register_agent(AgentState {
+            id: "external-id".into(),
+            name: "external-agent".into(),
+            image: "img:latest".into(),
+            pid: 0,
+            ports: vec![],
+            started_at: "0".into(),
+            isolation: "docker".into(),
+            cgroup_path: None,
+            container_ip: None,
+        })
+        .unwrap();
+    let record = runtime.agent_state("external-agent").unwrap().unwrap();
+    assert_eq!(record.id, "external-id");
+    assert!(!runtime.is_agent_running("external-agent").await.unwrap());
+    assert!(runtime.agent_state("never-existed").unwrap().is_none());
+
+    // a new runtime prunes dead native/microvm agents left by a crashed run
+    for (id, isolation) in [("dead-native", "native"), ("dead-vm", "microvm")] {
+        store
+            .register_agent(AgentState {
+                id: id.into(),
+                name: id.into(),
+                image: "img:latest".into(),
+                pid: u32::MAX - 1,
+                ports: vec![],
+                started_at: "0".into(),
+                isolation: isolation.into(),
+                cgroup_path: None,
+                container_ip: None,
+            })
+            .unwrap();
+    }
+    let reconciled = ContainerRuntime::new().await.unwrap();
+    assert!(reconciled.agent_state("dead-native").unwrap().is_none());
+    assert!(reconciled.agent_state("dead-vm").unwrap().is_none());
+
     // attach to an agent that was never registered returns immediately
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
