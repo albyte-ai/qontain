@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 use qontain_native::NativeContainerConfig;
 use qontain_native::cgroup::CgroupLimits;
 use qontain_native::filesystem::{BindMount, RootfsConfig};

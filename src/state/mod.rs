@@ -77,7 +77,12 @@ impl StateStore {
     pub fn is_agent_alive(&self, pid: u32) -> bool {
         // pid 0 marks externally-managed agents (docker); their liveness
         // is determined by their manager, never by /proc.
-        pid != 0 && PathBuf::from(format!("/proc/{}", pid)).exists()
+        // kill(pid, 0) works on every Unix; EPERM still means it exists.
+        pid != 0
+            && match nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None) {
+                Ok(()) => true,
+                Err(e) => e == nix::errno::Errno::EPERM,
+            }
     }
 
     pub fn cleanup_dead_agents(&self) -> Result<()> {
