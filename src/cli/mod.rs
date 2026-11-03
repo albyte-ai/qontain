@@ -6,6 +6,7 @@ mod inspect;
 mod kill_all;
 mod logs;
 mod ps;
+mod registry;
 mod run;
 mod stop;
 mod top;
@@ -31,6 +32,12 @@ pub struct Cli {
 pub enum Command {
     /// Build an agent image from a Qontainfile
     Build(build::BuildArgs),
+    /// Push an agent image to an OCI registry
+    Push(registry::PushArgs),
+    /// Pull an agent image from an OCI registry
+    Pull(registry::PullArgs),
+    /// List local agent images
+    Images,
     /// Run an agent in an isolated container
     Run(run::RunArgs),
     /// Start a multi-agent topology from a compose file
@@ -65,6 +72,9 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
 
     match cli.command {
         Command::Build(args) => build::execute(args).await,
+        Command::Push(args) => registry::push(args).await,
+        Command::Pull(args) => registry::pull(args).await,
+        Command::Images => registry::images(),
         Command::Run(args) => run::execute(args, runtime.as_ref()).await,
         Command::Compose(args) => compose::execute(args).await,
         Command::Ps(args) => ps::execute(args, runtime.as_ref()).await,

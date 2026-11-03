@@ -563,11 +563,11 @@ impl ContainerRuntime {
             .volumes
             .iter()
             .map(|v| {
-                let parts: Vec<&str> = v.splitn(2, ':').collect();
+                let (host_path, container_path, read_only) = crate::spec::agent::parse_volume(v);
                 qontain_docker::VolumeMount {
-                    host_path: parts[0].to_string(),
-                    container_path: parts.get(1).unwrap_or(&parts[0]).to_string(),
-                    read_only: false,
+                    host_path,
+                    container_path,
+                    read_only,
                 }
             })
             .collect();
@@ -719,12 +719,7 @@ impl ContainerRuntime {
         let volumes: Vec<(String, String, bool)> = spec
             .volumes
             .iter()
-            .map(|v| {
-                let parts: Vec<&str> = v.splitn(2, ':').collect();
-                let host = parts[0].to_string();
-                let container = parts.get(1).unwrap_or(&parts[0]).to_string();
-                (host, container, false)
-            })
+            .map(|v| crate::spec::agent::parse_volume(v))
             .collect();
 
         // Allowed outbound from permissions
@@ -751,7 +746,7 @@ impl ContainerRuntime {
             entrypoint: spec.entrypoint.clone(),
             args: vec![],
             env,
-            workdir: "/".to_string(),
+            workdir: spec.workdir.clone().unwrap_or_else(|| "/".to_string()),
             memory_bytes: (cgroup_memory_mb as u64) * 1024 * 1024,
             cpu_millicores: (cpus * 1000.0) as u32,
             pids_max: 256,
@@ -820,7 +815,7 @@ fn microvm_launch(
         vcpus: (spec.runtime.resources.cpus.ceil() as u8).max(1),
         memory_mb,
         root_path: root_path.to_string(),
-        workdir: "/".to_string(),
+        workdir: spec.workdir.clone().unwrap_or_else(|| "/".to_string()),
         exec_path: spec.entrypoint.clone(),
         args: vec![],
         env: env.to_vec(),
