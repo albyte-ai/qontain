@@ -225,6 +225,21 @@ platform you already have.
 - Let ECS/EKS/k8s own scheduling, placement, autoscaling, restart, and HA.
   qontain deliberately does not.
 
+## Platform support
+
+| Host | Native sandbox | microVM (`--features krun`) | Tested |
+|------|----------------|------------------------------|--------|
+| Linux x86_64, Intel | yes | yes, KVM (bare metal, or EC2 c8i/m8i/r8i nested virtualization) | e2e on c8i.large |
+| Linux x86_64, AMD | yes | yes, KVM (bare metal) | e2e on c6a.metal |
+| Linux arm64 (Graviton, Ampere) | yes | yes, KVM (bare metal on EC2) | e2e on c7g.metal |
+| Other Linux architectures | no: the seccomp filters support x86_64 and arm64 only | no | image pulls pick the right platform |
+| macOS, Windows | no: the sandbox needs Linux namespaces, cgroups and iptables | no | — |
+
+The SDKs (Python, TypeScript, Rust) are platform-independent. The microVM
+backend needs libkrun and libkrunfw for the host architecture;
+`infra/testbed/provision.sh` builds them on Amazon Linux 2023 for x86_64
+or arm64.
+
 ## Environment
 
 | Variable | Effect |
