@@ -89,6 +89,26 @@ pub fn extract_rootfs(layer_data: &[u8], target_dir: &Path) -> Result<()> {
         }
         validate_resolved_path(&full_path, &target_dir)?;
 
+        // A hard link names another archive member, relative to the archive
+        // root. Entry::unpack would resolve it against the process's working
+        // directory, so link it inside target_dir explicitly.
+        if entry.header().entry_type().is_hard_link() {
+            let link = entry
+                .link_name()?
+                .ok_or_else(|| anyhow::anyhow!("hard link {:?} has no target", raw_path))?
+                .into_owned();
+            validate_tar_path(&link)?;
+            let source = target_dir.join(&link);
+            validate_resolved_path(&source, &target_dir)?;
+            if fs::symlink_metadata(&full_path).is_ok() {
+                fs::remove_file(&full_path)?;
+            }
+            fs::hard_link(&source, &full_path).map_err(|e| {
+                anyhow::anyhow!("Failed to hard link {:?} to {:?}: {}", raw_path, link, e)
+            })?;
+            continue;
+        }
+
         // If the entry is a symlink, validate its target
         if let Some(link_target) = entry.link_name()? {
             validate_symlink_target(&full_path, link_target.as_ref(), &target_dir)?;
@@ -328,6 +348,71 @@ mod tests {
             builder.finish().unwrap();
         }
         encoder.finish().unwrap()
+    }
+
+    fn layer_with_hard_link(link: &str, target: &str) -> Vec<u8> {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        {
+            let mut builder = tar::Builder::new(&mut encoder);
+            let mut file = tar::Header::new_gnu();
+            file.set_path("usr/bin/perl5.40.1").unwrap();
+            file.set_size(4);
+            file.set_mode(0o755);
+            file.set_cksum();
+            builder.append(&file, &b"perl"[..]).unwrap();
+            let mut hard = tar::Header::new_gnu();
+            hard.set_entry_type(tar::EntryType::Link);
+            hard.set_size(0);
+            hard.set_mode(0o755);
+            builder.append_link(&mut hard, link, target).unwrap();
+            builder.finish().unwrap();
+        }
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn hard_links_resolve_inside_the_rootfs() {
+        let dir = tempfile::tempdir().unwrap();
+        extract_rootfs(
+            &layer_with_hard_link("usr/bin/perl", "usr/bin/perl5.40.1"),
+            dir.path(),
+        )
+        .unwrap();
+        let linked = dir.path().join("usr/bin/perl");
+        assert_eq!(fs::read(&linked).unwrap(), b"perl");
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            fs::metadata(&linked).unwrap().ino(),
+            fs::metadata(dir.path().join("usr/bin/perl5.40.1"))
+                .unwrap()
+                .ino()
+        );
+    }
+
+    #[test]
+    fn reject_hard_link_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        {
+            // Raw header: tar::Builder refuses '..' in link names itself.
+            let mut header = [0u8; 512];
+            header[..4].copy_from_slice(b"evil");
+            header[100..108].copy_from_slice(b"0000644\0");
+            header[124..136].copy_from_slice(b"00000000000\0");
+            header[136..148].copy_from_slice(b"00000000000\0");
+            header[156] = b'1';
+            let target = b"../../etc/shadow";
+            header[157..157 + target.len()].copy_from_slice(target);
+            header[257..263].copy_from_slice(b"ustar\0");
+            header[263..265].copy_from_slice(b"00");
+            header[148..156].copy_from_slice(b"        ");
+            let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+            header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+            encoder.write_all(&header).unwrap();
+            encoder.write_all(&[0u8; 1024]).unwrap();
+        }
+        let err = extract_rootfs(&encoder.finish().unwrap(), dir.path()).unwrap_err();
+        assert!(err.to_string().contains(".."), "{err}");
     }
 
     #[test]
