@@ -152,7 +152,11 @@ impl Manifest {
         if self.layers.is_empty() {
             bail!("Manifest has no layers");
         }
-        if !self.config.media_type.contains("container.image") {
+        const CONFIG_MEDIA_TYPES: [&str; 2] = [
+            "application/vnd.docker.container.image.v1+json",
+            "application/vnd.oci.image.config.v1+json",
+        ];
+        if !CONFIG_MEDIA_TYPES.contains(&self.config.media_type.as_str()) {
             bail!("Unexpected config media type: {}", self.config.media_type);
         }
         // Every digest from a (possibly malicious/MITM'd) registry flows
@@ -209,15 +213,63 @@ pub async fn get_auth_token(image: &ImageReference) -> Result<String> {
     Ok(resp.token)
 }
 
-pub async fn get_manifest(image: &ImageReference, token: &str) -> Result<Manifest> {
-    let client = reqwest::Client::new();
+const MANIFEST_ACCEPT: &str = "application/vnd.oci.image.manifest.v1+json, \
+    application/vnd.docker.distribution.manifest.v2+json, \
+    application/vnd.oci.image.index.v1+json, \
+    application/vnd.docker.distribution.manifest.list.v2+json";
+
+#[derive(Debug, Deserialize)]
+struct ManifestIndex {
+    manifests: Vec<IndexEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct IndexEntry {
+    digest: String,
+    platform: Option<Platform>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Platform {
+    os: String,
+    architecture: String,
+}
+
+fn host_architecture() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    }
+}
+
+/// Pick the linux manifest for this host from a multi-platform index.
+fn select_platform_digest(index: &ManifestIndex, arch: &str) -> Option<String> {
+    index
+        .manifests
+        .iter()
+        .find(|m| {
+            m.platform
+                .as_ref()
+                .is_some_and(|p| p.os == "linux" && p.architecture == arch)
+        })
+        .map(|m| m.digest.clone())
+}
+
+async fn fetch_manifest_json(
+    client: &reqwest::Client,
+    image: &ImageReference,
+    reference: &str,
+    token: &str,
+) -> Result<serde_json::Value> {
+    let url = format!(
+        "https://{}/v2/{}/manifests/{}",
+        image.registry, image.repository, reference
+    );
     let resp = client
-        .get(image.manifest_url())
+        .get(url)
         .header("Authorization", format!("Bearer {}", token))
-        .header(
-            "Accept",
-            "application/vnd.docker.distribution.manifest.v2+json",
-        )
+        .header("Accept", MANIFEST_ACCEPT)
         .send()
         .await
         .map_err(|e| anyhow::anyhow!("Manifest request failed: {}", e))?;
@@ -226,14 +278,36 @@ pub async fn get_manifest(image: &ImageReference, token: &str) -> Result<Manifes
         bail!(
             "Failed to fetch manifest for {}:{} (HTTP {})",
             image.repository,
-            image.tag,
+            reference,
             resp.status()
         );
     }
 
-    let manifest: Manifest = resp
-        .json()
+    resp.json()
         .await
+        .map_err(|e| anyhow::anyhow!("Manifest parse failed: {}", e))
+}
+
+pub async fn get_manifest(image: &ImageReference, token: &str) -> Result<Manifest> {
+    let client = reqwest::Client::new();
+    let mut body = fetch_manifest_json(&client, image, &image.tag, token).await?;
+
+    if body.get("manifests").is_some() {
+        let index: ManifestIndex = serde_json::from_value(body)
+            .map_err(|e| anyhow::anyhow!("Manifest index parse failed: {}", e))?;
+        let arch = host_architecture();
+        let digest = select_platform_digest(&index, arch).ok_or_else(|| {
+            anyhow::anyhow!(
+                "{}:{} has no linux/{} image",
+                image.repository,
+                image.tag,
+                arch
+            )
+        })?;
+        body = fetch_manifest_json(&client, image, &digest, token).await?;
+    }
+
+    let manifest: Manifest = serde_json::from_value(body)
         .map_err(|e| anyhow::anyhow!("Manifest parse failed: {}", e))?;
 
     manifest.validate()?;
@@ -345,6 +419,27 @@ mod tests {
     }
 
     #[test]
+    fn selects_linux_manifest_for_host_arch_from_index() {
+        let index: ManifestIndex = serde_json::from_str(
+            r#"{"manifests": [
+                {"digest": "sha256:arm", "platform": {"os": "linux", "architecture": "arm64"}},
+                {"digest": "sha256:attest", "platform": {"os": "unknown", "architecture": "unknown"}},
+                {"digest": "sha256:amd", "platform": {"os": "linux", "architecture": "amd64"}}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            select_platform_digest(&index, "amd64").as_deref(),
+            Some("sha256:amd")
+        );
+        assert_eq!(
+            select_platform_digest(&index, "arm64").as_deref(),
+            Some("sha256:arm")
+        );
+        assert_eq!(select_platform_digest(&index, "riscv64"), None);
+    }
+
+    #[test]
     fn manifest_url_format() {
         let img = ImageReference::parse("python:3.12").unwrap();
         assert_eq!(
@@ -449,7 +544,7 @@ mod tests {
         let m = Manifest {
             schema_version: 2,
             config: BlobRef {
-                media_type: "application/vnd.oci.image.config.v1+json container.image".into(),
+                media_type: "application/vnd.oci.image.config.v1+json".into(),
                 digest: good.clone(),
                 size: 1,
             },
