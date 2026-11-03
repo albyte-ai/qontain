@@ -312,24 +312,32 @@ impl Orchestrator {
                 .await;
         }
 
-        // Broker bind address. Defaults to all interfaces because the native
-        // backend reaches the broker from many per-container veth host IPs.
-        // Attribution (unknown source -> 403) is the security control, not
-        // the bind scope; but operators who only use the docker backend can
-        // lock the broker to the docker gateway / loopback via
-        // QONTAIN_BROKER_BIND (e.g. "127.0.0.1" or the docker0 gateway IP).
-        let bind_ip: std::net::IpAddr = std::env::var("QONTAIN_BROKER_BIND")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or_else(|| std::net::IpAddr::from([0, 0, 0, 0]));
+        // Loopback, plus the addresses agents' traffic arrives at: the
+        // native sandboxes' broker address and the docker bridge. Never a
+        // wildcard unless QONTAIN_BROKER_BIND asks for one.
+        let bind_ip = broker_bind_ip();
         let (addr, bound) = broker.bind(std::net::SocketAddr::new(bind_ip, 0)).await?;
-        tokio::spawn(async move {
-            if let Err(e) = bound.serve().await {
-                tracing::error!(error = %e, "Egress broker exited");
+        let port = addr.port();
+        let mut listeners = vec![bound];
+        if !bind_ip.is_unspecified() {
+            for ip in agent_facing_broker_ips() {
+                match broker.bind(std::net::SocketAddr::new(ip, port)).await {
+                    Ok((_, bound)) => listeners.push(bound),
+                    Err(e) => {
+                        tracing::warn!(%ip, error = %e, "Broker not reachable from agents on this address")
+                    }
+                }
             }
-        });
-        println!("  Egress broker on :{}", addr.port());
-        Ok((broker, addr.port()))
+        }
+        for listener in listeners {
+            tokio::spawn(async move {
+                if let Err(e) = listener.serve().await {
+                    tracing::error!(error = %e, "Egress broker listener exited");
+                }
+            });
+        }
+        println!("  Egress broker on :{port}");
+        Ok((broker, port))
     }
 
     /// Block until an agent is ready to serve its dependents.
@@ -395,6 +403,40 @@ impl Orchestrator {
 
         Ok(())
     }
+}
+
+fn broker_bind_ip() -> std::net::IpAddr {
+    std::env::var("QONTAIN_BROKER_BIND")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+}
+
+/// Where agents reach the broker: the native sandboxes' broker address
+/// (created on first use) and docker0.
+fn agent_facing_broker_ips() -> Vec<std::net::IpAddr> {
+    let mut ips = Vec::new();
+    #[cfg(feature = "native")]
+    match qontain_native::network::ensure_broker_address() {
+        Ok(ip) => ips.push(std::net::IpAddr::V4(ip)),
+        Err(e) => tracing::warn!(error = %e, "Native agents cannot reach the broker"),
+    }
+    ips.extend(docker_bridge_ip());
+    ips
+}
+
+/// IPv4 address of `docker0`, which `host.docker.internal` resolves to.
+fn docker_bridge_ip() -> Option<std::net::IpAddr> {
+    let output = std::process::Command::new("ip")
+        .args(["-4", "-o", "addr", "show", "docker0"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let cidr = text
+        .split_whitespace()
+        .skip_while(|t| *t != "inet")
+        .nth(1)?;
+    cidr.split('/').next()?.parse().ok()
 }
 
 fn mock_mode() -> bool {
