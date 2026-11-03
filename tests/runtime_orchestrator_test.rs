@@ -406,3 +406,20 @@ agents:
     let plain = Orchestrator::build_agent_spec("plain", &compose.agents["plain"]);
     assert_eq!(plain.runtime.isolation, IsolationType::Container);
 }
+
+#[test]
+fn reset_run_budgets_zeroes_only_the_run_agents() {
+    let dir = tempfile::tempdir().unwrap();
+    let usage =
+        qontain::state::usage::UsageStore::with_path(dir.path().join("usage.json")).unwrap();
+    usage.record("worker", 100, 50, 0.25, 0, 0).unwrap();
+    usage.record_tool_call("worker").unwrap();
+    usage.record("bystander", 7, 0, 0.0, 0, 0).unwrap();
+
+    Orchestrator::reset_run_budgets(&usage, &["worker".to_string()]).unwrap();
+
+    let worker = usage.get("worker").unwrap();
+    assert_eq!(worker.total_tokens(), 0);
+    assert_eq!(worker.tool_calls, 0);
+    assert_eq!(usage.get("bystander").unwrap().prompt_tokens, 7);
+}

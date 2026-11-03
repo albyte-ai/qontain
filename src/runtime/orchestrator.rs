@@ -183,10 +183,7 @@ impl Orchestrator {
         // Budgets are per run: a live run starts every agent from zero.
         // Replay spends nothing, so it leaves recorded usage alone.
         if !mock && replay.is_none() {
-            let usage = UsageStore::new()?;
-            for agent_name in &order {
-                usage.reset(agent_name)?;
-            }
+            Self::reset_run_budgets(&UsageStore::new()?, &order)?;
         }
 
         let broker = if !mock {
@@ -263,6 +260,15 @@ impl Orchestrator {
         }
 
         Ok(broker.map(|(_, port)| port))
+    }
+
+    /// Clear the recorded usage of each agent so a new run starts its
+    /// budgets from zero.
+    pub fn reset_run_budgets(usage: &UsageStore, agents: &[String]) -> Result<()> {
+        for agent in agents {
+            usage.reset(agent)?;
+        }
+        Ok(())
     }
 
     /// Start the egress broker for a compose run: attach a flight recorder,
