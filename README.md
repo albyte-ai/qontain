@@ -233,7 +233,7 @@ platform you already have.
 | Linux x86_64, AMD | yes | yes, KVM (bare metal) | e2e on c6a.metal |
 | Linux arm64 (Graviton, Ampere) | yes | yes, KVM (bare metal on EC2) | e2e on c7g.metal |
 | Other Linux architectures | no: the seccomp filters support x86_64 and arm64 only | no | image pulls pick the right platform |
-| macOS | no: the sandbox needs Linux namespaces, cgroups and iptables; run agents with the docker backend (`cargo install --path . --no-default-features --features docker`) | no | CI builds and tests the docker backend |
+| macOS | no: the sandbox needs Linux namespaces, cgroups and iptables; run agents with the docker backend (`cargo install --path . --no-default-features --features docker`) | no | manual macOS workflow builds and tests the docker backend (`gh workflow run macos.yml`) |
 | Windows | no | no | — |
 
 The SDKs (Python, TypeScript, Rust) are platform-independent. The microVM
