@@ -278,7 +278,7 @@ qontain init     Create a new Qontainfile
 - [x] Compose isolation: per-agent `isolation:` (`container` by default, or `microvm`)
 - [ ] Image registry (push/pull)
 - [ ] Web dashboard
-- [ ] Python/TypeScript SDKs for agent developers
+- [x] Python/TypeScript SDKs for agent developers (`sdk/python`, `sdk/typescript`): broker client (tools, channels, egress URLs, typed denial errors) and agent server (routes, channel receivers, `/health`), no runtime dependencies
 
 ## License
 
