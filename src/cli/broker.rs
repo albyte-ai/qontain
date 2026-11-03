@@ -15,9 +15,9 @@ pub struct BrokerArgs {
     #[arg(short, long, default_value = "qontain-broker.yaml")]
     pub config: String,
 
-    /// Address to bind. Default 0.0.0.0:9900. Use 127.0.0.1 to keep it
-    /// host-local, or the pod/task IP for sidecar reachability.
-    #[arg(short, long, default_value = "0.0.0.0:9900")]
+    /// Address to bind. Containers in one ECS task or Kubernetes pod share
+    /// a network namespace, so a sidecar reaches it on loopback.
+    #[arg(short, long, default_value = "127.0.0.1:9900")]
     pub bind: String,
 }
 
