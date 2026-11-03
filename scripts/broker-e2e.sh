@@ -54,8 +54,8 @@ echo "agent-done"
 EOF
 chmod 755 "$work/agent.sh"
 
-# Usage is recorded per agent name across runs, so use a fresh name.
-agent="worker-$(date +%s)"
+# A fixed name: budgets reset per run, so reruns must pass too.
+agent=worker
 cat > "$work/compose.yaml" <<EOF
 agents:
   $agent:
