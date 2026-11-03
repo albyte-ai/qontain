@@ -10,20 +10,21 @@ pub struct ImageReference {
 
 impl ImageReference {
     pub fn parse(image: &str) -> Result<Self> {
-        let (registry, rest) =
-            if image.contains('/') && image.split('/').next().unwrap().contains('.') {
-                let parts: Vec<&str> = image.splitn(2, '/').collect();
-                (parts[0].to_string(), parts[1].to_string())
-            } else {
-                (
-                    "registry-1.docker.io".to_string(),
-                    if image.contains('/') {
-                        image.to_string()
-                    } else {
-                        format!("library/{}", image)
-                    },
-                )
-            };
+        let first = image.split('/').next().unwrap_or_default();
+        let names_registry = first.contains('.') || first.contains(':') || first == "localhost";
+        let (registry, rest) = if image.contains('/') && names_registry {
+            let parts: Vec<&str> = image.splitn(2, '/').collect();
+            (parts[0].to_string(), parts[1].to_string())
+        } else {
+            (
+                "registry-1.docker.io".to_string(),
+                if image.contains('/') {
+                    image.to_string()
+                } else {
+                    format!("library/{}", image)
+                },
+            )
+        };
 
         let (repository, tag) = if rest.contains(':') {
             let parts: Vec<&str> = rest.splitn(2, ':').collect();
@@ -48,20 +49,39 @@ impl ImageReference {
         })
     }
 
-    pub fn manifest_url(&self) -> String {
-        // tag may be a `sha256:...` digest reference; both tags and digests
-        // are valid in the manifests path per the OCI distribution spec.
+    /// Plain HTTP only for registries on this machine, as Docker does.
+    pub fn scheme(&self) -> &'static str {
+        let host = self.registry.split(':').next().unwrap_or_default();
+        if host == "localhost" || host == "127.0.0.1" {
+            "http"
+        } else {
+            "https"
+        }
+    }
+
+    /// `{scheme}://{registry}/v2/{repository}`
+    pub fn api_base(&self) -> String {
         format!(
-            "https://{}/v2/{}/manifests/{}",
-            self.registry, self.repository, self.tag
+            "{}://{}/v2/{}",
+            self.scheme(),
+            self.registry,
+            self.repository
         )
     }
 
+    pub fn manifest_url(&self) -> String {
+        // tag may be a `sha256:...` digest reference; both tags and digests
+        // are valid in the manifests path per the OCI distribution spec.
+        format!("{}/manifests/{}", self.api_base(), self.tag)
+    }
+
     pub fn blob_url(&self, digest: &str) -> String {
-        format!(
-            "https://{}/v2/{}/blobs/{}",
-            self.registry, self.repository, digest
-        )
+        format!("{}/blobs/{}", self.api_base(), digest)
+    }
+
+    /// `registry/repository:tag`
+    pub fn canonical(&self) -> String {
+        format!("{}/{}:{}", self.registry, self.repository, self.tag)
     }
 
     pub fn auth_url(&self) -> String {
@@ -437,6 +457,40 @@ mod tests {
             Some("sha256:arm")
         );
         assert_eq!(select_platform_digest(&index, "riscv64"), None);
+    }
+
+    #[test]
+    fn local_registries_are_recognised_and_use_http() {
+        for (input, registry, repository, tag) in [
+            (
+                "localhost:5000/team/agent:1.0",
+                "localhost:5000",
+                "team/agent",
+                "1.0",
+            ),
+            ("localhost/agent", "localhost", "agent", "latest"),
+            ("127.0.0.1:5000/agent:2", "127.0.0.1:5000", "agent", "2"),
+        ] {
+            let img = ImageReference::parse(input).unwrap();
+            assert_eq!(
+                (
+                    img.registry.as_str(),
+                    img.repository.as_str(),
+                    img.tag.as_str()
+                ),
+                (registry, repository, tag)
+            );
+            assert_eq!(img.scheme(), "http");
+        }
+        let hub = ImageReference::parse("team/agent:1").unwrap();
+        assert_eq!(hub.canonical(), "registry-1.docker.io/team/agent:1");
+        assert_eq!(hub.scheme(), "https");
+        assert_eq!(
+            ImageReference::parse("ghcr.io/albyte-ai/agent:1")
+                .unwrap()
+                .blob_url("sha256:x"),
+            "https://ghcr.io/v2/albyte-ai/agent/blobs/sha256:x"
+        );
     }
 
     #[test]
