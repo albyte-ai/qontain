@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Synthesize the CDK app, publish its file assets, and deploy through a
+# CloudFormation change set. The CDK CLI is not used because npm is blocked
+# on the dev desktop.
+# Usage: ./deploy.sh            create + execute a change set
+#        ./deploy.sh --plan     create the change set and print it only
+set -euo pipefail
+cd "$(dirname "$0")"
+set -a; . ./.env; set +a
+stack=QontainKvmTestbed
+
+rm -rf cdk.out
+CDK_OUTDIR=cdk.out .venv/bin/python app.py
+
+python3 - "$CDK_DEFAULT_ACCOUNT" "$CDK_DEFAULT_REGION" <<'EOF'
+import json, os, shutil, subprocess, sys, tempfile
+account, region = sys.argv[1:]
+manifest = json.load(open("cdk.out/QontainKvmTestbed.assets.json"))
+for asset in manifest["files"].values():
+    src = asset["source"]
+    if src["path"].endswith(".template.json"):
+        continue
+    for dest in asset["destinations"].values():
+        bucket = dest["bucketName"].replace("${AWS::AccountId}", account).replace("${AWS::Region}", region)
+        key = dest["objectKey"]
+        exists = subprocess.run(["aws", "s3api", "head-object", "--bucket", bucket, "--key", key],
+                                capture_output=True).returncode == 0
+        if exists:
+            continue
+        path = os.path.join("cdk.out", src["path"])
+        with tempfile.TemporaryDirectory() as tmp:
+            upload = path
+            if src.get("packaging") == "zip":
+                upload = shutil.make_archive(os.path.join(tmp, "asset"), "zip", path)
+            subprocess.run(["aws", "s3", "cp", "--quiet", upload, f"s3://{bucket}/{key}"], check=True)
+        print(f"published {key}")
+EOF
+
+aws cloudformation deploy --stack-name "$stack" \
+  --template-file cdk.out/$stack.template.json \
+  --capabilities CAPABILITY_IAM --tags project=qontain-testbed \
+  --no-execute-changeset >/dev/null
+
+change_set=$(aws cloudformation list-change-sets --stack-name "$stack" \
+  --query "Summaries[?ExecutionStatus=='AVAILABLE'] | [0].ChangeSetId" --output text)
+aws cloudformation describe-change-set --change-set-name "$change_set" \
+  --query 'Changes[].ResourceChange.[Action,LogicalResourceId,ResourceType,Replacement]' --output text
+
+if [ "${1:-}" = "--plan" ]; then
+  echo "plan only: change set left unexecuted"
+  exit 0
+fi
+
+aws cloudformation execute-change-set --change-set-name "$change_set"
+aws cloudformation wait stack-update-complete --stack-name "$stack" 2>/dev/null \
+  || aws cloudformation wait stack-create-complete --stack-name "$stack"
+aws cloudformation describe-stacks --stack-name "$stack" --query 'Stacks[0].[StackStatus,Outputs]' --output text
