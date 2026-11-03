@@ -359,3 +359,14 @@ entrypoint: agent.py
     // deny_all_except_ports should default to true even when only outbound is specified
     assert!(spec.permissions.network.deny_all_except_ports);
 }
+
+#[test]
+fn example_qontainfiles_parse() {
+    for path in [
+        "examples/Qontainfile.yaml",
+        "examples/hello-agent/Qontainfile.yaml",
+    ] {
+        let spec = AgentSpec::from_file(path).unwrap_or_else(|e| panic!("{path}: {e:#}"));
+        spec.validate().unwrap_or_else(|e| panic!("{path}: {e:#}"));
+    }
+}

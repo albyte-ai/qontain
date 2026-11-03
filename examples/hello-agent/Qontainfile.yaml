@@ -4,7 +4,7 @@ description: "A minimal agent that starts an HTTP server on port 8080"
 
 runtime:
   base: python:3.12-slim
-  isolation: native
+  isolation: container
   resources:
     memory: 256m
     cpus: 0.5
