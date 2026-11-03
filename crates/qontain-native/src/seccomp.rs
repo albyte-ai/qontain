@@ -19,10 +19,7 @@ fn build_allowlist_filter() -> Result<BpfProgram> {
         libc::SYS_read,
         libc::SYS_write,
         libc::SYS_close,
-        libc::SYS_stat,
         libc::SYS_fstat,
-        libc::SYS_lstat,
-        libc::SYS_poll,
         libc::SYS_lseek,
         libc::SYS_mmap,
         libc::SYS_mprotect,
@@ -36,16 +33,12 @@ fn build_allowlist_filter() -> Result<BpfProgram> {
         libc::SYS_pwrite64,
         libc::SYS_readv,
         libc::SYS_writev,
-        libc::SYS_access,
-        libc::SYS_pipe,
-        libc::SYS_select,
         libc::SYS_sched_yield,
         libc::SYS_mremap,
         libc::SYS_msync,
         libc::SYS_mincore,
         libc::SYS_madvise,
         libc::SYS_dup,
-        libc::SYS_dup2,
         libc::SYS_nanosleep,
         libc::SYS_getpid,
         libc::SYS_socket,
@@ -63,7 +56,6 @@ fn build_allowlist_filter() -> Result<BpfProgram> {
         libc::SYS_setsockopt,
         libc::SYS_getsockopt,
         libc::SYS_clone,
-        libc::SYS_fork,
         libc::SYS_execve,
         libc::SYS_exit,
         libc::SYS_wait4,
@@ -75,19 +67,8 @@ fn build_allowlist_filter() -> Result<BpfProgram> {
         libc::SYS_fdatasync,
         libc::SYS_truncate,
         libc::SYS_ftruncate,
-        libc::SYS_getdents,
         libc::SYS_getcwd,
         libc::SYS_chdir,
-        libc::SYS_rename,
-        libc::SYS_mkdir,
-        libc::SYS_rmdir,
-        libc::SYS_link,
-        libc::SYS_unlink,
-        libc::SYS_symlink,
-        libc::SYS_readlink,
-        libc::SYS_chmod,
-        libc::SYS_chown,
-        libc::SYS_lchown,
         libc::SYS_getuid,
         libc::SYS_getgid,
         libc::SYS_geteuid,
@@ -100,7 +81,6 @@ fn build_allowlist_filter() -> Result<BpfProgram> {
         libc::SYS_sigaltstack,
         libc::SYS_statfs,
         libc::SYS_fstatfs,
-        libc::SYS_arch_prctl,
         libc::SYS_gettid,
         libc::SYS_futex,
         libc::SYS_set_tid_address,
@@ -108,9 +88,7 @@ fn build_allowlist_filter() -> Result<BpfProgram> {
         libc::SYS_clock_getres,
         libc::SYS_clock_nanosleep,
         libc::SYS_exit_group,
-        libc::SYS_epoll_wait,
         libc::SYS_epoll_ctl,
-        libc::SYS_open,
         libc::SYS_openat,
         libc::SYS_mkdirat,
         libc::SYS_newfstatat,
@@ -161,9 +139,46 @@ fn build_allowlist_filter() -> Result<BpfProgram> {
         libc::SYS_waitid,
         // tgkill — pthread cancellation / abort paths.
         libc::SYS_tgkill,
+        // *at forms the legacy calls below map to; aarch64 has only these.
+        libc::SYS_fchownat,
+        libc::SYS_fchmodat,
+        libc::SYS_linkat,
+        libc::SYS_symlinkat,
+        libc::SYS_renameat2,
+        libc::SYS_epoll_pwait2,
     ];
 
-    for syscall in allowed_syscalls {
+    // Legacy x86_64 syscalls; aarch64 never had them (its libcs use the *at
+    // forms above), so the same policy holds on both.
+    #[cfg(target_arch = "x86_64")]
+    let legacy_syscalls: &[i64] = &[
+        libc::SYS_access,
+        libc::SYS_arch_prctl,
+        libc::SYS_chmod,
+        libc::SYS_chown,
+        libc::SYS_dup2,
+        libc::SYS_epoll_wait,
+        libc::SYS_fork,
+        libc::SYS_getdents,
+        libc::SYS_lchown,
+        libc::SYS_link,
+        libc::SYS_lstat,
+        libc::SYS_mkdir,
+        libc::SYS_open,
+        libc::SYS_pipe,
+        libc::SYS_poll,
+        libc::SYS_readlink,
+        libc::SYS_rename,
+        libc::SYS_rmdir,
+        libc::SYS_select,
+        libc::SYS_stat,
+        libc::SYS_symlink,
+        libc::SYS_unlink,
+    ];
+    #[cfg(not(target_arch = "x86_64"))]
+    let legacy_syscalls: &[i64] = &[];
+
+    for syscall in allowed_syscalls.iter().chain(legacy_syscalls) {
         // An UNCONDITIONAL allow maps the syscall to an EMPTY rule vector.
         // `vec![SeccompRule::new(vec![])]` (a vec containing a rule with no
         // conditions) is rejected by seccompiler with EmptyRule, which made
