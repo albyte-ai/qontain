@@ -256,9 +256,19 @@ struct Platform {
 }
 
 fn host_architecture() -> &'static str {
-    match std::env::consts::ARCH {
+    oci_architecture(std::env::consts::ARCH, cfg!(target_endian = "little"))
+}
+
+/// Rust's `std::env::consts::ARCH` name -> the OCI/Go `GOARCH` name.
+fn oci_architecture(rust_arch: &'static str, little_endian: bool) -> &'static str {
+    match rust_arch {
         "x86_64" => "amd64",
+        "x86" => "386",
         "aarch64" => "arm64",
+        "powerpc64" if little_endian => "ppc64le",
+        "powerpc64" => "ppc64",
+        "loongarch64" => "loong64",
+        "mips64" if little_endian => "mips64le",
         other => other,
     }
 }
@@ -436,6 +446,22 @@ mod tests {
         let img = ImageReference::parse("ubuntu").unwrap();
         assert_eq!(img.repository, "library/ubuntu");
         assert_eq!(img.tag, "latest");
+    }
+
+    #[test]
+    fn rust_architectures_map_to_oci_names() {
+        for (rust, little, oci) in [
+            ("x86_64", true, "amd64"),
+            ("x86", true, "386"),
+            ("aarch64", true, "arm64"),
+            ("powerpc64", true, "ppc64le"),
+            ("powerpc64", false, "ppc64"),
+            ("riscv64", true, "riscv64"),
+            ("s390x", false, "s390x"),
+            ("loongarch64", true, "loong64"),
+        ] {
+            assert_eq!(oci_architecture(rust, little), oci, "{rust}");
+        }
     }
 
     #[test]

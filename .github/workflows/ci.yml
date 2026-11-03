@@ -40,6 +40,9 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy -- -D warnings
+      - run: rustup target add aarch64-unknown-linux-gnu
+      - run: cargo clippy --target aarch64-unknown-linux-gnu -- -D warnings
+      - run: cargo clippy --target aarch64-unknown-linux-gnu --features krun -- -D warnings
       # Type-checks the microVM backend; linking needs libkrun, which the
       # runner does not have, so it is exercised by scripts/microvm-e2e.sh.
       - run: cargo clippy --features krun -- -D warnings
