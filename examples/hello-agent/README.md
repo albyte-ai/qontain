@@ -8,11 +8,15 @@ A minimal qontain agent that demonstrates container isolation.
 # From repo root:
 cd examples/hello-agent
 
-# Build (pulls python:3.12-slim base image)
+# Build the image hello-agent:1.0 (also pulls the python:3.12-slim base)
 qontain build
 
-# Run in background
-qontain run --file Qontainfile.yaml -p 8080:8080 -d hello-agent:1.0
+# Run it in the background; agent.py runs from /app
+qontain run -p 8080:8080 -d hello-agent:1.0
+
+# Optionally share it through any OCI registry
+qontain push hello-agent:1.0 ghcr.io/<org>/hello-agent:1.0
+qontain pull ghcr.io/<org>/hello-agent:1.0
 
 # Check it's running
 qontain ps

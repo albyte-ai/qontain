@@ -33,6 +33,11 @@ pub struct AgentSpec {
 
     pub entrypoint: String,
 
+    /// Working directory inside the sandbox; `/` when unset. Images run
+    /// from `/app`, where their build context is mounted.
+    #[serde(default)]
+    pub workdir: Option<String>,
+
     #[serde(default)]
     pub healthcheck: Option<HealthCheck>,
 }
@@ -177,6 +182,21 @@ fn default_start_period() -> u64 {
 
 const MAX_AGENT_NAME_LEN: usize = 63;
 
+/// Where an image's build context is mounted inside the sandbox.
+pub const APP_DIR: &str = "/app";
+
+/// `host:container[:ro|:rw]` -> (host, container, read_only).
+pub fn parse_volume(volume: &str) -> (String, String, bool) {
+    let mut parts = volume.splitn(3, ':');
+    let host = parts.next().unwrap_or_default().to_string();
+    let container = parts
+        .next()
+        .map(str::to_string)
+        .unwrap_or_else(|| host.clone());
+    let read_only = parts.next() == Some("ro");
+    (host, container, read_only)
+}
+
 impl AgentSpec {
     pub fn from_file(path: &str) -> anyhow::Result<Self> {
         let content = std::fs::read_to_string(path)?;
@@ -189,8 +209,27 @@ impl AgentSpec {
         Ok(spec)
     }
 
-    pub fn from_image(_image: &str) -> anyhow::Result<Self> {
-        anyhow::bail!("Loading spec from image not yet implemented. Use --file flag.")
+    /// The spec of a locally stored agent image, set up to run its build
+    /// context: mounted read-only at `/app`, which is also the working
+    /// directory, with a relative entrypoint resolved under it.
+    pub fn from_image(image: &str) -> anyhow::Result<Self> {
+        let store = crate::runtime::image::agent_image_store()?;
+        let local = store.resolve(image)?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "no local image {image}; build it with `qontain build` or fetch it with `qontain pull`"
+            )
+        })?;
+        let mut spec: AgentSpec = serde_json::from_slice(&store.config(&local)?)
+            .map_err(|e| anyhow::anyhow!("image {image} has an invalid agent spec: {e}"))?;
+        let app = store.app_dir(&local)?;
+        spec.volumes
+            .push(format!("{}:{APP_DIR}:ro", app.to_string_lossy()));
+        if !spec.entrypoint.starts_with('/') {
+            spec.entrypoint = format!("{APP_DIR}/{}", spec.entrypoint);
+        }
+        spec.workdir.get_or_insert_with(|| APP_DIR.to_string());
+        spec.validate()?;
+        Ok(spec)
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {

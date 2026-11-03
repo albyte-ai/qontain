@@ -312,9 +312,53 @@ entrypoint: agent.py
 }
 
 #[test]
-fn from_image_returns_not_implemented_error() {
-    let err = AgentSpec::from_image("some-image:latest").unwrap_err();
-    assert!(err.to_string().contains("not yet implemented"));
+fn from_image_runs_the_build_context_from_app() {
+    // The only test in this binary that reads HOME.
+    let home = tempfile::tempdir().unwrap().keep();
+    unsafe { std::env::set_var("HOME", &home) };
+    let context = tempfile::tempdir().unwrap();
+    std::fs::write(context.path().join("agent.py"), "#!/usr/bin/env python3\n").unwrap();
+    let spec = AgentSpec::parse(
+        r#"
+name: imaged
+version: "1.0"
+runtime:
+  base: python:3.12-slim
+model: none
+volumes:
+  - /data:/data
+entrypoint: agent.py
+"#,
+    )
+    .unwrap();
+    qontain::runtime::image::agent_image_store()
+        .unwrap()
+        .build(
+            "imaged:1.0",
+            &serde_json::to_vec(&spec).unwrap(),
+            context.path(),
+        )
+        .unwrap();
+
+    let loaded = AgentSpec::from_image("imaged:1.0").unwrap();
+    assert_eq!(loaded.entrypoint, "/app/agent.py");
+    assert_eq!(loaded.workdir.as_deref(), Some("/app"));
+    assert_eq!(loaded.volumes[0], "/data:/data");
+    let (app, target, read_only) = qontain::spec::agent::parse_volume(&loaded.volumes[1]);
+    assert_eq!((target.as_str(), read_only), ("/app", true));
+    assert!(std::path::Path::new(&app).join("agent.py").exists());
+
+    let err = AgentSpec::from_image("missing:1").unwrap_err().to_string();
+    assert!(err.contains("qontain pull"), "{err}");
+}
+
+#[test]
+fn parse_volume_reads_the_read_only_flag() {
+    use qontain::spec::agent::parse_volume;
+    assert_eq!(parse_volume("/h:/c"), ("/h".into(), "/c".into(), false));
+    assert_eq!(parse_volume("/h:/c:ro"), ("/h".into(), "/c".into(), true));
+    assert_eq!(parse_volume("/h:/c:rw"), ("/h".into(), "/c".into(), false));
+    assert_eq!(parse_volume("/h"), ("/h".into(), "/h".into(), false));
 }
 
 #[test]

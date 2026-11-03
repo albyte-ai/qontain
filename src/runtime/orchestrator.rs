@@ -56,6 +56,7 @@ impl Orchestrator {
             // (A forced default like "/entrypoint.sh" breaks every image
             // that doesn't ship that exact file.)
             entrypoint: service.entrypoint.clone().unwrap_or_default(),
+            workdir: None,
             healthcheck: service.healthcheck.clone(),
         }
     }

@@ -231,6 +231,9 @@ platform you already have.
 
 ```
 qontain build    Build an agent image from a Qontainfile
+qontain push     Push an agent image to an OCI registry
+qontain pull     Pull an agent image from an OCI registry
+qontain images   List local agent images
 qontain run      Run an agent in an isolated container
 qontain compose  Manage multi-agent topologies
 qontain ps       List running agents
@@ -276,7 +279,7 @@ qontain init     Create a new Qontainfile
 - [x] Detached supervisor: `compose up --detach` keeps broker/recorder/budgets alive in a background process; `compose down` stops it
 - [x] Detached agents: `run -d` hands native and microVM agents to a background qontain process (log in `~/.qontain/logs/run-<name>.log`) that holds the sandbox; `stop` sends SIGTERM, which reaches native agents, ends a microVM immediately (libkrun has no orderly guest shutdown on Linux), and escalates to SIGKILL after the timeout
 - [x] Compose isolation: per-agent `isolation:` (`container` by default, or `microvm`)
-- [ ] Image registry (push/pull)
+- [x] Image registry (push/pull): an agent image is an OCI artifact (config = the agent spec, one layer = the build context) that any OCI registry can store. `run <image>` mounts the context read-only at `/app` and runs from there. Credentials come from `QONTAIN_REGISTRY_USER`/`QONTAIN_REGISTRY_PASSWORD` or `~/.docker/config.json`; `localhost` registries use plain HTTP
 - [ ] Web dashboard
 - [x] Python/TypeScript SDKs for agent developers (`sdk/python`, `sdk/typescript`): broker client (tools, channels, egress URLs, typed denial errors) and agent server (routes, channel receivers, `/health`), no runtime dependencies
 

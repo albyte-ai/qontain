@@ -31,13 +31,21 @@ pub async fn execute(args: BuildArgs) -> anyhow::Result<()> {
     println!("  Tools: {:?}", spec.tools);
     println!("  Ports: {:?}", spec.ports);
 
-    let builder = ImageBuilder::new()?;
-    let image_id = builder.build(&spec, &tag, args.no_cache).await?;
+    // Pull the base now so a bad base image fails the build, not the run.
+    ImageBuilder::new()?
+        .build(&spec, &tag, args.no_cache)
+        .await?;
 
-    println!(
-        "\nSuccessfully built image: {} ({})",
-        tag,
-        &image_id[..image_id.len().min(12)]
-    );
+    let file = std::fs::canonicalize(&args.file)?;
+    let context = file
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("{} has no parent directory", file.display()))?;
+    let digest = qontain::runtime::image::agent_image_store()?.build(
+        &tag,
+        &serde_json::to_vec(&spec)?,
+        context,
+    )?;
+
+    println!("\nSuccessfully built image: {} ({})", tag, digest);
     Ok(())
 }

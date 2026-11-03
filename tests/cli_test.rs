@@ -172,15 +172,21 @@ fn cli_ps_returns_empty() {
 }
 
 #[test]
-fn cli_run_without_file_flag_errors() {
+fn cli_run_unknown_image_says_how_to_get_it() {
+    let home = tempfile::tempdir().unwrap();
     let output = qontain_bin()
+        .env("HOME", home.path())
         .args(["run", "nonexistent-image:v1"])
         .output()
         .unwrap();
 
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("not yet implemented"));
+    assert!(
+        stderr.contains("no local image nonexistent-image:v1"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("qontain pull"), "{stderr}");
 }
 
 #[test]
