@@ -712,6 +712,7 @@ impl ContainerRuntime {
             ));
             env.push(format!("OPENAI_BASE_URL={}/egress/api.openai.com/v1", base));
             env.push(format!("QONTAIN_EGRESS={}/egress", base));
+            env.push(format!("QONTAIN_BROKER={}", base));
         }
 
         // Build volumes
