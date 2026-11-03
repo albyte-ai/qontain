@@ -727,11 +727,14 @@ impl ContainerRuntime {
         let allowed_outbound = spec.permissions.network.outbound.clone();
 
         let root_path = rootfs_path.to_string_lossy().to_string();
+        #[cfg(feature = "krun")]
         let vmm = if use_vm {
-            microvm_launch(&root_path, spec, memory_mb, &env, &ports)?
+            Some(microvm_launch(&root_path, spec, memory_mb, &env, &ports)?)
         } else {
             None
         };
+        #[cfg(not(feature = "krun"))]
+        let vmm: Option<qontain_native::VmmLaunch> = None;
         let cgroup_memory_mb = if vmm.is_some() {
             memory_mb + VMM_MEMORY_OVERHEAD_MB
         } else {
@@ -808,7 +811,7 @@ fn microvm_launch(
     memory_mb: u32,
     env: &[String],
     ports: &[(u16, u16)],
-) -> Result<Option<qontain_native::VmmLaunch>> {
+) -> Result<qontain_native::VmmLaunch> {
     let launch = super::microvm::VmLaunch {
         vcpus: (spec.runtime.resources.cpus.ceil() as u8).max(1),
         memory_mb,
@@ -820,18 +823,7 @@ fn microvm_launch(
         ports: ports.iter().map(|&(_, guest)| guest).collect(),
         volumes: vec![],
     };
-    Ok(Some(launch.into_vmm()?))
-}
-
-#[cfg(all(feature = "native", not(feature = "krun")))]
-fn microvm_launch(
-    _root_path: &str,
-    _spec: &AgentSpec,
-    _memory_mb: u32,
-    _env: &[String],
-    _ports: &[(u16, u16)],
-) -> Result<Option<qontain_native::VmmLaunch>> {
-    Ok(None)
+    launch.into_vmm()
 }
 
 /// Parse "host:container" port args into pairs, skipping malformed entries.
