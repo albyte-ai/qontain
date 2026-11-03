@@ -203,6 +203,16 @@ boundary and scope budgets to it.
 - Recorded usage is best-effort durable, not transactional — a crash mid
   write loses at most the last increment, never the whole file.
 
+**Network exposure (by design):**
+- Published agent ports (`-p host:container`, compose `ports:`) listen on
+  `127.0.0.1` only. Reach them from elsewhere through an SSH tunnel or a
+  proxy you run and secure.
+- Native and microVM agents can reach the host only on the broker port and
+  in replies to connections the host opened; every other host service is
+  closed to them.
+- The broker and `qontain dashboard` listen on loopback and on agent-facing
+  internal addresses only.
+
 **How to scale it:** don't rebuild orchestration — compose qontain into the
 platform you already have.
 - **Per-node isolation + governance:** run `qontain run` / `compose` on each
@@ -219,7 +229,7 @@ platform you already have.
 
 | Variable | Effect |
 |----------|--------|
-| `QONTAIN_BROKER_BIND` | IP the egress broker binds (default `0.0.0.0`). Set to `127.0.0.1` or the docker-gateway IP to restrict the broker to local/agent traffic on the docker backend. |
+| `QONTAIN_BROKER_BIND` | Extra address for the compose egress broker (default `127.0.0.1`). It always also listens where agents reach it: `10.200.0.1` on the `qontain0` interface for native and microVM agents, and the `docker0` address for docker agents. A wildcard such as `0.0.0.0` exposes it on every interface and is only for setups that need that. `qontain broker` (sidecar) takes `--bind` instead and defaults to `127.0.0.1:9900`, which every container in the same ECS task or Kubernetes pod can reach. |
 | `QONTAIN_MAX_REQUEST_BYTES` | Max inbound egress request body (default 32 MB). Raise for very large vision/context requests; bounds per-request memory. |
 | `QONTAIN_LOG_FORMAT` | Set to `json` for structured JSON logs (log aggregation on EC2/ECS/k8s); default is human-readable. Levels via `RUST_LOG`. |
 | `QONTAIN_BROKER_TOKEN` | When set, the broker requires `Authorization: Bearer <token>` on egress/channel/tool/control routes (health/metrics stay open). Unset/empty = auth off. |

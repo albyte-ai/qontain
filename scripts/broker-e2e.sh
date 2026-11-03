@@ -80,10 +80,30 @@ for _ in $(seq 120); do
   grep -q agent-done "$work/compose.out" && break
   sleep 1
 done
+failures=0
+# While the run is up: the broker answers on loopback only.
+broker_port=$(sed -n 's/.*Egress broker on :\([0-9]*\).*/\1/p' "$work/compose.out" | head -1)
+host_ip=$(hostname -I | awk '{print $1}')
+broker_checks=()
+if curl -s -m 3 "http://127.0.0.1:$broker_port/healthz" | grep -q ok; then
+  broker_checks+=("ok   broker answers on 127.0.0.1:$broker_port")
+else
+  broker_checks+=("FAIL broker not answering on 127.0.0.1:$broker_port"); failures=$((failures + 1))
+fi
+if curl -s -m 3 "http://$host_ip:$broker_port/healthz" > /dev/null; then
+  broker_checks+=("FAIL broker reachable on $host_ip:$broker_port"); failures=$((failures + 1))
+else
+  broker_checks+=("ok   broker refused on $host_ip:$broker_port")
+fi
+if ss -ltn | awk '{print $4}' | grep -qE "^(0\.0\.0\.0|\*|\[::\]):$broker_port$"; then
+  broker_checks+=("FAIL broker has a wildcard listener"); failures=$((failures + 1))
+else
+  broker_checks+=("ok   broker has no wildcard listener")
+fi
+
 kill -INT "$compose_pid" 2>/dev/null || true
 wait "$compose_pid" 2>/dev/null || true
-
-failures=0
+printf '%s\n' "${broker_checks[@]}"
 expect() { # key value
   if grep -qx "$1=$2" "$work/compose.out"; then
     echo "ok   $1=$2"
