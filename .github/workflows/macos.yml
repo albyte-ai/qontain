@@ -11,6 +11,7 @@ jobs:
   macos:
     name: macOS (docker backend)
     runs-on: macos-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -20,5 +21,11 @@ jobs:
       # The native and microVM sandboxes compile to nothing off Linux.
       - run: cargo clippy -- -D warnings
       - run: cargo clippy --no-default-features --features docker -- -D warnings
-      - run: cargo test --no-default-features --features docker
+      - run: cargo test --no-default-features --features docker --no-fail-fast 2>&1 | tee test-docker.log; exit ${PIPESTATUS[0]}
+        timeout-minutes: 20
       - run: cargo test -p qontain-oci -p qontain-sdk
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos-test-log
+          path: test-docker.log
