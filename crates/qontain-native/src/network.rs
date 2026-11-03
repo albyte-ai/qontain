@@ -3,6 +3,37 @@ use std::collections::HashSet;
 use std::os::fd::AsRawFd;
 use std::process::Command;
 
+/// Host address agents' broker traffic is redirected to. It lives on the
+/// `qontain0` dummy interface, outside every agent subnet, so the broker can
+/// listen on it before any agent starts and never on a public interface.
+pub const BROKER_HOST_IP: &str = "10.200.0.1";
+const BROKER_INTERFACE: &str = "qontain0";
+
+/// Create `qontain0` with BROKER_HOST_IP if it does not exist yet.
+pub fn ensure_broker_address() -> Result<std::net::Ipv4Addr> {
+    let ip: std::net::Ipv4Addr = BROKER_HOST_IP.parse()?;
+    let exists = Command::new("ip")
+        .args(["-4", "-o", "addr", "show", "dev", BROKER_INTERFACE])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains(&format!("inet {BROKER_HOST_IP}/")))
+        .unwrap_or(false);
+    if !exists {
+        let _ = run_cmd("ip", &["link", "add", BROKER_INTERFACE, "type", "dummy"]);
+        run_cmd(
+            "ip",
+            &[
+                "addr",
+                "replace",
+                &format!("{BROKER_HOST_IP}/32"),
+                "dev",
+                BROKER_INTERFACE,
+            ],
+        )?;
+        run_cmd("ip", &["link", "set", BROKER_INTERFACE, "up"])?;
+    }
+    Ok(ip)
+}
+
 /// Host-wide lock serialising subnet allocation across qontain processes.
 const SUBNET_LOCK_PATH: &str = "/run/qontain-network.lock";
 
@@ -14,17 +45,11 @@ pub const BROKER_VIRTUAL_IP: &str = "169.254.169.253";
 
 pub struct NetworkConfig {
     pub container_name: String,
-    pub allowed_ports: Vec<PortForward>,
     pub deny_all_outbound: bool,
     pub allowed_outbound: Vec<String>,
     /// When set, traffic from this container to BROKER_VIRTUAL_IP is
     /// DNAT'd to the host-side egress broker at this port.
     pub broker_port: Option<u16>,
-}
-
-pub struct PortForward {
-    pub host_port: u16,
-    pub container_port: u16,
 }
 
 /// All the state needed to cleanly tear down networking on drop.
@@ -106,38 +131,7 @@ impl ContainerNetwork {
 
         // Build iptables rules, tracking each one for cleanup
 
-        // Port forwarding (DNAT + FORWARD ACCEPT)
-        for port in &config.allowed_ports {
-            let dnat_args = vec![
-                "-p".into(),
-                "tcp".into(),
-                "--dport".into(),
-                port.host_port.to_string(),
-                "-j".into(),
-                "DNAT".into(),
-                "--to-destination".into(),
-                format!("{}:{}", container_ip, port.container_port),
-            ];
-            run_iptables_rule("-A", "nat", "PREROUTING", &dnat_args)?;
-            net.iptables_rules
-                .push(("nat".into(), "PREROUTING".into(), dnat_args));
-
-            let fwd_args = vec![
-                "-p".into(),
-                "tcp".into(),
-                "-d".into(),
-                container_ip.clone(),
-                "--dport".into(),
-                port.container_port.to_string(),
-                "-j".into(),
-                "ACCEPT".into(),
-            ];
-            run_iptables_rule("-A", "filter", "FORWARD", &fwd_args)?;
-            net.iptables_rules
-                .push(("filter".into(), "FORWARD".into(), fwd_args));
-        }
-
-        // Broker redirect: container -> 169.254.169.253:any  ==>  host gateway:broker_port.
+        // Broker redirect: container -> 169.254.169.253:any  ==>  BROKER_HOST_IP:broker_port.
         // DNAT preserves the source address, so the broker can attribute
         // requests to this container by its IP.
         if let Some(broker_port) = config.broker_port {
@@ -151,11 +145,50 @@ impl ContainerNetwork {
                 "-j".into(),
                 "DNAT".into(),
                 "--to-destination".into(),
-                format!("{}:{}", host_ip, broker_port),
+                format!("{}:{}", BROKER_HOST_IP, broker_port),
             ];
             run_iptables_rule("-A", "nat", "PREROUTING", &dnat_args)?;
             net.iptables_rules
                 .push(("nat".into(), "PREROUTING".into(), dnat_args));
+        }
+
+        // The agent reaches the host itself only for the broker and for
+        // replies on connections the host opened (port forwarding). -I puts
+        // each rule first, so add them in reverse: replies, broker, drop.
+        let mut input_rules = vec![vec![
+            "-s".to_string(),
+            subnet.clone(),
+            "-j".into(),
+            "DROP".into(),
+        ]];
+        if let Some(broker_port) = config.broker_port {
+            input_rules.push(vec![
+                "-s".into(),
+                subnet.clone(),
+                "-d".into(),
+                BROKER_HOST_IP.into(),
+                "-p".into(),
+                "tcp".into(),
+                "--dport".into(),
+                broker_port.to_string(),
+                "-j".into(),
+                "ACCEPT".into(),
+            ]);
+        }
+        input_rules.push(vec![
+            "-s".into(),
+            subnet.clone(),
+            "-m".into(),
+            "conntrack".into(),
+            "--ctstate".into(),
+            "ESTABLISHED,RELATED".into(),
+            "-j".into(),
+            "ACCEPT".into(),
+        ]);
+        for args in input_rules {
+            run_iptables_rule("-I", "filter", "INPUT", &args)?;
+            net.iptables_rules
+                .push(("filter".into(), "INPUT".into(), args));
         }
 
         // Outbound policy

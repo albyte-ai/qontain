@@ -7,3 +7,5 @@ pub mod logs;
 #[cfg(feature = "krun")]
 pub mod microvm;
 pub mod orchestrator;
+#[cfg(feature = "native")]
+pub mod port_forward;

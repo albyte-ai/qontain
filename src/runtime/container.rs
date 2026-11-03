@@ -182,7 +182,15 @@ pub struct ContainerRuntime {
     /// removes its veth, iptables rules and cgroup, so each must live until
     /// the agent is stopped.
     #[cfg(feature = "native")]
-    sandboxes: std::sync::Mutex<std::collections::HashMap<String, qontain_native::NativeContainer>>,
+    sandboxes: std::sync::Mutex<std::collections::HashMap<String, Sandbox>>,
+}
+
+/// A live native or microVM agent: its sandbox plus the loopback listeners
+/// that publish its ports. Dropping it stops both.
+#[cfg(feature = "native")]
+struct Sandbox {
+    container: qontain_native::NativeContainer,
+    _ports: super::port_forward::PortForwarder,
 }
 
 #[async_trait]
@@ -260,7 +268,7 @@ impl Runtime for ContainerRuntime {
                 // has a /proc entry, so poll it directly.
                 #[cfg(feature = "native")]
                 if let Some(s) = sandbox.as_mut() {
-                    return matches!(s.try_wait(), Ok(None));
+                    return matches!(s.container.try_wait(), Ok(None));
                 }
                 self.state.is_agent_alive(agent.pid)
             };
@@ -470,7 +478,7 @@ impl ContainerRuntime {
     async fn agent_exited(&self, id: &str) -> bool {
         #[cfg(feature = "native")]
         if let Some(sandbox) = self.sandboxes.lock().unwrap().get_mut(id) {
-            return !matches!(sandbox.try_wait(), Ok(None));
+            return !matches!(sandbox.container.try_wait(), Ok(None));
         }
         !self.is_agent_running(id).await.unwrap_or(true)
     }
@@ -758,6 +766,9 @@ impl ContainerRuntime {
         };
 
         let container = qontain_native::NativeContainer::start(&native_config)?;
+        let agent_ip: std::net::IpAddr = container.container_ip().parse()?;
+        let ports =
+            super::port_forward::PortForwarder::start(agent_ip, &native_config.ports).await?;
 
         let agent_id = container.pid.to_string();
 
@@ -779,10 +790,13 @@ impl ContainerRuntime {
             container.pid
         );
 
-        self.sandboxes
-            .lock()
-            .unwrap()
-            .insert(agent_id.clone(), container);
+        self.sandboxes.lock().unwrap().insert(
+            agent_id.clone(),
+            Sandbox {
+                container,
+                _ports: ports,
+            },
+        );
 
         Ok(agent_id)
     }
