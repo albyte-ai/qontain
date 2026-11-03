@@ -41,6 +41,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy -- -D warnings
       - run: rustup target add aarch64-unknown-linux-gnu
+      # ring's build script compiles C for the target.
+      - run: sudo apt-get update -q && sudo apt-get install -y -q gcc-aarch64-linux-gnu
       - run: cargo clippy --target aarch64-unknown-linux-gnu -- -D warnings
       - run: cargo clippy --target aarch64-unknown-linux-gnu --features krun -- -D warnings
       # Type-checks the microVM backend; linking needs libkrun, which the
