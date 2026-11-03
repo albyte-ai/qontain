@@ -1,6 +1,7 @@
 mod broker;
 mod build;
 mod compose;
+mod dashboard;
 mod events;
 mod inspect;
 mod kill_all;
@@ -58,6 +59,8 @@ pub enum Command {
     Broker(broker::BrokerArgs),
     /// Global kill switch: stop every agent and supervisor on this host
     KillAll(kill_all::KillAllArgs),
+    /// Read-only web dashboard on a loopback address
+    Dashboard(dashboard::DashboardArgs),
     /// Initialize a new Qontainfile in the current directory
     Init,
 }
@@ -85,6 +88,7 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
         Command::Top(args) => top::execute(args).await,
         Command::Broker(args) => broker::execute(args).await,
         Command::KillAll(args) => kill_all::execute(args).await,
+        Command::Dashboard(args) => dashboard::execute(args).await,
         Command::Init => init_project().await,
     }
 }
