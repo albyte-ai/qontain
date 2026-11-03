@@ -107,3 +107,18 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+
+  macos:
+    name: macOS (docker backend)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # The native and microVM sandboxes compile to nothing off Linux.
+      - run: cargo clippy -- -D warnings
+      - run: cargo clippy --no-default-features --features docker -- -D warnings
+      - run: cargo test --no-default-features --features docker
+      - run: cargo test -p qontain-oci -p qontain-sdk

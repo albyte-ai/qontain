@@ -9,7 +9,7 @@ fn main() -> anyhow::Result<()> {
 
     // The per-agent VMM must run outside the tokio runtime: libkrun takes
     // over the process and never returns on success.
-    #[cfg(feature = "krun")]
+    #[cfg(krun_sandbox)]
     if std::env::args().nth(1).as_deref() == Some(qontain::runtime::microvm::EXEC_SUBCOMMAND) {
         return qontain::runtime::microvm::exec_from_env();
     }

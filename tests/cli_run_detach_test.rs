@@ -6,7 +6,7 @@ fn detached_run_reports_an_agent_that_fails_during_startup() {
     let qontainfile = home.path().join("Qontainfile.yaml");
     std::fs::write(
         &qontainfile,
-        "name: bg-fail\nversion: \"1\"\nruntime:\n  base: registry.invalid/none:1\n  isolation: container\nmodel: none\nentrypoint: agent.sh\n",
+        "name: bg-fail\nversion: \"1\"\nruntime:\n  base: registry.invalid/none:1\n  isolation: microvm\nmodel: none\nentrypoint: agent.sh\n",
     )
     .unwrap();
 

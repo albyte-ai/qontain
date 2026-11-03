@@ -416,7 +416,7 @@ fn broker_bind_ip() -> std::net::IpAddr {
 /// (created on first use) and docker0.
 fn agent_facing_broker_ips() -> Vec<std::net::IpAddr> {
     let mut ips = Vec::new();
-    #[cfg(feature = "native")]
+    #[cfg(native_sandbox)]
     match qontain_native::network::ensure_broker_address() {
         Ok(ip) => ips.push(std::net::IpAddr::V4(ip)),
         Err(e) => tracing::warn!(error = %e, "Native agents cannot reach the broker"),
