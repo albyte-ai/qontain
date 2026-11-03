@@ -1,6 +1,6 @@
 # qontain (Python SDK)
 
-For agents running under the qontain runtime. Standard library only, Python 3.9+.
+For agents running under the qontain runtime. Standard library only, Python 3.10+.
 
 - `Broker`: calls brokered tools, sends messages on declared wires, and builds
   egress URLs. Broker refusals raise typed errors.

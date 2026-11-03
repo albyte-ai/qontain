@@ -351,10 +351,12 @@ agents:
 
 #[tokio::test]
 async fn start_broker_wires_and_serves_from_compose() {
-    // Isolated HOME so the event log and usage store don't touch ~/.qontain
-    let home = tempfile::tempdir().unwrap();
+    // Isolated HOME so the event log and usage store don't touch ~/.qontain.
+    // Kept, not deleted on drop: HOME is process-wide and tests in this file
+    // run in parallel, so others may still be using it after this test ends.
+    let home = tempfile::tempdir().unwrap().keep();
     unsafe {
-        std::env::set_var("HOME", home.path());
+        std::env::set_var("HOME", &home);
     }
 
     let compose = ComposeSpec::parse(
@@ -383,7 +385,7 @@ wires:
     assert_eq!(resp.status(), 200);
 
     // The flight recorder file exists under this HOME
-    let events_dir = home.path().join(".qontain").join("events");
+    let events_dir = home.join(".qontain").join("events");
     let count = std::fs::read_dir(&events_dir).unwrap().count();
     assert_eq!(count, 1);
 }
