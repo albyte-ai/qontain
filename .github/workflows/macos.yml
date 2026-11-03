@@ -1,0 +1,24 @@
+name: macOS
+
+# Manual: macOS runners on a private repository need paid Actions minutes.
+on:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    name: macOS (docker backend)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # The native and microVM sandboxes compile to nothing off Linux.
+      - run: cargo clippy -- -D warnings
+      - run: cargo clippy --no-default-features --features docker -- -D warnings
+      - run: cargo test --no-default-features --features docker
+      - run: cargo test -p qontain-oci -p qontain-sdk
