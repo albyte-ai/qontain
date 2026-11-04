@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 set -a; . ./.env; set +a
 
-instance_id=$(aws cloudformation describe-stacks --stack-name QontainKvmTestbed \
+instance_id=$(aws cloudformation describe-stacks --stack-name "${TESTBED_STACK:-QontainKvmTestbed}" \
   --query "Stacks[0].Outputs[?OutputKey=='InstanceId'].OutputValue" --output text)
 timeout_s=${2:-600}
 

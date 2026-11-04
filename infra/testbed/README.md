@@ -30,3 +30,9 @@ CDK CLI (npm) is not required. Tear down with
 On the instance, libkrun needs `glibc-static` to build its guest init, and
 libkrunfw installs to `/usr/local/lib/x86_64-linux-gnu`, which must be on the
 loader path.
+
+`TESTBED_INSTANCE_TYPE=mac2.metal TESTBED_STACK=QontainMacTestbed ./deploy.sh`
+deploys a macOS host instead (a Dedicated Host, billed for at least 24 hours,
+kept on stack deletion and released by hand). EC2 Mac hosts need the account
+to be allowlisted; without that, allocation fails with
+`UnsupportedHostConfiguration` in every zone.

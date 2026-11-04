@@ -7,15 +7,15 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 set -a; . ./.env; set +a
-stack=QontainKvmTestbed
+stack=${TESTBED_STACK:-QontainKvmTestbed}
 
 rm -rf cdk.out
 CDK_OUTDIR=cdk.out .venv/bin/python app.py
 
-python3 - "$CDK_DEFAULT_ACCOUNT" "$CDK_DEFAULT_REGION" <<'EOF'
+python3 - "$CDK_DEFAULT_ACCOUNT" "$CDK_DEFAULT_REGION" "$stack" <<'EOF'
 import json, os, shutil, subprocess, sys, tempfile
-account, region = sys.argv[1:]
-manifest = json.load(open("cdk.out/QontainKvmTestbed.assets.json"))
+account, region, stack = sys.argv[1:]
+manifest = json.load(open(f"cdk.out/{stack}.assets.json"))
 for asset in manifest["files"].values():
     src = asset["source"]
     if src["path"].endswith(".template.json"):
