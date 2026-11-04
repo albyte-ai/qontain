@@ -9,12 +9,13 @@ fn test_store() -> StateStore {
 #[test]
 fn state_store_register_and_list() {
     let store = test_store();
+    let pid = dead_pid();
 
     let agent = AgentState {
         id: "abc123".into(),
         name: "test-agent".into(),
         image: "python:3.12".into(),
-        pid: 12345,
+        pid,
         ports: vec![(8080, 8080)],
         started_at: "2026-01-01T00:00:00Z".into(),
         isolation: "native".into(),
@@ -27,7 +28,7 @@ fn state_store_register_and_list() {
     let agents = store.list_agents().unwrap();
     assert_eq!(agents.len(), 1);
     assert_eq!(agents[0].name, "test-agent");
-    assert_eq!(agents[0].pid, 12345);
+    assert_eq!(agents[0].pid, pid);
 }
 
 #[test]
@@ -39,7 +40,7 @@ fn state_store_get_by_id() {
             id: "id-1".into(),
             name: "agent-alpha".into(),
             image: "img".into(),
-            pid: 100,
+            pid: dead_pid(),
             ports: vec![],
             started_at: "now".into(),
             isolation: "native".into(),
@@ -65,7 +66,7 @@ fn state_store_get_by_name() {
             id: "id-2".into(),
             name: "my-agent".into(),
             image: "img".into(),
-            pid: 200,
+            pid: dead_pid(),
             ports: vec![],
             started_at: "now".into(),
             isolation: "docker".into(),
@@ -88,7 +89,7 @@ fn state_store_remove() {
             id: "to-remove".into(),
             name: "dying".into(),
             image: "img".into(),
-            pid: 999,
+            pid: dead_pid(),
             ports: vec![],
             started_at: "now".into(),
             isolation: "native".into(),
@@ -132,7 +133,7 @@ fn state_store_multiple_agents() {
                 id: format!("id-{}", i),
                 name: format!("agent-{}", i),
                 image: "img".into(),
-                pid: 1000 + i,
+                pid: dead_pid(),
                 ports: vec![(8080 + i as u16, 8080)],
                 started_at: "now".into(),
                 isolation: "native".into(),
@@ -183,4 +184,13 @@ fn state_store_cleanup_removes_dead_pids() {
     let agents = store.list_agents().unwrap();
     assert_eq!(agents.len(), 1);
     assert_eq!(agents[0].name, "alive-agent");
+}
+
+/// The pid of a process that has exited and been reaped, so it names nothing
+/// and nothing real can be signalled through it.
+fn dead_pid() -> u32 {
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let pid = child.id();
+    child.wait().unwrap();
+    pid
 }

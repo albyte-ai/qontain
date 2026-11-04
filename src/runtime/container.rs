@@ -263,7 +263,7 @@ impl Runtime for ContainerRuntime {
                 return Ok(());
             }
 
-            let pid = nix::unistd::Pid::from_raw(agent.pid as i32);
+            let pid = crate::state::signal_target(agent.pid);
             #[cfg(native_sandbox)]
             let mut sandbox = self.sandboxes.lock().unwrap().remove(&agent.id);
             #[cfg_attr(not(native_sandbox), allow(unused_mut))]
@@ -277,14 +277,16 @@ impl Runtime for ContainerRuntime {
                 self.state.is_agent_alive(agent.pid)
             };
             if !force {
-                let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
+                if let Some(pid) = pid {
+                    let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
+                }
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(_timeout);
                 while alive() && std::time::Instant::now() < deadline {
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
             }
             // Force stop, or the agent ignored SIGTERM until the deadline.
-            if alive() {
+            if let Some(pid) = pid.filter(|_| alive()) {
                 let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
             }
             #[cfg(native_sandbox)]

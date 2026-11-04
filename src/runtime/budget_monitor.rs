@@ -108,11 +108,10 @@ impl BudgetMonitor {
         // no host pid (e.g. docker, pid 0) must never be able to make the
         // monitor signal itself/the supervisor. Externally-managed agents
         // are enforced by their own manager, not by signals from here.
-        if pid == 0 {
+        let Some(nix_pid) = crate::state::signal_target(pid) else {
             tracing::debug!(agent = %agent_id, "Skipping signal-based enforcement for externally-managed agent");
             return;
-        }
-        let nix_pid = nix::unistd::Pid::from_raw(pid as i32);
+        };
         match action {
             BudgetAction::Warn => {
                 tracing::warn!(agent = %agent_id, %violation, "Budget exceeded (warn only)");

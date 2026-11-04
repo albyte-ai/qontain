@@ -14,8 +14,9 @@ fn supervisor_state_lifecycle() {
     let compose = Path::new("/work/project/qontain-compose.yaml");
     assert!(supervisor::read(compose).unwrap().is_none());
 
+    let pid = dead_pid();
     supervisor::write(&SupervisorState {
-        pid: 12345,
+        pid,
         broker_port: Some(40123),
         compose_file: compose.to_string_lossy().to_string(),
         started_at: 1_700_000_000,
@@ -24,7 +25,7 @@ fn supervisor_state_lifecycle() {
     .unwrap();
 
     let state = supervisor::read(compose).unwrap().unwrap();
-    assert_eq!(state.pid, 12345);
+    assert_eq!(state.pid, pid);
     assert_eq!(state.broker_port, Some(40123));
     assert_eq!(state.compose_file, "/work/project/qontain-compose.yaml");
 
@@ -42,7 +43,7 @@ fn supervisor_state_lifecycle() {
     );
 
     supervisor::write(&SupervisorState {
-        pid: 1,
+        pid: dead_pid(),
         broker_port: None,
         compose_file: a.to_string_lossy().to_string(),
         started_at: 0,
@@ -66,7 +67,7 @@ fn supervisor_state_lifecycle() {
         supervisor::remove_stale(&s).unwrap();
     }
     supervisor::write(&SupervisorState {
-        pid: 111,
+        pid: dead_pid(),
         broker_port: Some(9900),
         compose_file: "/list-a/compose.yaml".into(),
         started_at: 1,
@@ -74,7 +75,7 @@ fn supervisor_state_lifecycle() {
     })
     .unwrap();
     supervisor::write(&SupervisorState {
-        pid: 222,
+        pid: dead_pid(),
         broker_port: None,
         compose_file: "/list-b/compose.yaml".into(),
         started_at: 2,
@@ -91,4 +92,13 @@ fn supervisor_state_lifecycle() {
     all.sort_by_key(|s| s.pid);
     supervisor::remove_stale(&all[0]).unwrap();
     assert_eq!(supervisor::list_all().unwrap().len(), 1);
+}
+
+/// The pid of a process that has exited and been reaped, so it names nothing
+/// and nothing real can be signalled through it.
+fn dead_pid() -> u32 {
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let pid = child.id();
+    child.wait().unwrap();
+    pid
 }

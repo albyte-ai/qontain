@@ -93,7 +93,10 @@ fn stop_supervisor(file: &str) -> anyhow::Result<bool> {
         return Ok(false);
     };
 
-    let pid = nix::unistd::Pid::from_raw(state.pid as i32);
+    let Some(pid) = qontain::state::signal_target(state.pid) else {
+        qontain::state::supervisor::remove(&file_abs)?;
+        return Ok(false);
+    };
     if nix::sys::signal::kill(pid, None).is_ok() {
         // Alive: ask it to shut down (it stops agents and removes its state)
         let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
