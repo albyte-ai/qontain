@@ -76,13 +76,12 @@ impl StateStore {
 
     pub fn is_agent_alive(&self, pid: u32) -> bool {
         // pid 0 marks externally-managed agents (docker); their liveness
-        // is determined by their manager, never by /proc.
-        // kill(pid, 0) works on every Unix; EPERM still means it exists.
-        pid != 0
-            && match nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None) {
-                Ok(()) => true,
-                Err(e) => e == nix::errno::Errno::EPERM,
-            }
+        // is determined by their manager. kill(pid, 0) works on every Unix,
+        // and EPERM still means the process exists.
+        signal_target(pid).is_some_and(|pid| match nix::sys::signal::kill(pid, None) {
+            Ok(()) => true,
+            Err(e) => e == nix::errno::Errno::EPERM,
+        })
     }
 
     pub fn cleanup_dead_agents(&self) -> Result<()> {
@@ -138,5 +137,37 @@ impl StateStore {
         fs::write(&tmp, &content)?;
         fs::rename(&tmp, &self.path)?;
         Ok(())
+    }
+}
+
+/// The process a stored pid may be signalled as, or `None` for 0 (docker
+/// agents) and values above i32::MAX. Those would become kill(0, ..) or a
+/// negative pid, which signal a whole process group, or every process for -1.
+pub fn signal_target(pid: u32) -> Option<nix::unistd::Pid> {
+    i32::try_from(pid)
+        .ok()
+        .filter(|&p| p > 0)
+        .map(nix::unistd::Pid::from_raw)
+}
+
+#[cfg(test)]
+mod signal_target_tests {
+    use super::signal_target;
+
+    #[test]
+    fn only_positive_i32_pids_are_signalled() {
+        assert_eq!(signal_target(0), None);
+        assert_eq!(
+            signal_target(u32::MAX),
+            None,
+            "would be kill(-1): every process"
+        );
+        assert_eq!(
+            signal_target(u32::MAX - 1),
+            None,
+            "would be a process group"
+        );
+        assert_eq!(signal_target(i32::MAX as u32 + 1), None);
+        assert_eq!(signal_target(42).map(|p| p.as_raw()), Some(42));
     }
 }

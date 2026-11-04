@@ -69,8 +69,9 @@ fn signal_supervisors(supervisors: &[qontain::state::supervisor::SupervisorState
     use qontain::state::supervisor;
     let mut n = 0;
     for sup in supervisors {
-        let pid = nix::unistd::Pid::from_raw(sup.pid as i32);
-        if sup.pid > 0 && nix::sys::signal::kill(pid, None).is_ok() {
+        if let Some(pid) = qontain::state::signal_target(sup.pid)
+            && nix::sys::signal::kill(pid, None).is_ok()
+        {
             let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
             n += 1;
         } else {
