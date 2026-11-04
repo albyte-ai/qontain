@@ -1,9 +1,20 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 
 /// Hidden CLI argument that turns the qontain binary into the per-agent VMM.
 pub const EXEC_SUBCOMMAND: &str = "__krun-exec";
 const LAUNCH_ENV: &str = "QONTAIN_KRUN_LAUNCH";
+
+/// Guest vsock port the broker is reached on, and where `qontain-guest`
+/// serves it inside the guest.
+pub const BROKER_VSOCK_PORT: u32 = 1024;
+pub const BROKER_GUEST_URL: &str = "http://127.0.0.1:9118";
+/// Published ports use consecutive guest vsock ports from here.
+pub const PUBLISH_VSOCK_BASE: u32 = 2000;
+/// Where the guest helper is placed inside the agent's root filesystem.
+pub const GUEST_HELPER_PATH: &str = "/.qontain/qontain-guest";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VmLaunch {
@@ -18,9 +29,23 @@ pub struct VmLaunch {
     /// sandbox's own port forwarding maps host ports onto these.
     pub ports: Vec<u16>,
     pub volumes: Vec<String>,
+    /// Set for vsock-only VMs: no network device, only these vsock ports.
+    #[serde(default)]
+    pub vsock_ports: Option<Vec<VsockMapping>>,
+    /// (virtio-fs tag, host directory) pairs the guest mounts itself.
+    #[serde(default)]
+    pub shares: Vec<(String, String)>,
 }
 
-pub fn kvm_available() -> bool {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VsockMapping {
+    pub port: u32,
+    pub host_socket: String,
+    pub host_connects: bool,
+}
+
+#[cfg(target_os = "linux")]
+pub fn microvm_supported() -> bool {
     std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -28,23 +53,94 @@ pub fn kvm_available() -> bool {
         .is_ok()
 }
 
+/// libkrun reports a missing Hypervisor.framework entitlement itself.
+#[cfg(target_os = "macos")]
+pub fn microvm_supported() -> bool {
+    true
+}
+
+/// macOS has no namespace sandbox, so its VMs are vsock-only. Linux uses
+/// vsock-only VMs when asked to, which is how the macOS path is tested.
+pub fn uses_vsock_network() -> bool {
+    cfg!(target_os = "macos")
+        || std::env::var("QONTAIN_MICROVM_NETWORK").is_ok_and(|v| v == "vsock")
+}
+
+/// `~/.qontain/run/<agent>`: the agent's broker and published-port sockets.
+pub fn run_dir(agent: &str) -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    PathBuf::from(home).join(".qontain/run").join(agent)
+}
+
+pub fn broker_socket(agent: &str) -> PathBuf {
+    run_dir(agent).join("broker.sock")
+}
+
+/// Address an agent's broker socket is attributed to. 0.0.0.0/8 is never a
+/// real TCP source, so it cannot be confused with an agent on the IP path.
+pub fn attribution_addr(agent: &str) -> SocketAddr {
+    let hash = agent.bytes().fold(0xcbf29ce484222325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+    });
+    let [a, b] = [(hash % 254) as u8 + 1, ((hash >> 8) % 254) as u8 + 1];
+    SocketAddr::from((Ipv4Addr::new(0, 77, a, b), 0))
+}
+
+/// The `qontain-guest` binary for this host's architecture: QONTAIN_GUEST,
+/// else next to the qontain binary.
+pub fn guest_helper() -> Result<PathBuf> {
+    if let Ok(path) = std::env::var("QONTAIN_GUEST") {
+        return Ok(PathBuf::from(path));
+    }
+    let exe = std::env::current_exe().context("cannot locate the qontain binary")?;
+    let helper = exe.with_file_name("qontain-guest");
+    anyhow::ensure!(
+        helper.exists(),
+        "qontain-guest not found next to {} (set QONTAIN_GUEST)",
+        exe.display()
+    );
+    Ok(helper)
+}
+
 impl VmLaunch {
+    fn encoded_env(&self) -> Result<Vec<(String, String)>> {
+        let mut env = vec![(LAUNCH_ENV.to_string(), serde_json::to_string(self)?)];
+        if let Ok(filter) = std::env::var("RUST_LOG") {
+            env.push(("RUST_LOG".to_string(), filter));
+        }
+        Ok(env)
+    }
+
     /// The launch config travels in the environment rather than argv, so
     /// the agent's env (API keys) is not visible to other users via `ps`.
+    #[cfg(krun_sandbox)]
     pub fn into_vmm(self) -> Result<qontain_native::VmmLaunch> {
         let program = std::env::current_exe()
             .context("cannot locate the qontain binary to run as VMM")?
             .to_string_lossy()
             .into_owned();
-        let mut env = vec![format!("{LAUNCH_ENV}={}", serde_json::to_string(&self)?)];
-        if let Ok(filter) = std::env::var("RUST_LOG") {
-            env.push(format!("RUST_LOG={filter}"));
-        }
+        let env = self
+            .encoded_env()?
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
         Ok(qontain_native::VmmLaunch {
             program,
             args: vec![EXEC_SUBCOMMAND.to_string()],
             env,
         })
+    }
+
+    /// The VMM as a plain child process, for vsock-only VMs.
+    pub fn command(&self) -> Result<std::process::Command> {
+        let mut command = std::process::Command::new(
+            std::env::current_exe().context("cannot locate the qontain binary to run as VMM")?,
+        );
+        command.arg(EXEC_SUBCOMMAND).env_clear();
+        for (k, v) in self.encoded_env()? {
+            command.env(k, v);
+        }
+        Ok(command)
     }
 }
 
@@ -54,6 +150,19 @@ pub fn exec_from_env() -> Result<()> {
     let raw = std::env::var(LAUNCH_ENV).with_context(|| format!("{LAUNCH_ENV} is not set"))?;
     let launch: VmLaunch = serde_json::from_str(&raw).context("invalid microVM launch config")?;
 
+    let network = match &launch.vsock_ports {
+        None => qontain_krun::Network::Tsi,
+        Some(ports) => qontain_krun::Network::VsockOnly(
+            ports
+                .iter()
+                .map(|p| qontain_krun::VsockPort {
+                    port: p.port,
+                    host_socket: p.host_socket.clone(),
+                    host_connects: p.host_connects,
+                })
+                .collect(),
+        ),
+    };
     let config = qontain_krun::MicroVMConfig {
         vcpus: launch.vcpus,
         memory_mb: launch.memory_mb,
@@ -71,25 +180,62 @@ pub fn exec_from_env() -> Result<()> {
             })
             .collect(),
         volumes: launch.volumes,
+        network,
+        shares: launch.shares,
     };
-    exit_on_stop_signals();
     let vm = qontain_krun::MicroVM::configure(&config)?;
+    install_stop_handlers(&vm);
+    #[cfg(krun_sandbox)]
     qontain_native::seccomp::apply_vmm_seccomp_filter()?;
     vm.start(&config)
 }
 
-extern "C" fn exit_with_signal(signal: nix::libc::c_int) {
+#[cfg(target_os = "macos")]
+static SHUTDOWN_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// macOS: ask the guest to shut down in order through libkrun's shutdown
+/// eventfd. Linux has no such device, so the VM ends at once instead.
+extern "C" fn on_stop_signal(signal: nix::libc::c_int) {
+    #[cfg(target_os = "macos")]
+    {
+        let fd = SHUTDOWN_FD.load(std::sync::atomic::Ordering::Relaxed);
+        if fd >= 0 {
+            let one: u64 = 1;
+            unsafe { nix::libc::write(fd, (&one as *const u64).cast(), 8) };
+            return;
+        }
+    }
     unsafe { nix::libc::_exit(128 + signal) }
 }
 
-/// The VMM is PID 1 of the agent's PID namespace, which ignores any signal
-/// it has no handler for. libkrun's orderly guest shutdown is macOS-only, so
-/// a stop signal ends the VM immediately rather than being dropped.
-fn exit_on_stop_signals() {
+/// The VMM may be PID 1 of a PID namespace, which ignores signals it has no
+/// handler for, so stop signals always get one.
+fn install_stop_handlers(_vm: &qontain_krun::MicroVM) {
+    #[cfg(target_os = "macos")]
+    if let Ok(fd) = _vm.shutdown_eventfd() {
+        SHUTDOWN_FD.store(fd, std::sync::atomic::Ordering::Relaxed);
+    }
     use nix::sys::signal::{SigHandler, Signal, signal};
     for sig in [Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP] {
         unsafe {
-            let _ = signal(sig, SigHandler::Handler(exit_with_signal));
+            let _ = signal(sig, SigHandler::Handler(on_stop_signal));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attribution_addresses_are_stable_and_never_routable() {
+        let a = attribution_addr("worker");
+        assert_eq!(a, attribution_addr("worker"));
+        assert_ne!(a, attribution_addr("worker-2"));
+        let std::net::IpAddr::V4(ip) = a.ip() else {
+            panic!("ipv4")
+        };
+        assert_eq!(&ip.octets()[..2], &[0, 77]);
+        assert!(ip.octets()[2] > 0 && ip.octets()[3] > 0);
     }
 }

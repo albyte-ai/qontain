@@ -14,6 +14,32 @@ pub struct MicroVMConfig {
     pub env: Vec<String>,
     pub port_map: Vec<PortMap>,
     pub volumes: Vec<String>,
+    pub network: Network,
+    /// Host directories exposed as extra virtio-fs devices, by tag; the
+    /// guest mounts them itself.
+    pub shares: Vec<(String, String)>,
+}
+
+/// How the guest reaches anything outside itself.
+#[derive(Debug, Clone, Default)]
+pub enum Network {
+    /// libkrun's default: guest sockets are made by the VMM on the host
+    /// (TSI). Only safe inside a sandbox that restricts the VMM.
+    #[default]
+    Tsi,
+    /// No network device and no TSI: the guest has no IP path anywhere.
+    /// Only these vsock ports exist.
+    VsockOnly(Vec<VsockPort>),
+}
+
+/// A guest vsock port wired to a Unix socket on the host.
+#[derive(Debug, Clone)]
+pub struct VsockPort {
+    pub port: u32,
+    pub host_socket: String,
+    /// true: the host connects in (libkrun listens on `host_socket`).
+    /// false: the guest connects out to a listener at `host_socket`.
+    pub host_connects: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -49,8 +75,14 @@ impl MicroVM {
         vm.set_vm_config(config.vcpus, config.memory_mb)?;
         vm.set_root(&config.root_path)?;
         vm.set_workdir(&config.workdir)?;
-        vm.set_port_map(&config.port_map)?;
+        match &config.network {
+            Network::Tsi => vm.set_port_map(&config.port_map)?,
+            Network::VsockOnly(ports) => vm.set_vsock_only(ports)?,
+        }
         vm.set_volumes(&config.volumes)?;
+        for (tag, path) in &config.shares {
+            vm.add_share(tag, path)?;
+        }
 
         Ok(vm)
     }
@@ -107,6 +139,46 @@ impl MicroVM {
         let ret = unsafe { ffi::krun_set_port_map(self.ctx_id, ptrs.as_ptr()) };
         if ret < 0 {
             bail!("Failed to set port map (error code: {})", ret);
+        }
+        Ok(())
+    }
+
+    fn set_vsock_only(&self, ports: &[VsockPort]) -> Result<()> {
+        let ret = unsafe { ffi::krun_disable_implicit_vsock(self.ctx_id) };
+        if ret < 0 {
+            bail!("Failed to disable implicit vsock (error code: {})", ret);
+        }
+        let ret = unsafe { ffi::krun_add_vsock(self.ctx_id, 0) };
+        if ret < 0 {
+            bail!("Failed to add vsock without TSI (error code: {})", ret);
+        }
+        for p in ports {
+            let path = CString::new(p.host_socket.as_str())?;
+            let ret = unsafe {
+                ffi::krun_add_vsock_port2(self.ctx_id, p.port, path.as_ptr(), p.host_connects)
+            };
+            if ret < 0 {
+                bail!(
+                    "Failed to map vsock port {} to {} (error code: {})",
+                    p.port,
+                    p.host_socket,
+                    ret
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn add_share(&self, tag: &str, path: &str) -> Result<()> {
+        let (c_tag, c_path) = (CString::new(tag)?, CString::new(path)?);
+        let ret = unsafe { ffi::krun_add_virtiofs(self.ctx_id, c_tag.as_ptr(), c_path.as_ptr()) };
+        if ret < 0 {
+            bail!(
+                "Failed to share {} as virtio-fs tag {} (error code: {})",
+                path,
+                tag,
+                ret
+            );
         }
         Ok(())
     }

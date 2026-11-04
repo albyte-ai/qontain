@@ -346,6 +346,41 @@ impl EgressBroker {
     /// Serve on the given address until the process exits. Returns the bound
     /// local address (useful when binding port 0 in tests).
     pub async fn bind(&self, addr: SocketAddr) -> Result<(SocketAddr, BoundBroker)> {
+        let router = self.make_service();
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let local = listener.local_addr()?;
+        tracing::info!(%local, "Egress broker listening");
+
+        Ok((local, BoundBroker { listener, router }))
+    }
+
+    /// Serve one agent on a Unix socket. Every request on it is attributed
+    /// to `attributed_as`, the address that agent's policy is registered
+    /// under, so the policy, budget and recorder paths are the same as for
+    /// TCP. Used where agents have no IP of their own (macOS microVMs).
+    pub async fn bind_unix(
+        &self,
+        path: &std::path::Path,
+        attributed_as: SocketAddr,
+    ) -> Result<BoundUnixBroker> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let _ = std::fs::remove_file(path);
+        let inner = tokio::net::UnixListener::bind(path)?;
+        tracing::info!(path = %path.display(), %attributed_as, "Egress broker listening on unix socket");
+        Ok(BoundUnixBroker {
+            listener: AttributedUnixListener {
+                inner,
+                addr: attributed_as,
+            },
+            router: self.make_service(),
+        })
+    }
+
+    fn make_service(
+        &self,
+    ) -> axum::extract::connect_info::IntoMakeServiceWithConnectInfo<axum::Router, SocketAddr> {
         let state = BrokerState {
             policies: self.policies.clone(),
             wires: self.wires.clone(),
@@ -360,7 +395,7 @@ impl EgressBroker {
             tripped: self.tripped.clone(),
         };
 
-        let router = axum::Router::new()
+        axum::Router::new()
             .route("/healthz", axum::routing::get(|| async { "ok" }))
             .route("/metrics", axum::routing::get(handle_metrics))
             // Runtime circuit-breaker control (auth-gated): GET reads state,
@@ -381,13 +416,48 @@ impl EgressBroker {
             // a single request can't exhaust memory.
             .layer(axum::extract::DefaultBodyLimit::max(max_request_bytes()))
             .with_state(state)
-            .into_make_service_with_connect_info::<SocketAddr>();
+            .into_make_service_with_connect_info::<SocketAddr>()
+    }
+}
 
-        let listener = tokio::net::TcpListener::bind(addr).await?;
-        let local = listener.local_addr()?;
-        tracing::info!(%local, "Egress broker listening");
+/// A broker bound to one agent's Unix socket; see `EgressBroker::bind_unix`.
+pub struct BoundUnixBroker {
+    listener: AttributedUnixListener,
+    router: axum::extract::connect_info::IntoMakeServiceWithConnectInfo<axum::Router, SocketAddr>,
+}
 
-        Ok((local, BoundBroker { listener, router }))
+impl BoundUnixBroker {
+    pub async fn serve(self) -> Result<()> {
+        use axum::serve::ListenerExt;
+        axum::serve(self.listener.tap_io(|_| {}), self.router).await?;
+        Ok(())
+    }
+}
+
+/// Unix listener that reports a fixed peer address for every connection.
+struct AttributedUnixListener {
+    inner: tokio::net::UnixListener,
+    addr: SocketAddr,
+}
+
+impl axum::serve::Listener for AttributedUnixListener {
+    type Io = tokio::net::UnixStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.inner.accept().await {
+                Ok((stream, _)) => return (stream, self.addr),
+                Err(e) => {
+                    tracing::warn!(error = %e, "unix socket accept failed");
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        Ok(self.addr)
     }
 }
 

@@ -17,5 +17,14 @@ unsafe extern "C" {
     ) -> i32;
     pub fn krun_set_mapped_volumes(ctx_id: u32, mapped_volumes: *const *const c_char) -> i32;
     pub fn krun_get_shutdown_eventfd(ctx_id: u32) -> i32;
+    pub fn krun_add_virtiofs(ctx_id: u32, tag: *const c_char, path: *const c_char) -> i32;
+    pub fn krun_disable_implicit_vsock(ctx_id: u32) -> i32;
+    pub fn krun_add_vsock(ctx_id: u32, tsi_features: u32) -> i32;
+    pub fn krun_add_vsock_port2(
+        ctx_id: u32,
+        port: u32,
+        filepath: *const c_char,
+        listen: bool,
+    ) -> i32;
     pub fn krun_start_enter(ctx_id: u32) -> i32;
 }

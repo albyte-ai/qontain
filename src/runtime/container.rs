@@ -181,16 +181,76 @@ pub struct ContainerRuntime {
     /// Live sandbox handles by agent id. Dropping one kills the agent and
     /// removes its veth, iptables rules and cgroup, so each must live until
     /// the agent is stopped.
-    #[cfg(native_sandbox)]
+    #[cfg(any(native_sandbox, krun_any))]
     sandboxes: std::sync::Mutex<std::collections::HashMap<String, Sandbox>>,
 }
 
-/// A live native or microVM agent: its sandbox plus the loopback listeners
-/// that publish its ports. Dropping it stops both.
-#[cfg(native_sandbox)]
-struct Sandbox {
-    container: qontain_native::NativeContainer,
-    _ports: super::port_forward::PortForwarder,
+/// A live native or microVM agent plus the loopback listeners that publish
+/// its ports. Dropping it stops both.
+#[cfg(any(native_sandbox, krun_any))]
+enum Sandbox {
+    #[cfg(native_sandbox)]
+    Native {
+        container: qontain_native::NativeContainer,
+        _ports: super::port_forward::PortForwarder,
+    },
+    /// A vsock-only microVM run as a plain child process.
+    #[cfg(krun_any)]
+    Vm {
+        vmm: VmmProcess,
+        _ports: super::port_forward::PortForwarder,
+    },
+}
+
+#[cfg(any(native_sandbox, krun_any))]
+impl Sandbox {
+    /// The agent's exit status once it has exited, reaping it.
+    fn try_wait(&mut self) -> Result<Option<i32>> {
+        match self {
+            #[cfg(native_sandbox)]
+            Sandbox::Native { container, .. } => container.try_wait(),
+            #[cfg(krun_any)]
+            Sandbox::Vm { vmm, .. } => vmm.try_wait(),
+        }
+    }
+}
+
+/// Kills and reaps the VMM when dropped, like NativeContainer.
+#[cfg(krun_any)]
+struct VmmProcess {
+    child: std::process::Child,
+    exited: bool,
+}
+
+#[cfg(krun_any)]
+impl VmmProcess {
+    fn try_wait(&mut self) -> Result<Option<i32>> {
+        if self.exited {
+            return Ok(Some(-1));
+        }
+        let status = self.child.try_wait()?;
+        if let Some(status) = status {
+            self.exited = true;
+            use std::os::unix::process::ExitStatusExt;
+            return Ok(Some(
+                status
+                    .code()
+                    .or_else(|| status.signal().map(|s| 128 + s))
+                    .unwrap_or(-1),
+            ));
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(krun_any)]
+impl Drop for VmmProcess {
+    fn drop(&mut self) {
+        if !self.exited {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
 }
 
 #[async_trait]
@@ -209,6 +269,13 @@ impl Runtime for ContainerRuntime {
             if spec.runtime.isolation == IsolationType::Container {
                 return self.start_docker_agent(spec, config).await;
             }
+        }
+
+        #[cfg(krun_any)]
+        if spec.runtime.isolation == crate::spec::agent::IsolationType::MicroVM
+            && super::microvm::uses_vsock_network()
+        {
+            return self.start_vsock_microvm_agent(spec, config).await;
         }
 
         #[cfg(native_sandbox)]
@@ -264,15 +331,15 @@ impl Runtime for ContainerRuntime {
             }
 
             let pid = crate::state::signal_target(agent.pid);
-            #[cfg(native_sandbox)]
+            #[cfg(any(native_sandbox, krun_any))]
             let mut sandbox = self.sandboxes.lock().unwrap().remove(&agent.id);
-            #[cfg_attr(not(native_sandbox), allow(unused_mut))]
+            #[cfg_attr(not(any(native_sandbox, krun_any)), allow(unused_mut))]
             let mut alive = || {
                 // Our own sandbox's init is our child, and a zombie still
                 // has a /proc entry, so poll it directly.
-                #[cfg(native_sandbox)]
+                #[cfg(any(native_sandbox, krun_any))]
                 if let Some(s) = sandbox.as_mut() {
-                    return matches!(s.container.try_wait(), Ok(None));
+                    return matches!(s.try_wait(), Ok(None));
                 }
                 self.state.is_agent_alive(agent.pid)
             };
@@ -289,7 +356,7 @@ impl Runtime for ContainerRuntime {
             if let Some(pid) = pid.filter(|_| alive()) {
                 let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
             }
-            #[cfg(native_sandbox)]
+            #[cfg(any(native_sandbox, krun_any))]
             drop(sandbox);
             self.state.remove_agent(&agent.id)?;
             return Ok(());
@@ -482,9 +549,9 @@ impl Runtime for ContainerRuntime {
 
 impl ContainerRuntime {
     async fn agent_exited(&self, id: &str) -> bool {
-        #[cfg(native_sandbox)]
+        #[cfg(any(native_sandbox, krun_any))]
         if let Some(sandbox) = self.sandboxes.lock().unwrap().get_mut(id) {
-            return !matches!(sandbox.container.try_wait(), Ok(None));
+            return !matches!(sandbox.try_wait(), Ok(None));
         }
         !self.is_agent_running(id).await.unwrap_or(true)
     }
@@ -543,7 +610,7 @@ impl ContainerRuntime {
             Ok(Self {
                 docker,
                 state,
-                #[cfg(native_sandbox)]
+                #[cfg(any(native_sandbox, krun_any))]
                 sandboxes: Default::default(),
             })
         }
@@ -551,7 +618,7 @@ impl ContainerRuntime {
         #[cfg(not(feature = "docker"))]
         Ok(Self {
             state,
-            #[cfg(native_sandbox)]
+            #[cfg(any(native_sandbox, krun_any))]
             sandboxes: Default::default(),
         })
     }
@@ -681,6 +748,132 @@ impl ContainerRuntime {
         Ok(container.id)
     }
 
+    /// A vsock-only microVM run as a plain child process: the only microVM
+    /// path on macOS, and opt-in on Linux (QONTAIN_MICROVM_NETWORK=vsock).
+    /// The guest has no network device; `qontain-guest` relays the broker
+    /// and published ports over vsock.
+    #[cfg(krun_any)]
+    async fn start_vsock_microvm_agent(
+        &self,
+        spec: &AgentSpec,
+        config: &StartConfig,
+    ) -> Result<String> {
+        use super::microvm;
+        anyhow::ensure!(
+            microvm::microvm_supported(),
+            "isolation: microvm needs a hypervisor (/dev/kvm on Linux)"
+        );
+
+        let (memory_mb, vcpus) = match super::isolation::IsolationBackend::from_spec(spec)? {
+            super::isolation::IsolationBackend::MicroVM(vm) => (vm.memory_mb, vm.vcpus),
+            _ => anyhow::bail!("not a microVM spec"),
+        };
+        let image_store = qontain_oci::ImageStore::new(&dirs_for_store()?)?;
+        let rootfs = image_store.pull(&spec.runtime.base).await?;
+        let helper = rootfs.join(microvm::GUEST_HELPER_PATH.trim_start_matches('/'));
+        std::fs::create_dir_all(helper.parent().expect("helper path has a parent"))?;
+        std::fs::copy(microvm::guest_helper()?, &helper)?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755))?;
+        }
+
+        let run_dir = microvm::run_dir(&config.name);
+        std::fs::create_dir_all(&run_dir)?;
+        let ports = parse_port_args_native(&config.ports)?;
+        let mut vsock = Vec::new();
+        let mut helper_args = Vec::new();
+        let mut env: Vec<String> = config.env.clone();
+        env.extend(spec.env.iter().map(|(k, v)| format!("{k}={v}")));
+        if config.broker_port.is_some() {
+            vsock.push(microvm::VsockMapping {
+                port: microvm::BROKER_VSOCK_PORT,
+                host_socket: microvm::broker_socket(&config.name)
+                    .to_string_lossy()
+                    .into_owned(),
+                host_connects: false,
+            });
+            helper_args.extend([
+                "--broker".to_string(),
+                microvm::BROKER_VSOCK_PORT.to_string(),
+            ]);
+            let base = microvm::BROKER_GUEST_URL;
+            env.push(format!(
+                "ANTHROPIC_BASE_URL={base}/egress/api.anthropic.com"
+            ));
+            env.push(format!("OPENAI_BASE_URL={base}/egress/api.openai.com/v1"));
+            env.push(format!("QONTAIN_EGRESS={base}/egress"));
+            env.push(format!("QONTAIN_BROKER={base}"));
+        }
+        // Volumes are extra virtio-fs devices that qontain-guest mounts.
+        let mut shares = Vec::new();
+        for (i, volume) in spec.volumes.iter().enumerate() {
+            let (host, guest, read_only) = crate::spec::agent::parse_volume(volume);
+            let tag = format!("qontain{i}");
+            let mode = if read_only { ":ro" } else { "" };
+            helper_args.extend(["--mount".to_string(), format!("{tag}:{guest}{mode}")]);
+            shares.push((tag, host));
+        }
+        let mut forwards = Vec::new();
+        for (i, &(host_port, guest_port)) in ports.iter().enumerate() {
+            let port = microvm::PUBLISH_VSOCK_BASE + i as u32;
+            let socket = run_dir.join(format!("port-{guest_port}.sock"));
+            let _ = std::fs::remove_file(&socket);
+            vsock.push(microvm::VsockMapping {
+                port,
+                host_socket: socket.to_string_lossy().into_owned(),
+                host_connects: true,
+            });
+            helper_args.extend(["--publish".to_string(), format!("{port}:{guest_port}")]);
+            forwards.push((host_port, super::port_forward::Target::Unix(socket)));
+        }
+        helper_args.push("--exec".into());
+        helper_args.push(spec.entrypoint.clone());
+
+        let launch = microvm::VmLaunch {
+            vcpus: vcpus.min(u32::from(u8::MAX)) as u8,
+            memory_mb,
+            root_path: rootfs.to_string_lossy().into_owned(),
+            workdir: spec.workdir.clone().unwrap_or_else(|| "/".to_string()),
+            exec_path: microvm::GUEST_HELPER_PATH.to_string(),
+            args: helper_args,
+            env,
+            ports: vec![],
+            volumes: vec![],
+            vsock_ports: Some(vsock),
+            shares,
+        };
+        let child = launch.command()?.spawn()?;
+        let pid = child.id();
+        let vmm = VmmProcess {
+            child,
+            exited: false,
+        };
+        let published = super::port_forward::PortForwarder::start_targets(&forwards).await?;
+
+        let agent_id = pid.to_string();
+        self.state.register_agent(crate::state::AgentState {
+            id: agent_id.clone(),
+            name: config.name.clone(),
+            image: spec.runtime.base.clone(),
+            pid,
+            ports,
+            started_at: chrono_now(),
+            isolation: "microvm".to_string(),
+            cgroup_path: None,
+            container_ip: Some(microvm::attribution_addr(&config.name).ip().to_string()),
+        })?;
+        self.sandboxes.lock().unwrap().insert(
+            agent_id.clone(),
+            Sandbox::Vm {
+                vmm,
+                _ports: published,
+            },
+        );
+        tracing::info!(agent = %config.name, pid, "Agent started in a vsock-only microVM");
+        Ok(agent_id)
+    }
+
     #[cfg(native_sandbox)]
     async fn start_native_agent(
         &self,
@@ -798,7 +991,7 @@ impl ContainerRuntime {
 
         self.sandboxes.lock().unwrap().insert(
             agent_id.clone(),
-            Sandbox {
+            Sandbox::Native {
                 container,
                 _ports: ports,
             },
@@ -815,7 +1008,7 @@ const VMM_MEMORY_OVERHEAD_MB: u32 = 256;
 
 #[cfg(krun_sandbox)]
 fn microvm_ready() -> bool {
-    super::microvm::kvm_available()
+    super::microvm::microvm_supported()
 }
 
 #[cfg(all(native_sandbox, not(krun_sandbox)))]
@@ -841,6 +1034,8 @@ fn microvm_launch(
         env: env.to_vec(),
         ports: ports.iter().map(|&(_, guest)| guest).collect(),
         volumes: vec![],
+        vsock_ports: None,
+        shares: vec![],
     };
     launch.into_vmm()
 }
@@ -859,7 +1054,7 @@ fn parse_port_pairs(port_args: &[String]) -> Result<Vec<(u16, u16)>> {
     Ok(ports)
 }
 
-#[cfg(any(native_sandbox, feature = "docker"))]
+#[cfg(any(native_sandbox, krun_any, feature = "docker"))]
 fn chrono_now() -> String {
     let duration = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -875,7 +1070,7 @@ pub fn dirs_for_store() -> Result<std::path::PathBuf> {
     Ok(path)
 }
 
-#[cfg(native_sandbox)]
+#[cfg(any(native_sandbox, krun_any))]
 fn parse_port_args_native(port_args: &[String]) -> Result<Vec<(u16, u16)>> {
     let mut ports = Vec::new();
     for arg in port_args {

@@ -43,8 +43,10 @@ qontain-oci = { path = "crates/qontain-oci" }
 # The native and microVM sandboxes are Linux-only. On other systems the
 # native/krun features compile to nothing (see build.rs).
 [target.'cfg(target_os = "linux")'.dependencies]
-qontain-krun = { path = "crates/qontain-krun", optional = true }
 qontain-native = { path = "crates/qontain-native", optional = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+qontain-krun = { path = "crates/qontain-krun", optional = true }
 
 [features]
 default = ["native"]

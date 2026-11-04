@@ -1,27 +1,44 @@
 use anyhow::{Context, Result};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use tokio::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::task::JoinHandle;
 
 /// Publishes an agent's declared ports on the host's loopback only: each
-/// `127.0.0.1:host_port` connection is relayed to `agent_ip:container_port`.
-/// Dropping it stops the listeners.
+/// `127.0.0.1:host_port` connection is relayed to the agent. Dropping it
+/// stops the listeners.
 pub struct PortForwarder {
     tasks: Vec<JoinHandle<()>>,
 }
 
+/// Where a published port's connections go.
+#[derive(Clone, Debug)]
+pub enum Target {
+    Tcp(SocketAddr),
+    /// A Unix socket, e.g. the host end of a microVM's vsock port.
+    Unix(PathBuf),
+}
+
 impl PortForwarder {
+    /// Relay `127.0.0.1:host_port` to `agent_ip:container_port`.
     pub async fn start(agent_ip: IpAddr, ports: &[(u16, u16)]) -> Result<Self> {
+        let targets: Vec<(u16, Target)> = ports
+            .iter()
+            .map(|&(host, container)| (host, Target::Tcp(SocketAddr::new(agent_ip, container))))
+            .collect();
+        Self::start_targets(&targets).await
+    }
+
+    pub async fn start_targets(ports: &[(u16, Target)]) -> Result<Self> {
         let mut forwarder = Self { tasks: Vec::new() };
-        for &(host_port, container_port) in ports {
-            let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), host_port);
+        for (host_port, target) in ports {
+            let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), *host_port);
             let listener = TcpListener::bind(bind)
                 .await
                 .with_context(|| format!("cannot publish port {host_port} on 127.0.0.1"))?;
-            let target = SocketAddr::new(agent_ip, container_port);
             forwarder
                 .tasks
-                .push(tokio::spawn(accept_loop(listener, target)));
+                .push(tokio::spawn(accept_loop(listener, target.clone())));
         }
         Ok(forwarder)
     }
@@ -35,19 +52,27 @@ impl Drop for PortForwarder {
     }
 }
 
-async fn accept_loop(listener: TcpListener, target: SocketAddr) {
+async fn accept_loop(listener: TcpListener, target: Target) {
     loop {
         let Ok((mut inbound, _)) = listener.accept().await else {
             // e.g. out of file descriptors; don't spin.
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             continue;
         };
+        let target = target.clone();
         tokio::spawn(async move {
-            match TcpStream::connect(target).await {
-                Ok(mut outbound) => {
-                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
-                }
-                Err(e) => tracing::debug!(%target, error = %e, "port forward: agent not reachable"),
+            let relayed = match &target {
+                Target::Tcp(addr) => match TcpStream::connect(addr).await {
+                    Ok(mut out) => tokio::io::copy_bidirectional(&mut inbound, &mut out).await,
+                    Err(e) => Err(e),
+                },
+                Target::Unix(path) => match UnixStream::connect(path).await {
+                    Ok(mut out) => tokio::io::copy_bidirectional(&mut inbound, &mut out).await,
+                    Err(e) => Err(e),
+                },
+            };
+            if let Err(e) = relayed {
+                tracing::debug!(?target, error = %e, "port forward: agent not reachable");
             }
         });
     }
@@ -98,6 +123,30 @@ mod tests {
             TcpStream::connect(("127.0.0.1", host_port)).await.is_err(),
             "listener closed"
         );
+    }
+
+    #[tokio::test]
+    async fn relays_to_a_unix_socket_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("agent.sock");
+        let agent = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = agent.accept().await.unwrap();
+            s.write_all(b"pong").await.unwrap();
+        });
+        let host_port = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let _forwarder = PortForwarder::start_targets(&[(host_port, Target::Unix(socket))])
+            .await
+            .unwrap();
+        let mut client = TcpStream::connect(("127.0.0.1", host_port)).await.unwrap();
+        let mut reply = [0u8; 4];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"pong");
     }
 
     #[tokio::test]

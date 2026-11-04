@@ -1419,6 +1419,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "qontain-guest"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "qontain-krun"
 version = "0.1.0"
 dependencies = [

@@ -1,7 +1,22 @@
 # macOS microVM backend
 
-Status: proposal, not implemented. Decision needed: approve the network
-model in "Proposal" before any code is written.
+Status: implemented. Verified end to end against vsock-only VMs on Linux
+KVM (`QONTAIN_MICROVM_NETWORK=vsock`, `scripts/microvm-e2e.sh`,
+`scripts/broker-e2e.sh`, `scripts/macos-e2e.sh`). Not yet run on a Mac:
+EC2 mac2 hosts need an allowlist for this account, so the on-Mac check is
+`scripts/macos-e2e.sh` on a developer machine.
+
+Differences from the proposal below, found while building it:
+
+- The guest serves the broker on `127.0.0.1:9118`, not
+  `169.254.169.253`, and `QONTAIN_BROKER` points there.
+- `qontain-guest` takes the agent command after `--exec`, not `--`:
+  libkrun passes exec arguments on the kernel command line after its own
+  `--`, and the kernel drops everything after a second one.
+- Volumes are extra virtio-fs devices that `qontain-guest` mounts, rather
+  than libkrun mapped volumes.
+- The helper is copied into the agent's root filesystem at
+  `/.qontain/qontain-guest`.
 
 ## Problem
 

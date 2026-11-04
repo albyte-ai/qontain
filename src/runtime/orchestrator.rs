@@ -215,6 +215,26 @@ impl Orchestrator {
                 broker_port: broker.as_ref().map(|(_, port)| *port),
             };
 
+            // A vsock-only microVM reaches the broker on its own Unix socket,
+            // which must exist before the agent's first request.
+            #[cfg(krun_any)]
+            if let Some((broker, _)) = &broker
+                && spec.runtime.isolation == IsolationType::MicroVM
+                && crate::runtime::microvm::uses_vsock_network()
+            {
+                let listener = broker
+                    .bind_unix(
+                        &crate::runtime::microvm::broker_socket(agent_name),
+                        crate::runtime::microvm::attribution_addr(agent_name),
+                    )
+                    .await?;
+                tokio::spawn(async move {
+                    if let Err(e) = listener.serve().await {
+                        tracing::error!(error = %e, "Egress broker unix listener exited");
+                    }
+                });
+            }
+
             let agent_id = self.runtime.start_agent(&spec, &config).await?;
 
             // Register the agent's egress policy, keyed by its container IP
