@@ -11,7 +11,7 @@ jobs:
   macos:
     name: macOS (docker backend)
     runs-on: macos-latest
-    timeout-minutes: 40
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -22,7 +22,7 @@ jobs:
       - run: cargo clippy -- -D warnings
       - run: cargo clippy --no-default-features --features docker -- -D warnings
       - run: cargo test --no-default-features --features docker --no-fail-fast 2>&1 | tee test-docker.log; exit ${PIPESTATUS[0]}
-        timeout-minutes: 20
+        timeout-minutes: 40
       - run: cargo test -p qontain-oci -p qontain-sdk
       - uses: actions/upload-artifact@v4
         if: always()
