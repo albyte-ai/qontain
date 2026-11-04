@@ -39,7 +39,7 @@ pids+=($!)
 
 cat > "$work/agent.sh" <<'EOF'
 #!/bin/sh
-broker=http://169.254.169.253
+broker=${QONTAIN_BROKER:-http://169.254.169.253}
 status() { # url [post-data]
   if [ -n "$2" ]; then out=$(wget -q -O- --post-data="$2" "$1" 2>&1); else out=$(wget -q -O- "$1" 2>&1); fi
   code=$(echo "$out" | sed -n 's/.*HTTP\/1\.[01] \([0-9][0-9][0-9]\).*/\1/p' | head -1)

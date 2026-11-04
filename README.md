@@ -233,13 +233,42 @@ platform you already have.
 | Linux x86_64, AMD | yes | yes, KVM (bare metal) | e2e on c6a.metal |
 | Linux arm64 (Graviton, Ampere) | yes | yes, KVM (bare metal on EC2) | e2e on c7g.metal |
 | Other Linux architectures | no: the seccomp filters support x86_64 and arm64 only | no | image pulls pick the right platform |
-| macOS | no: the sandbox needs Linux namespaces, cgroups and iptables; run agents with the docker backend (`cargo install --path . --no-default-features --features docker`) | no | manual macOS workflow builds and tests the docker backend (`gh workflow run macos.yml`) |
+| macOS, Apple Silicon (macOS 14+) | no: the sandbox needs Linux namespaces, cgroups and iptables | yes, Hypervisor.framework, vsock-only (see below) | same checks pass against vsock-only VMs on Linux KVM; on-Mac run pending (`scripts/macos-e2e.sh`) |
+| macOS, Intel | no | no: libkrun supports macOS on arm64 only | docker backend only (`--no-default-features --features docker`) |
 | Windows | no | no | — |
 
 The SDKs (Python, TypeScript, Rust) are platform-independent. The microVM
 backend needs libkrun and libkrunfw for the host architecture;
 `infra/testbed/provision.sh` builds them on Amazon Linux 2023 for x86_64
 or arm64.
+
+### microVMs on macOS
+
+macOS has no namespace sandbox, so a macOS microVM gets no network device
+at all, only vsock. The agent cannot reach the network or the host except
+through the broker, which it reaches on `QONTAIN_BROKER`
+(`http://127.0.0.1:9118` in the guest, relayed over vsock to a per-agent
+Unix socket). Allowlisted `outbound:` hosts are reached through the broker
+too; direct egress is always blocked. Published ports still listen on
+`127.0.0.1` only. The VMM process itself is not sandboxed on macOS, unlike
+on Linux. Design: `docs/design/macos-microvm.md`.
+
+`scripts/macos-e2e.sh` installs libkrun and libkrunfw from the `slp/krun`
+Homebrew tap, builds qontain and the `qontain-guest` helper, signs qontain
+with the hypervisor entitlement, and runs the checks:
+
+```
+brew tap slp/krun && brew install libkrun
+rustup target add aarch64-unknown-linux-musl
+cargo build --release --features krun
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
+  cargo build --release -p qontain-guest --target aarch64-unknown-linux-musl
+cp target/aarch64-unknown-linux-musl/release/qontain-guest target/release/
+codesign --force --sign - --entitlements packaging/macos/qontain.entitlements target/release/qontain
+```
+
+`qontain-guest` must sit next to `qontain` (or be named by `QONTAIN_GUEST`).
+On Linux, `QONTAIN_MICROVM_NETWORK=vsock` runs microVMs the same way.
 
 ## Environment
 
@@ -251,6 +280,8 @@ or arm64.
 | `QONTAIN_BROKER_TOKEN` | When set, the broker requires `Authorization: Bearer <token>` on egress/channel/tool/control routes (health/metrics stay open). Unset/empty = auth off. |
 | `QONTAIN_METRICS_AUTH` | Set to `1` to also require the bearer token on `/metrics` (it exposes fleet spend/token totals). Off by default so Prometheus scraping works; needs `QONTAIN_BROKER_TOKEN`. `/healthz` is always open. |
 | `QONTAIN_TOOL_<NAME>` | Host-side HTTP endpoint backing a broker tool (e.g. `QONTAIN_TOOL_WEB_SEARCH=http://127.0.0.1:9201`). |
+| `QONTAIN_MICROVM_NETWORK` | Set to `vsock` on Linux to run microVMs without a network device, as on macOS. |
+| `QONTAIN_GUEST` | Path to the `qontain-guest` helper for vsock-only microVMs (default: next to the qontain binary). |
 | `QONTAIN_MOCK_RUNTIME=1` | Run without a real backend (used by tests). |
 
 ## CLI Reference

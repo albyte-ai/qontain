@@ -59,6 +59,10 @@ expect() { # name key value
 }
 
 host_kernel=$(uname -r)
+# Vsock-only VMs (the macOS model, QONTAIN_MICROVM_NETWORK=vsock) have no
+# network device, so even allowlisted direct egress stays blocked.
+vm_allowed=reached
+[ "${QONTAIN_MICROVM_NETWORK:-}" = vsock ] && vm_allowed=blocked
 
 qontainfile vm-deny microvm '[]'
 qontainfile vm-allow microvm '["1.1.1.1"]'
@@ -74,7 +78,7 @@ for agent in vm-deny vm-allow; do
   fi
 done
 expect vm-deny egress blocked
-expect vm-allow egress reached
+expect vm-allow egress "$vm_allowed"
 expect native-deny kernel "$host_kernel"
 expect native-deny uid 1000
 expect native-deny egress blocked
@@ -84,8 +88,8 @@ expect native-deny egress blocked
 qontainfile vm-a microvm '["1.1.1.1"]' 5
 qontainfile vm-b microvm '["1.1.1.1"]' 5
 run_agent vm-a & run_agent vm-b & wait
-expect vm-a egress reached
-expect vm-b egress reached
+expect vm-a egress "$vm_allowed"
+expect vm-b egress "$vm_allowed"
 
 # Detached agents keep running after `run -d` returns, and `stop` reaches
 # them: a native agent's SIGTERM trap runs, and the microVM agent exits.

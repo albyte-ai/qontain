@@ -4,8 +4,7 @@ pub mod healthcheck;
 pub mod image;
 pub mod isolation;
 pub mod logs;
-#[cfg(krun_sandbox)]
+#[cfg(krun_any)]
 pub mod microvm;
 pub mod orchestrator;
-#[cfg(native_sandbox)]
 pub mod port_forward;

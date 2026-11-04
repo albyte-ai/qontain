@@ -1,0 +1,9 @@
+[package]
+name = "qontain-guest"
+version = "0.1.0"
+edition = "2024"
+description = "Runs inside a qontain vsock-only microVM: bridges the broker and published ports over vsock, then runs the agent"
+license = "Apache-2.0"
+
+[dependencies]
+libc = "0.2"
