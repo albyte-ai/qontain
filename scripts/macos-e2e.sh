@@ -51,7 +51,7 @@ work=$(mktemp -d)
 chmod 755 "$work"
 pids=()
 cleanup() {
-  for pid in ${pids[@]+"${pids[@]}"}; do kill "$pid" 2> /dev/null || true; done
+  for pid in ${pids[@]+"${pids[@]}"}; do { kill "$pid" && wait "$pid"; } 2> /dev/null || true; done
   for agent in mac-bg mac-pub; do "$qontain" stop "$agent" > /dev/null 2>&1 || true; done
   wait 2> /dev/null || true
   rm -rf "$work"
@@ -67,7 +67,7 @@ with_timeout() { # seconds cmd...
   "$@" & local pid=$!
   ( sleep "$secs"; kill "$pid" 2> /dev/null ) & local timer=$!
   wait "$pid" 2> /dev/null || true
-  kill "$timer" 2> /dev/null || true
+  { kill "$timer" && wait "$timer"; } 2> /dev/null || true
 }
 wait_for() { # file pattern seconds
   for _ in $(seq "$3"); do grep -q "$2" "$1" 2> /dev/null && return 0; sleep 1; done
