@@ -140,8 +140,28 @@ impl VmLaunch {
         for (k, v) in self.encoded_env()? {
             command.env(k, v);
         }
+        #[cfg(target_os = "macos")]
+        command.env("DYLD_FALLBACK_LIBRARY_PATH", dyld_fallback_path());
         Ok(command)
     }
+}
+
+/// libkrun loads libkrunfw by file name alone, and dyld's default fallback
+/// path does not include Homebrew's lib directory.
+#[cfg(target_os = "macos")]
+fn dyld_fallback_path() -> String {
+    let mut dirs: Vec<String> = std::env::var("DYLD_FALLBACK_LIBRARY_PATH")
+        .map(|v| v.split(':').map(String::from).collect())
+        .unwrap_or_default();
+    if let Ok(prefix) = std::env::var("HOMEBREW_PREFIX") {
+        dirs.push(format!("{prefix}/lib"));
+    }
+    for dir in ["/opt/homebrew/lib", "/usr/local/lib", "/usr/lib"] {
+        dirs.push(dir.to_string());
+    }
+    let mut seen = std::collections::HashSet::new();
+    dirs.retain(|d| !d.is_empty() && seen.insert(d.clone()));
+    dirs.join(":")
 }
 
 /// Entry point of `qontain __krun-exec`. Boots the guest and only returns on
