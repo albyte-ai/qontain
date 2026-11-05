@@ -232,7 +232,8 @@ for check in "tool1 200 first tool call allowed" "tool2 200 second tool call all
   if grep -qx "$key=$value" "$work/compose.out"; then pass "$*"; else fail "$*: $(grep "^$key=" "$work/compose.out" || echo none)"; fi
 done
 run_id=$(sed -n 's/.*Flight recorder: \(run-[0-9a-f]*\).*/\1/p' "$work/compose.out" | head -1)
-if [ -n "$run_id" ] && "$qontain" events "$run_id" 2>&1 | grep -q example.com; then
+[ -n "$run_id" ] && "$qontain" events "$run_id" > "$work/events.out" 2>&1 || true
+if grep -q example.com "$work/events.out" 2> /dev/null; then
   pass "flight recorder has the agent's egress events"
 else
   fail "flight recorder has no egress events"
