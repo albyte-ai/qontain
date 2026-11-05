@@ -233,7 +233,7 @@ platform you already have.
 | Linux x86_64, AMD | yes | yes, KVM (bare metal) | e2e on c6a.metal |
 | Linux arm64 (Graviton, Ampere) | yes | yes, KVM (bare metal on EC2) | e2e on c7g.metal |
 | Other Linux architectures | no: the seccomp filters support x86_64 and arm64 only | no | image pulls pick the right platform |
-| macOS, Apple Silicon (macOS 14+) | no: the sandbox needs Linux namespaces, cgroups and iptables | yes, Hypervisor.framework, vsock-only (see below) | same checks pass against vsock-only VMs on Linux KVM; on-Mac run pending (`scripts/macos-e2e.sh`) |
+| macOS, Apple Silicon (macOS 14+) | no: the sandbox needs Linux namespaces, cgroups and iptables | yes, Hypervisor.framework, vsock-only (see below) | `scripts/macos-e2e.sh` on an Apple Silicon Mac (macOS 26); the same checks also run against vsock-only VMs on Linux KVM |
 | macOS, Intel | no | no: libkrun supports macOS on arm64 only | docker backend only (`--no-default-features --features docker`) |
 | Windows | no | no | — |
 

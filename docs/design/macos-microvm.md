@@ -1,10 +1,10 @@
 # macOS microVM backend
 
-Status: implemented. Verified end to end against vsock-only VMs on Linux
-KVM (`QONTAIN_MICROVM_NETWORK=vsock`, `scripts/microvm-e2e.sh`,
-`scripts/broker-e2e.sh`, `scripts/macos-e2e.sh`). Not yet run on a Mac:
-EC2 mac2 hosts need an allowlist for this account, so the on-Mac check is
-`scripts/macos-e2e.sh` on a developer machine.
+Status: implemented and verified. `scripts/macos-e2e.sh` passes on an
+Apple Silicon Mac with libkrun 1.19.7 and libkrunfw 5.6.2 from the
+`slp/krun` Homebrew tap. The same checks, plus `scripts/microvm-e2e.sh`
+and `scripts/broker-e2e.sh`, pass against vsock-only VMs on Linux KVM
+(`QONTAIN_MICROVM_NETWORK=vsock`).
 
 Differences from the proposal below, found while building it:
 
@@ -17,6 +17,9 @@ Differences from the proposal below, found while building it:
   than libkrun mapped volumes.
 - The helper is copied into the agent's root filesystem at
   `/.qontain/qontain-guest`.
+- libkrun loads `libkrunfw.5.dylib` by file name, so the VMM is started
+  with Homebrew's lib directory on `DYLD_FALLBACK_LIBRARY_PATH`.
+- Still open: the VMM runs unsandboxed on macOS (see "Risks").
 
 ## Problem
 
