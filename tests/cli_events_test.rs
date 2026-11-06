@@ -414,3 +414,39 @@ fn top_without_compose_file_uses_state_store() {
     assert!(output.status.success());
     assert!(stdout.contains("(no agents)"));
 }
+
+#[test]
+fn events_marks_messages_rejected_by_a_wire_schema() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".qontain").join("events");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("run-rej.jsonl"),
+        r#"{"seq":0,"ts_ms":1,"kind":"channel_message","agent":"researcher","detail":{"channel":"findings","to_agent":"writer","outcome":"rejected_schema","violations":["missing required property confidence"]}}"#,
+    )
+    .unwrap();
+    let output = qontain_bin()
+        .env("HOME", home.path())
+        .args(["events", "run-rej"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains("findings -> writer REJECTED by schema"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn events_times_are_relative_to_the_first_event() {
+    let home = tempfile::tempdir().unwrap();
+    seed_events(home.path(), "run-rel");
+    let output = qontain_bin()
+        .env("HOME", home.path())
+        .args(["events", "run-rel"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("0.000s"), "{stdout}");
+    assert!(stdout.contains("1.500s"), "{stdout}");
+}
