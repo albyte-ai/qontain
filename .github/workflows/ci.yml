@@ -60,6 +60,7 @@ jobs:
       - run: cargo test -p qontain-oci
       - run: cargo test -p qontain-native
       - run: cargo test -p qontain-sdk
+      - run: cargo test -p qontain-guest
 
   coverage:
     name: Coverage
