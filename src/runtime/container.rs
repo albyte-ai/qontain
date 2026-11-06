@@ -886,6 +886,11 @@ impl ContainerRuntime {
             tracing::info!("Mock native start: name={} id={}", config.name, id);
             return Ok(id);
         }
+        anyhow::ensure!(
+            nix::unistd::geteuid().is_root(),
+            "the native sandbox and microVMs on Linux need root (cgroups, network \
+             namespaces and iptables): run qontain with sudo"
+        );
 
         let isolation = super::isolation::IsolationBackend::from_spec(spec)?;
 
