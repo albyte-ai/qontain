@@ -423,3 +423,24 @@ fn replicas_one_or_absent_is_accepted() {
     assert!(ComposeSpec::parse("agents:\n  a:\n    image: a:latest\n    replicas: 1\n").is_ok());
     assert!(ComposeSpec::parse("agents:\n  a:\n    image: a:latest\n").is_ok());
 }
+
+#[test]
+fn relative_volumes_resolve_against_the_compose_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("qontain-compose.yaml");
+    std::fs::write(
+        &file,
+        "agents:\n  a:\n    image: alpine:3.22\n    volumes:\n      - ./agents:/app:ro\n      - data\n      - /abs:/abs\n",
+    )
+    .unwrap();
+    let spec = ComposeSpec::from_file(file.to_str().unwrap()).unwrap();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    assert_eq!(
+        spec.agents["a"].volumes,
+        vec![
+            format!("{}/agents:/app:ro", base.display()),
+            format!("{}/data", base.display()),
+            "/abs:/abs".to_string(),
+        ]
+    );
+}
