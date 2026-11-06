@@ -425,3 +425,17 @@ fn reset_run_budgets_zeroes_only_the_run_agents() {
     assert_eq!(worker.tool_calls, 0);
     assert_eq!(usage.get("bystander").unwrap().prompt_tokens, 7);
 }
+
+#[test]
+fn health_endpoint_paths_resolve_to_the_first_published_port() {
+    use qontain::runtime::orchestrator::health_url;
+    assert_eq!(
+        health_url("/health", Some(18300)).unwrap(),
+        "http://127.0.0.1:18300/health"
+    );
+    assert_eq!(
+        health_url("http://localhost:9000/ready", Some(18300)).unwrap(),
+        "http://localhost:9000/ready"
+    );
+    assert!(health_url("/health", None).is_err());
+}

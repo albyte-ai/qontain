@@ -91,9 +91,36 @@ fn default_driver() -> String {
 }
 
 impl ComposeSpec {
+    /// Relative volume host paths resolve against the compose file's
+    /// directory, as in docker compose, not the caller's working directory.
     pub fn from_file(path: &str) -> anyhow::Result<Self> {
         let content = std::fs::read_to_string(path)?;
-        Self::parse(&content)
+        let mut spec = Self::parse(&content)?;
+        let base = std::path::Path::new(path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        let base = std::fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
+        for service in spec.agents.values_mut() {
+            for volume in &mut service.volumes {
+                let (host, rest) = volume.split_once(':').unwrap_or((volume.as_str(), ""));
+                if std::path::Path::new(host).is_absolute() {
+                    continue;
+                }
+                let resolved: std::path::PathBuf = base
+                    .join(host)
+                    .components()
+                    .filter(|c| !matches!(c, std::path::Component::CurDir))
+                    .collect();
+                let resolved = resolved.to_string_lossy();
+                *volume = if rest.is_empty() {
+                    resolved.to_string()
+                } else {
+                    format!("{resolved}:{rest}")
+                };
+            }
+        }
+        Ok(spec)
     }
 
     pub fn parse(content: &str) -> anyhow::Result<Self> {

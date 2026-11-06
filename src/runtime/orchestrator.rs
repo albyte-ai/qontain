@@ -373,7 +373,8 @@ impl Orchestrator {
     ) -> Result<()> {
         if let Some(hc) = &service.healthcheck {
             println!("  Waiting for {} to become healthy ...", name);
-            healthcheck::wait_for_healthy(&hc.endpoint, hc.start_period_secs, hc.interval_secs)
+            let endpoint = health_url(&hc.endpoint, first_host_port(service))?;
+            healthcheck::wait_for_healthy(&endpoint, hc.start_period_secs, hc.interval_secs)
                 .await?;
         } else if depended_upon.contains(name)
             && let Some(port) = first_host_port(service)
@@ -477,4 +478,18 @@ fn first_host_port(service: &AgentService) -> Option<u16> {
         .first()
         .and_then(|p| p.split(':').next())
         .and_then(|h| h.parse::<u16>().ok())
+}
+
+/// A healthcheck endpoint may be a full URL or a path on the agent's first
+/// published port, which is where the host reaches it.
+pub fn health_url(endpoint: &str, host_port: Option<u16>) -> Result<String> {
+    if !endpoint.starts_with('/') {
+        return Ok(endpoint.to_string());
+    }
+    let port = host_port.ok_or_else(|| {
+        anyhow::anyhow!(
+            "healthcheck endpoint {endpoint} is a path, but the agent publishes no port"
+        )
+    })?;
+    Ok(format!("http://127.0.0.1:{port}{endpoint}"))
 }
