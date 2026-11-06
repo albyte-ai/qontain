@@ -60,14 +60,16 @@ pub async fn execute(args: EventsArgs) -> anyhow::Result<()> {
 
     println!("Run: {} ({} events)", run_id, filtered.len());
     println!(
-        "{:<6} {:<14} {:<16} {:<18} DETAIL",
-        "SEQ", "TIME", "KIND", "AGENT"
+        "{:<6} {:<10} {:<16} {:<18} DETAIL",
+        "SEQ", "T+", "KIND", "AGENT"
     );
+    let start = filtered.first().map(|e| e.ts_ms).unwrap_or_default();
     for event in &filtered {
+        let offset = event.ts_ms.saturating_sub(start);
         println!(
-            "{:<6} {:<14} {:<16} {:<18} {}",
+            "{:<6} {:<10} {:<16} {:<18} {}",
             event.seq,
-            event.ts_ms,
+            format!("{}.{:03}s", offset / 1000, offset % 1000),
             event.kind,
             event.agent,
             summarize(&event.kind, &event.detail),
@@ -99,12 +101,25 @@ fn summarize(kind: &str, detail: &serde_json::Value) -> String {
         ),
         "egress_denied" => format!("{} ({})", get("host"), get("reason")),
         "tool_call" => format!("{} -> {}", get("tool"), get("outcome")),
-        "channel_message" => format!(
-            "{} -> {} ({} bytes)",
-            get("channel"),
-            get("to_agent"),
-            get("bytes")
-        ),
+        "channel_message" => match get("outcome").as_str() {
+            "rejected_schema" => format!(
+                "{} -> {} REJECTED by schema: {}",
+                get("channel"),
+                get("to_agent"),
+                get("violations")
+            ),
+            "rejected_not_json" => format!(
+                "{} -> {} REJECTED: not JSON",
+                get("channel"),
+                get("to_agent")
+            ),
+            _ => format!(
+                "{} -> {} ({} bytes)",
+                get("channel"),
+                get("to_agent"),
+                get("bytes")
+            ),
+        },
         _ => detail.to_string(),
     }
 }
