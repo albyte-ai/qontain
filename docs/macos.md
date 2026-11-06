@@ -1,0 +1,36 @@
+# microVMs on macOS
+
+macOS has no namespace sandbox, so a macOS microVM gets no network device
+at all, only vsock. The agent cannot reach the network or the host except
+through the broker, which it reaches on `QONTAIN_BROKER`
+(`http://127.0.0.1:9118` in the guest, relayed over vsock to a per-agent
+Unix socket). Allowlisted `outbound:` hosts are reached through the broker
+too; direct egress is always blocked. Published ports still listen on
+`127.0.0.1` only. The VMM process itself is not sandboxed on macOS, unlike
+on Linux. Design: [design/macos-microvm.md](design/macos-microvm.md).
+
+`scripts/macos-e2e.sh` installs libkrun and libkrunfw from the `slp/krun`
+Homebrew tap, builds qontain and the `qontain-guest` helper, signs qontain
+with the hypervisor entitlement, and runs the checks:
+
+```
+brew tap slp/krun && brew install libkrun
+rustup target add aarch64-unknown-linux-musl
+cargo build --release --features krun
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
+  cargo build --release -p qontain-guest --target aarch64-unknown-linux-musl
+cp target/aarch64-unknown-linux-musl/release/qontain-guest target/release/
+codesign --force --sign - --entitlements packaging/macos/qontain.entitlements target/release/qontain
+```
+
+`qontain-guest` must sit next to `qontain` (or be named by `QONTAIN_GUEST`).
+On Linux, `QONTAIN_MICROVM_NETWORK=vsock` runs microVMs the same way.
+
+`./install.sh` does all of this. If Homebrew refuses the tap because it is
+untrusted, run `brew trust slp/krun` (or trust `slp/krun/libkrun`,
+`slp/krun/libkrunfw` and `slp/krun/virglrenderer-krun` individually) and
+rerun it. To remove everything afterwards:
+
+```
+brew uninstall libkrun libkrunfw virglrenderer-krun && brew untap slp/krun
+```
