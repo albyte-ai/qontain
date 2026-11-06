@@ -154,12 +154,14 @@ impl ContainerNetwork {
 
         // The agent reaches the host itself only for the broker and for
         // replies on connections the host opened (port forwarding). -I puts
-        // each rule first, so add them in reverse: replies, broker, drop.
+        // each rule first, so add them in reverse: replies, broker, reject.
+        // REJECT rather than DROP: a microVM's connect() is made by the VMM
+        // on the host, and a dropped SYN stalls it for minutes.
         let mut input_rules = vec![vec![
             "-s".to_string(),
             subnet.clone(),
             "-j".into(),
-            "DROP".into(),
+            "REJECT".into(),
         ]];
         if let Some(broker_port) = config.broker_port {
             input_rules.push(vec![
@@ -208,8 +210,8 @@ impl ContainerNetwork {
                     .push(("filter".into(), "FORWARD".into(), allow_args));
             }
 
-            // Drop everything else from this subnet
-            let drop_args = vec!["-s".into(), subnet.clone(), "-j".into(), "DROP".into()];
+            // Reject everything else from this subnet
+            let drop_args = vec!["-s".into(), subnet.clone(), "-j".into(), "REJECT".into()];
             run_iptables_rule("-A", "filter", "FORWARD", &drop_args)?;
             net.iptables_rules
                 .push(("filter".into(), "FORWARD".into(), drop_args));
