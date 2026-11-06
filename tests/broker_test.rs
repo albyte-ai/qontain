@@ -349,3 +349,35 @@ async fn huge_response_body_is_truncated_in_recorder_but_relayed_whole() {
     );
     assert_eq!(egress.detail.get("response_truncated").unwrap(), true);
 }
+
+#[tokio::test]
+async fn egress_to_a_host_root_is_policy_checked_and_relayed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (upstream, _h) = mock_upstream().await;
+    let broker = start_broker(dir.path().join("usage.json"), vec![policy(&upstream, None)]).await;
+    let client = reqwest::Client::new();
+
+    for url in [
+        format!("http://{}/egress/evil.example.com", broker),
+        format!("http://{}/egress/evil.example.com/", broker),
+    ] {
+        let resp = client.post(&url).body("{}").send().await.unwrap();
+        assert_eq!(resp.status(), 403, "{url}");
+    }
+
+    // The mock upstream has no "/" route, so its 404 proves the request
+    // was relayed; without the root route the broker itself would 404 with
+    // its own empty body.
+    let resp = client
+        .post(egress_url(&broker, &upstream, ""))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+    let events = std::fs::read_to_string(dir.path().join("usage.json")).unwrap_or_default();
+    assert!(
+        events.contains("test-agent"),
+        "root request was not metered: {events}"
+    );
+}
