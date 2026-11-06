@@ -406,6 +406,8 @@ impl EgressBroker {
                 axum::routing::get(handle_breaker_get).post(handle_breaker_post),
             )
             .route("/egress/{host}/{*path}", axum::routing::any(handle_egress))
+            .route("/egress/{host}", axum::routing::any(handle_egress_root))
+            .route("/egress/{host}/", axum::routing::any(handle_egress_root))
             .route("/channels/{channel}", axum::routing::post(handle_channel))
             .route("/tools/{tool}", axum::routing::post(handle_tool))
             // Raise the inbound body limit well past axum's 2 MB default:
@@ -544,6 +546,27 @@ fn breaker_state_response(state: &BrokerState) -> axum::http::Response<axum::bod
         .header("content-type", "application/json")
         .body(axum::body::Body::from(body))
         .unwrap_or_else(|_| deny(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"))
+}
+
+/// `/egress/{host}` and `/egress/{host}/`: the host's root path, which the
+/// wildcard route cannot match because `{*path}` needs at least one segment.
+async fn handle_egress_root(
+    state: State<BrokerState>,
+    peer: ConnectInfo<SocketAddr>,
+    Path(host): Path<String>,
+    method: axum::http::Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
+    handle_egress(
+        state,
+        peer,
+        Path((host, String::new())),
+        method,
+        headers,
+        body,
+    )
+    .await
 }
 
 async fn handle_egress(
