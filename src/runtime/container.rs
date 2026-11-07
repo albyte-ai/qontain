@@ -866,6 +866,7 @@ impl ContainerRuntime {
             env.push(format!("QONTAIN_EGRESS={base}/egress"));
             env.push(format!("QONTAIN_BROKER={base}"));
         }
+        let env = with_image_env(qontain_oci::ImageStore::image_env(&rootfs), env);
         // Volumes are extra virtio-fs devices that qontain-guest mounts.
         let mut shares = Vec::new();
         for (i, volume) in spec.volumes.iter().enumerate() {
@@ -987,6 +988,7 @@ impl ContainerRuntime {
             env.push(format!("QONTAIN_EGRESS={}/egress", base));
             env.push(format!("QONTAIN_BROKER={}", base));
         }
+        let env = with_image_env(qontain_oci::ImageStore::image_env(&rootfs_path), env);
 
         // Build volumes
         let volumes: Vec<(String, String, bool)> = spec
@@ -1105,6 +1107,25 @@ fn microvm_launch(
     launch.into_vmm()
 }
 
+/// The image's configured environment under the agent's own: an agent
+/// variable replaces the image's variable of the same name. Without a PATH
+/// from either, Docker's default applies.
+#[cfg(any(native_sandbox, krun_any))]
+fn with_image_env(image: Vec<String>, agent: Vec<String>) -> Vec<String> {
+    const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+    let key = |entry: &String| entry.split('=').next().unwrap_or_default().to_string();
+    let overridden: std::collections::HashSet<String> = agent.iter().map(key).collect();
+    let mut env: Vec<String> = image
+        .into_iter()
+        .filter(|entry| !overridden.contains(&key(entry)))
+        .chain(agent)
+        .collect();
+    if !env.iter().any(|entry| key(entry) == "PATH") {
+        env.insert(0, DEFAULT_PATH.to_string());
+    }
+    env
+}
+
 /// Parse "host:container" port args into pairs, skipping malformed entries.
 #[cfg(feature = "docker")]
 fn parse_port_pairs(port_args: &[String]) -> Result<Vec<(u16, u16)>> {
@@ -1185,6 +1206,29 @@ fn parse_port_args(port_args: &[String]) -> Result<Vec<qontain_docker::PortMappi
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(native_sandbox, krun_any))]
+    #[test]
+    fn agent_env_overrides_the_image_env() {
+        let env = super::with_image_env(
+            vec!["PATH=/usr/local/bin:/usr/bin".into(), "LANG=C.UTF-8".into()],
+            vec!["LANG=en_US.UTF-8".into(), "QONTAIN_BROKER=x".into()],
+        );
+        assert_eq!(
+            env,
+            [
+                "PATH=/usr/local/bin:/usr/bin",
+                "LANG=en_US.UTF-8",
+                "QONTAIN_BROKER=x"
+            ]
+        );
+        let env = super::with_image_env(vec![], vec!["A=1".into()]);
+        assert!(
+            env[0].starts_with("PATH=/usr/local/sbin:/usr/local/bin:"),
+            "{env:?}"
+        );
+        assert_eq!(env[1], "A=1");
+    }
+
     #[test]
     fn chrono_now_returns_epoch_seconds() {
         let now = super::chrono_now();
