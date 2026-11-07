@@ -1,4 +1,7 @@
 use qontain::runtime::healthcheck::{wait_for_healthy, wait_for_port};
+use std::time::Duration;
+
+const FAST: Duration = Duration::from_millis(20);
 
 #[tokio::test]
 async fn wait_for_port_succeeds_when_listening() {
@@ -6,7 +9,7 @@ async fn wait_for_port_succeeds_when_listening() {
     let port = listener.local_addr().unwrap().port();
 
     // Keep the listener alive while we probe it
-    let result = wait_for_port("127.0.0.1", port, 5).await;
+    let result = wait_for_port("127.0.0.1", port, Duration::from_secs(5), FAST).await;
     drop(listener);
     assert!(result.is_ok());
 }
@@ -18,7 +21,7 @@ async fn wait_for_port_times_out_when_nothing_listens() {
     let port = listener.local_addr().unwrap().port();
     drop(listener);
 
-    let result = wait_for_port("127.0.0.1", port, 1).await;
+    let result = wait_for_port("127.0.0.1", port, Duration::from_millis(200), FAST).await;
     assert!(result.is_err());
     let msg = result.unwrap_err().to_string();
     assert!(msg.contains("timed out"), "unexpected error: {msg}");
@@ -32,7 +35,7 @@ async fn wait_for_port_succeeds_when_port_comes_up_late() {
 
     // Start listening only after a delay, wait_for_port should retry until then
     let server = tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
             .await
             .unwrap();
@@ -41,7 +44,7 @@ async fn wait_for_port_succeeds_when_port_comes_up_late() {
         drop(listener);
     });
 
-    let result = wait_for_port("127.0.0.1", port, 5).await;
+    let result = wait_for_port("127.0.0.1", port, Duration::from_secs(5), FAST).await;
     assert!(result.is_ok());
     server.abort();
 }

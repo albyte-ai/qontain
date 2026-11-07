@@ -156,7 +156,6 @@ fn summarize(kind: events::EventKind, detail: &serde_json::Value) -> String {
                 get("bytes")
             ),
         },
-        _ => detail.to_string(),
     }
 }
 

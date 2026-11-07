@@ -1,120 +1,36 @@
+//! Orchestrator behaviour against a recording runtime: what is started, in
+//! which order, and what is stopped when a launch fails or is interrupted.
+//!
+//! HOME is pointed at a temporary directory once for this whole test binary
+//! (it is process-wide), so the broker's event log, usage store and image
+//! store never touch the real ~/.qontain.
+
+use qontain::runtime::broker_session::{self, BrokerSession};
+use qontain::runtime::healthcheck;
 use qontain::runtime::orchestrator::Orchestrator;
+use qontain::runtime::testing::RecordingRuntime;
 use qontain::spec::ComposeSpec;
 use qontain::spec::agent::IsolationType;
+use std::sync::Arc;
 
-extern crate libc;
-
-fn ensure_mock_mode() {
-    unsafe {
-        std::env::set_var("QONTAIN_MOCK_RUNTIME", "1");
-    }
+fn isolated_home() -> &'static std::path::Path {
+    static HOME: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        let home = tempfile::tempdir().unwrap().keep();
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::remove_var("QONTAIN_MOCK_RUNTIME");
+        }
+        home
+    })
 }
 
-#[tokio::test]
-async fn orchestrator_new_succeeds() {
-    ensure_mock_mode();
-    assert!(Orchestrator::new().await.is_ok());
+fn orchestrator(runtime: &Arc<RecordingRuntime>) -> Orchestrator {
+    isolated_home();
+    Orchestrator::with_runtime(runtime.clone())
 }
 
-#[tokio::test]
-async fn up_detached_starts_all_agents() {
-    ensure_mock_mode();
-    let orchestrator = Orchestrator::new().await.unwrap();
-    let compose = ComposeSpec::parse(
-        r#"
-agents:
-  alpha:
-    image: alpha:latest
-    ports: ["8080:8080"]
-  beta:
-    image: beta:latest
-    ports: ["8081:8080"]
-    depends_on: [alpha]
-"#,
-    )
-    .unwrap();
-
-    let result = orchestrator.up(&compose, true).await;
-    assert!(result.is_ok());
-}
-
-#[tokio::test]
-async fn up_single_agent() {
-    ensure_mock_mode();
-    let orchestrator = Orchestrator::new().await.unwrap();
-    let compose = ComposeSpec::parse(
-        r#"
-agents:
-  solo:
-    image: solo:latest
-"#,
-    )
-    .unwrap();
-
-    assert!(orchestrator.up(&compose, true).await.is_ok());
-}
-
-#[tokio::test]
-async fn down_succeeds() {
-    ensure_mock_mode();
-    let orchestrator = Orchestrator::new().await.unwrap();
-    let compose = ComposeSpec::parse(
-        r#"
-agents:
-  a:
-    image: a:latest
-  b:
-    image: b:latest
-    depends_on: [a]
-"#,
-    )
-    .unwrap();
-
-    assert!(orchestrator.down(&compose).await.is_ok());
-}
-
-#[tokio::test]
-async fn status_succeeds() {
-    ensure_mock_mode();
-    let orchestrator = Orchestrator::new().await.unwrap();
-    let compose = ComposeSpec::parse(
-        r#"
-agents:
-  web:
-    image: web:latest
-    ports: ["8080:8080"]
-  worker:
-    image: worker:latest
-"#,
-    )
-    .unwrap();
-
-    assert!(orchestrator.status(&compose).await.is_ok());
-}
-
-#[tokio::test]
-async fn up_with_ported_agents() {
-    ensure_mock_mode();
-    let orchestrator = Orchestrator::new().await.unwrap();
-    let compose = ComposeSpec::parse(
-        r#"
-agents:
-  local-agent:
-    image: my-agent:latest
-    ports: ["9000:9000"]
-"#,
-    )
-    .unwrap();
-
-    assert!(orchestrator.up(&compose, true).await.is_ok());
-}
-
-#[tokio::test]
-async fn up_respects_dependency_order() {
-    ensure_mock_mode();
-    let orchestrator = Orchestrator::new().await.unwrap();
-    let compose = ComposeSpec::parse(
-        r#"
+const CHAIN: &str = r#"
 agents:
   c:
     image: c:latest
@@ -124,40 +40,86 @@ agents:
     depends_on: [a]
   a:
     image: a:latest
-"#,
-    )
-    .unwrap();
+"#;
 
-    // Should not panic — dependencies are resolved correctly
-    assert!(orchestrator.up(&compose, true).await.is_ok());
+#[tokio::test]
+async fn up_starts_agents_in_dependency_order() {
+    let runtime = Arc::new(RecordingRuntime::default());
+    let compose = ComposeSpec::parse(CHAIN).unwrap();
+    orchestrator(&runtime).up(&compose, true).await.unwrap();
+    assert_eq!(runtime.started(), ["a", "b", "c"]);
+    assert!(runtime.stopped().is_empty());
 }
 
-#[tokio::test(flavor = "current_thread")]
-#[ignore] // Run with: cargo test -- --ignored (sends SIGINT to process)
-async fn up_non_detach_returns_on_sigint() {
-    let orchestrator = Orchestrator::new().await.unwrap();
+#[tokio::test]
+async fn a_failed_start_stops_the_agents_already_started_newest_first() {
+    let runtime = Arc::new(RecordingRuntime::failing_on("c"));
+    let compose = ComposeSpec::parse(CHAIN).unwrap();
+    let err = orchestrator(&runtime).up(&compose, true).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("cannot start agent c"),
+        "{err:#}"
+    );
+    assert_eq!(runtime.started(), ["a", "b"]);
+    assert_eq!(runtime.stopped(), ["id-b", "id-a"]);
+}
+
+#[tokio::test]
+async fn a_stop_signal_during_startup_rolls_back() {
+    let runtime = Arc::new(RecordingRuntime::hanging_on("c"));
+    let compose = ComposeSpec::parse(CHAIN).unwrap();
+    let stop = async {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        "SIGINT"
+    };
+    let err = orchestrator(&runtime)
+        .launch_until(&compose, None, stop)
+        .await
+        .err()
+        .expect("an interrupted launch is an error");
+    assert!(err.to_string().contains("SIGINT"), "{err}");
+    // The agent being started is stopped by name, then the started ones.
+    assert_eq!(runtime.stopped(), ["c", "id-b", "id-a"]);
+}
+
+#[tokio::test]
+async fn a_wire_to_an_agent_without_a_port_is_refused_before_anything_starts() {
+    let runtime = Arc::new(RecordingRuntime::default());
     let compose = ComposeSpec::parse(
         r#"
 agents:
-  a:
-    image: a:latest
+  researcher:
+    image: researcher:latest
+  coder:
+    image: coder:latest
+wires:
+  - from: researcher.findings
+    to: coder
 "#,
     )
     .unwrap();
+    let err = orchestrator(&runtime).up(&compose, true).await.unwrap_err();
+    assert!(err.to_string().contains("publishes no port"), "{err}");
+    assert!(runtime.started().is_empty());
+}
 
-    let handle = tokio::spawn(async move { orchestrator.up(&compose, false).await });
+#[tokio::test]
+async fn down_stops_in_reverse_dependency_order() {
+    let runtime = Arc::new(RecordingRuntime::default());
+    let compose = ComposeSpec::parse(CHAIN).unwrap();
+    orchestrator(&runtime).down(&compose).await.unwrap();
+    assert_eq!(runtime.stopped(), ["c", "b", "a"]);
+}
 
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    unsafe {
-        libc::raise(libc::SIGINT);
-    }
-
-    let result = handle.await.unwrap();
-    assert!(result.is_ok());
+#[tokio::test]
+async fn the_mock_orchestrator_is_constructible() {
+    isolated_home();
+    assert!(Orchestrator::new().await.is_ok());
 }
 
 #[test]
 fn build_agent_spec_carries_service_config_through() {
+    isolated_home();
     let compose = ComposeSpec::parse(
         r#"
 agents:
@@ -198,15 +160,8 @@ agents:
 
 #[test]
 fn build_agent_spec_defaults_when_service_is_minimal() {
-    let compose = ComposeSpec::parse(
-        r#"
-agents:
-  minimal:
-    image: minimal:latest
-"#,
-    )
-    .unwrap();
-
+    isolated_home();
+    let compose = ComposeSpec::parse("agents:\n  minimal:\n    image: minimal:latest\n").unwrap();
     let spec = Orchestrator::build_agent_spec("minimal", &compose.agents["minimal"]).unwrap();
     // Empty entrypoint defers to the image's own CMD/ENTRYPOINT
     assert_eq!(spec.entrypoint, "");
@@ -223,98 +178,66 @@ fn compose_build_never_reaches_the_orchestrator() {
     assert!(err.contains("qontain build"), "{err}");
 }
 
-#[tokio::test]
-async fn up_with_budget_agents_in_mock_mode() {
-    ensure_mock_mode();
-    let orchestrator = Orchestrator::new().await.unwrap();
+#[test]
+fn build_agent_spec_honours_compose_isolation() {
+    isolated_home();
     let compose = ComposeSpec::parse(
-        r#"
-agents:
-  budgeted:
-    image: budgeted:latest
-    budget:
-      max_tokens: 500
-      max_duration_secs: 60
-"#,
+        "agents:\n  sandboxed:\n    image: alpine:3.22\n    isolation: microvm\n  plain:\n    image: alpine:3.22\n",
     )
     .unwrap();
-
-    // Detached: budgets are declared but monitor is skipped with a warning
-    assert!(orchestrator.up(&compose, true).await.is_ok());
+    let vm = Orchestrator::build_agent_spec("sandboxed", &compose.agents["sandboxed"]).unwrap();
+    assert_eq!(vm.runtime.isolation, IsolationType::MicroVM);
+    let plain = Orchestrator::build_agent_spec("plain", &compose.agents["plain"]).unwrap();
+    assert_eq!(plain.runtime.isolation, IsolationType::Container);
 }
 
 #[tokio::test]
 async fn wait_ready_returns_immediately_when_nothing_depends_on_agent() {
     let compose = ComposeSpec::parse(
-        r#"
-agents:
-  loner:
-    image: loner:latest
-    ports: ["18099:8080"]
-"#,
+        "agents:\n  loner:\n    image: loner:latest\n    ports: [\"18099:8080\"]\n",
     )
     .unwrap();
-
     // No healthcheck and nothing depends on it: no waiting at all,
     // even though nothing listens on the port.
     let deps = std::collections::HashSet::new();
-    let result = Orchestrator::wait_ready("loner", &compose.agents["loner"], &deps).await;
-    assert!(result.is_ok());
+    let started = std::time::Instant::now();
+    healthcheck::wait_ready("loner", &compose.agents["loner"], &deps)
+        .await
+        .unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_millis(100));
 }
 
 #[tokio::test]
 async fn wait_ready_gates_on_port_for_depended_upon_agent() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-
-    let yaml = format!(
-        r#"
-agents:
-  upstream:
-    image: upstream:latest
-    ports: ["{port}:8080"]
-  downstream:
-    image: downstream:latest
-    depends_on: [upstream]
-"#
-    );
-    let compose = ComposeSpec::parse(&yaml).unwrap();
-
-    let mut deps = std::collections::HashSet::new();
-    deps.insert("upstream");
-
-    // Port is already accepting connections -> resolves quickly
-    let result = Orchestrator::wait_ready("upstream", &compose.agents["upstream"], &deps).await;
+    let compose = ComposeSpec::parse(&format!(
+        "agents:\n  upstream:\n    image: u\n    ports: [\"{port}:8080\"]\n  downstream:\n    image: d\n    depends_on: [upstream]\n"
+    ))
+    .unwrap();
+    let deps = std::collections::HashSet::from(["upstream"]);
+    healthcheck::wait_ready("upstream", &compose.agents["upstream"], &deps)
+        .await
+        .unwrap();
     drop(listener);
-    assert!(result.is_ok());
 }
 
 #[tokio::test]
 async fn wait_ready_uses_explicit_healthcheck_when_declared() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-
     let server = tokio::spawn(async move {
         let app = axum::Router::new().route("/health", axum::routing::get(|| async { "ok" }));
         axum::serve(listener, app).await.unwrap();
     });
-
-    let yaml = format!(
-        r#"
-agents:
-  checked:
-    image: checked:latest
-    healthcheck:
-      endpoint: http://127.0.0.1:{port}/health
-      interval_secs: 1
-      start_period_secs: 5
-"#
-    );
-    let compose = ComposeSpec::parse(&yaml).unwrap();
-
+    let compose = ComposeSpec::parse(&format!(
+        "agents:\n  checked:\n    image: c\n    healthcheck:\n      endpoint: http://127.0.0.1:{port}/health\n      interval_secs: 1\n      start_period_secs: 5\n"
+    ))
+    .unwrap();
     let deps = std::collections::HashSet::new();
-    let result = Orchestrator::wait_ready("checked", &compose.agents["checked"], &deps).await;
-    assert!(result.is_ok());
+    healthcheck::wait_ready("checked", &compose.agents["checked"], &deps)
+        .await
+        .unwrap();
     server.abort();
 }
 
@@ -323,35 +246,18 @@ async fn wait_ready_fails_when_healthcheck_never_passes() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
-
-    let yaml = format!(
-        r#"
-agents:
-  sick:
-    image: sick:latest
-    healthcheck:
-      endpoint: http://127.0.0.1:{port}/health
-      interval_secs: 1
-      start_period_secs: 1
-"#
-    );
-    let compose = ComposeSpec::parse(&yaml).unwrap();
-
+    let compose = ComposeSpec::parse(&format!(
+        "agents:\n  sick:\n    image: s\n    healthcheck:\n      endpoint: http://127.0.0.1:{port}/health\n      interval_secs: 1\n      start_period_secs: 1\n"
+    ))
+    .unwrap();
     let deps = std::collections::HashSet::new();
-    let result = Orchestrator::wait_ready("sick", &compose.agents["sick"], &deps).await;
+    let result = healthcheck::wait_ready("sick", &compose.agents["sick"], &deps).await;
     assert!(result.is_err());
 }
 
 #[tokio::test]
-async fn start_broker_wires_and_serves_from_compose() {
-    // Isolated HOME so the event log and usage store don't touch ~/.qontain.
-    // Kept, not deleted on drop: HOME is process-wide and tests in this file
-    // run in parallel, so others may still be using it after this test ends.
-    let home = tempfile::tempdir().unwrap().keep();
-    unsafe {
-        std::env::set_var("HOME", &home);
-    }
-
+async fn the_broker_session_serves_and_records_under_home() {
+    let home = isolated_home();
     let compose = ComposeSpec::parse(
         r#"
 agents:
@@ -368,38 +274,24 @@ wires:
     )
     .unwrap();
 
-    let (_broker, port) = Orchestrator::start_broker(&compose, None).await.unwrap();
-    assert!(port > 0);
-
-    // The broker is live and healthy
-    let resp = reqwest::get(format!("http://127.0.0.1:{}/healthz", port))
+    let events_dir = home.join(".qontain").join("events");
+    let before = std::fs::read_dir(&events_dir).map_or(0, |d| d.count());
+    let session = BrokerSession::start(&compose, None).await.unwrap();
+    let port = session.port();
+    let resp = reqwest::get(format!("http://127.0.0.1:{port}/healthz"))
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
+    assert_eq!(std::fs::read_dir(&events_dir).unwrap().count(), before + 1);
 
-    // The flight recorder file exists under this HOME
-    let events_dir = home.join(".qontain").join("events");
-    let count = std::fs::read_dir(&events_dir).unwrap().count();
-    assert_eq!(count, 1);
-}
-
-#[test]
-fn build_agent_spec_honours_compose_isolation() {
-    let compose = ComposeSpec::parse(
-        r#"
-agents:
-  sandboxed:
-    image: alpine:3.22
-    isolation: microvm
-  plain:
-    image: alpine:3.22
-"#,
-    )
-    .unwrap();
-    let vm = Orchestrator::build_agent_spec("sandboxed", &compose.agents["sandboxed"]).unwrap();
-    assert_eq!(vm.runtime.isolation, IsolationType::MicroVM);
-    let plain = Orchestrator::build_agent_spec("plain", &compose.agents["plain"]).unwrap();
-    assert_eq!(plain.runtime.isolation, IsolationType::Container);
+    // Dropping the session stops its listeners.
+    drop(session);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        reqwest::get(format!("http://127.0.0.1:{port}/healthz"))
+            .await
+            .is_err()
+    );
 }
 
 #[test]
@@ -421,7 +313,7 @@ fn reset_run_budgets_zeroes_only_the_run_agents() {
 
 #[test]
 fn health_endpoint_paths_resolve_to_the_first_published_port() {
-    use qontain::runtime::orchestrator::health_url;
+    use qontain::runtime::healthcheck::health_url;
     assert_eq!(
         health_url("/health", Some(18300)).unwrap(),
         "http://127.0.0.1:18300/health"
@@ -439,7 +331,7 @@ async fn agent_policies_register_by_sandbox_address_and_end_the_wait() {
     use qontain::state::AgentState;
     let dir = tempfile::tempdir().unwrap();
     let usage = qontain::state::usage::UsageStore::with_path(dir.path().join("u.json")).unwrap();
-    let broker = std::sync::Arc::new(EgressBroker::new_insecure_for_tests(usage));
+    let broker = Arc::new(EgressBroker::new_insecure_for_tests(usage));
     let (addr, bound) = broker
         .bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
@@ -458,19 +350,16 @@ async fn agent_policies_register_by_sandbox_address_and_end_the_wait() {
         id: "id".into(),
         name: "solo".into(),
         image: "alpine".into(),
-        pid: 0,
-        ports: vec![],
-        started_at: String::new(),
         isolation: "native".into(),
-        cgroup_path: None,
         container_ip: ip.map(String::from),
+        ..Default::default()
     };
     let client = reqwest::Client::new();
     let url = format!("http://{addr}/egress/example.com/x");
 
     // No address known: nothing is registered, and the wait still ends.
     broker.expect_registration();
-    Orchestrator::register_agent_policy(&broker, Some(state(None)), policy()).await;
+    broker_session::register_agent_policy(&broker, Some(state(None)), policy()).await;
     let started = std::time::Instant::now();
     let body = client
         .post(&url)
@@ -484,7 +373,7 @@ async fn agent_policies_register_by_sandbox_address_and_end_the_wait() {
     assert!(started.elapsed() < std::time::Duration::from_secs(1));
 
     broker.expect_registration();
-    Orchestrator::register_agent_policy(&broker, Some(state(Some("127.0.0.1"))), policy()).await;
+    broker_session::register_agent_policy(&broker, Some(state(Some("127.0.0.1"))), policy()).await;
     let body = client
         .post(&url)
         .send()

@@ -47,6 +47,7 @@ async fn dashboard_serves_fleet_state_to_loopback_only() {
             isolation: "microvm".into(),
             cgroup_path: None,
             container_ip: None,
+            ..Default::default()
         })
         .unwrap();
     let usage = UsageStore::new().unwrap();

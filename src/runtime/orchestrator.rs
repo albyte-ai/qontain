@@ -1,26 +1,71 @@
-use crate::network::broker::{AgentPolicy, EgressBroker};
-use crate::runtime::budget_monitor::BudgetMonitor;
-use crate::runtime::container::{ContainerRuntime, Runtime, StartConfig};
-use crate::runtime::healthcheck;
+use crate::network::broker::{AgentPolicy, ReplayCache};
+use crate::runtime::broker_session::{self, BrokerSession};
+use crate::runtime::budget_monitor::{self, BudgetMonitor, MonitoredAgent};
+use crate::runtime::signals::StopSignals;
+use crate::runtime::{ContainerRuntime, Runtime, RuntimeControl, StartConfig, healthcheck};
 use crate::spec::agent::{IsolationType, ResourceLimits, RuntimeConfig};
 use crate::spec::compose::AgentService;
 use crate::spec::{AgentSpec, ComposeSpec};
 use crate::state::usage::UsageStore;
 use anyhow::Result;
 use std::collections::HashSet;
+use std::future::Future;
+use std::sync::Arc;
 
-/// How long to wait for a depended-upon agent's port to accept connections
-/// when it declares no explicit healthcheck.
-const DEFAULT_READY_TIMEOUT_SECS: u64 = 30;
+/// Grace period per agent on teardown. Teardown is serial, so with a
+/// longer one several agents ignoring SIGTERM could outlast the
+/// supervisor's shutdown watchdog and leave a network behind.
+const STOP_GRACE_SECS: u64 = 3;
 
 pub struct Orchestrator {
-    runtime: ContainerRuntime,
+    runtime: Arc<dyn Runtime>,
+    /// No broker, no readiness gating, no budget reset: for the mock
+    /// runtime and for tests that drive a fake one.
+    offline: bool,
+}
+
+/// What a launched run holds until it is torn down.
+pub struct Launched {
+    session: Option<BrokerSession>,
+    monitor: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Launched {
+    pub fn broker_port(&self) -> Option<u16> {
+        self.session.as_ref().map(BrokerSession::port)
+    }
+}
+
+impl Drop for Launched {
+    fn drop(&mut self) {
+        if let Some(monitor) = self.monitor.take() {
+            monitor.abort();
+        }
+    }
+}
+
+/// Agents started so far by a launch, so a failed or interrupted one can
+/// be rolled back.
+#[derive(Default)]
+struct Progress {
+    started: Vec<String>,
+    in_flight: Option<String>,
 }
 
 impl Orchestrator {
     pub async fn new() -> Result<Self> {
-        let runtime = ContainerRuntime::new().await?;
-        Ok(Self { runtime })
+        Ok(Self {
+            runtime: Arc::new(ContainerRuntime::new().await?),
+            offline: crate::runtime::testing::mock_mode(),
+        })
+    }
+
+    /// Drive `runtime` without a broker, readiness checks or budget resets.
+    pub fn with_runtime(runtime: Arc<dyn Runtime>) -> Self {
+        Self {
+            runtime,
+            offline: true,
+        }
     }
 
     /// Build the AgentSpec for a compose service. An `image:` naming a
@@ -97,15 +142,7 @@ impl Orchestrator {
     }
 
     pub async fn up(&self, compose: &ComposeSpec, detach: bool) -> Result<()> {
-        self.launch(compose, None).await?;
-
-        if !detach {
-            println!("\nAll agents running. Press Ctrl+C to stop.");
-            wait_for_stop_signal().await?;
-            self.down(compose).await?;
-        }
-
-        Ok(())
+        self.run_until_stopped(compose, None, detach).await
     }
 
     /// Re-run a topology against the recorded responses of a prior run.
@@ -113,20 +150,29 @@ impl Orchestrator {
     /// contents in original order.
     pub async fn replay(&self, compose: &ComposeSpec, run_id: &str, detach: bool) -> Result<()> {
         let events = crate::state::events::EventLog::read(run_id)?;
-        let cache = crate::network::broker::ReplayCache::from_events(&events);
+        let cache = ReplayCache::from_events(&events);
         println!(
             "  Replaying run {} ({} recorded events)",
             run_id,
             events.len()
         );
-        self.launch(compose, Some(cache)).await?;
+        self.run_until_stopped(compose, Some(cache), detach).await
+    }
 
+    async fn run_until_stopped(
+        &self,
+        compose: &ComposeSpec,
+        replay: Option<ReplayCache>,
+        detach: bool,
+    ) -> Result<()> {
+        let mut signals = StopSignals::register()?;
+        let launched = self.launch_until(compose, replay, signals.recv()).await?;
         if !detach {
             println!("\nAll agents running. Press Ctrl+C to stop.");
-            wait_for_stop_signal().await?;
+            signals.recv().await;
             self.down(compose).await?;
         }
-
+        drop(launched);
         Ok(())
     }
 
@@ -140,48 +186,50 @@ impl Orchestrator {
         compose_file: &str,
         replay_run: Option<&str>,
     ) -> Result<()> {
+        let mut signals = StopSignals::register()?;
         let replay = match replay_run {
             Some(run_id) => {
                 let events = crate::state::events::EventLog::read(run_id)?;
-                Some(crate::network::broker::ReplayCache::from_events(&events))
+                Some(ReplayCache::from_events(&events))
             }
             None => None,
         };
+        let launched = self.launch_until(compose, replay, signals.recv()).await?;
 
-        let broker_port = self.launch(compose, replay).await?;
-
-        crate::state::supervisor::write(&crate::state::supervisor::SupervisorState {
+        let written = crate::state::supervisor::write(&crate::state::supervisor::SupervisorState {
             pid: std::process::id(),
-            broker_port,
+            broker_port: launched.broker_port(),
             compose_file: compose_file.to_string(),
-            started_at: now_secs(),
+            started_at: crate::runtime::now_secs(),
             state_file: None,
-        })?;
+        });
+        if let Err(e) = written {
+            let _ = self.down(compose).await;
+            return Err(e);
+        }
         println!("Supervisor running (pid {})", std::process::id());
 
-        // Stay alive until all agents exit or we're told to stop.
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
-                    if !self.any_agent_alive(compose).await? {
-                        println!("All agents have exited; supervisor exiting");
-                        break;
+                    match self.any_agent_alive(compose).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            println!("All agents have exited; supervisor exiting");
+                            break;
+                        }
+                        Err(e) => tracing::warn!(error = %e, "Cannot check agents; still supervising"),
                     }
                 }
-                _ = sigterm.recv() => {
-                    println!("SIGTERM received; stopping agents");
-                    break;
-                }
-                _ = tokio::signal::ctrl_c() => {
-                    println!("Interrupted; stopping agents");
+                signal = signals.recv() => {
+                    println!("{signal} received; stopping agents");
                     break;
                 }
             }
         }
 
         let _ = self.down(compose).await;
+        drop(launched);
         let _ = crate::state::supervisor::remove(std::path::Path::new(compose_file));
         Ok(())
     }
@@ -195,15 +243,51 @@ impl Orchestrator {
         Ok(false)
     }
 
+    /// Launch, unless `stop` resolves first. Either way a launch that does
+    /// not complete stops every agent it started, newest first.
+    pub async fn launch_until(
+        &self,
+        compose: &ComposeSpec,
+        replay: Option<ReplayCache>,
+        stop: impl Future<Output = &'static str>,
+    ) -> Result<Launched> {
+        let mut progress = Progress::default();
+        let result = tokio::select! {
+            result = self.launch(compose, replay, &mut progress) => result,
+            signal = stop => Err(anyhow::anyhow!("{signal} received during startup")),
+        };
+        match result {
+            Ok(launched) => Ok(launched),
+            Err(e) => {
+                self.roll_back(progress).await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn roll_back(&self, progress: Progress) {
+        if let Some(name) = &progress.in_flight {
+            println!("  Stopping {name} ...");
+            let _ = self.runtime.stop_agent(name, true, 0).await;
+        }
+        for id in progress.started.iter().rev() {
+            println!("  Stopping {id} ...");
+            if let Err(e) = self.runtime.stop_agent(id, false, STOP_GRACE_SECS).await {
+                tracing::warn!(agent = %id, error = %e, "Rollback could not stop agent");
+            }
+        }
+    }
+
     /// Start the broker, all agents (in dependency order with readiness
-    /// gating), and the budget monitor. Returns the broker port, if started.
+    /// gating), and the budget monitor.
     async fn launch(
         &self,
         compose: &ComposeSpec,
-        replay: Option<crate::network::broker::ReplayCache>,
-    ) -> Result<Option<u16>> {
+        replay: Option<ReplayCache>,
+        progress: &mut Progress,
+    ) -> Result<Launched> {
         let order = compose.startup_order()?;
-        let mock = mock_mode();
+        broker_session::wire_targets(compose)?;
 
         // Agents that at least one other agent depends on. These must be
         // ready (not merely started) before their dependents launch.
@@ -213,28 +297,21 @@ impl Orchestrator {
             .flat_map(|s| s.depends_on.iter().map(String::as_str))
             .collect();
 
-        // --- Egress broker: the semantic gateway every agent's outbound
-        // LLM/API traffic transits. Lives in this process — the foreground
-        // run or the detached supervisor.
         // Budgets are per run: a live run starts every agent from zero.
         // Replay spends nothing, so it leaves recorded usage alone.
-        if !mock && replay.is_none() {
+        if !self.offline && replay.is_none() {
             Self::reset_run_budgets(&UsageStore::new()?, &order)?;
         }
-
-        let broker = if !mock {
-            Some(Self::start_broker(compose, replay).await?)
-        } else {
+        let session = if self.offline {
             None
+        } else {
+            Some(BrokerSession::start(compose, replay).await?)
         };
 
-        // (agent_id for state lookup/signaling, agent_name for usage lookup,
-        // budget, started_at). id and name differ (id is the container id).
-        let mut budgets: Vec<(String, String, crate::spec::Budget, u64)> = Vec::new();
-
+        let mut monitored = Vec::new();
         for agent_name in &order {
             let service = &compose.agents[agent_name];
-            println!("  Starting {} ...", agent_name);
+            println!("  Starting {agent_name} ...");
 
             let spec = Self::build_agent_spec(agent_name, service)?;
             let config = StartConfig {
@@ -243,33 +320,32 @@ impl Orchestrator {
                 env: service
                     .env
                     .iter()
-                    .map(|(k, v)| format!("{}={}", k, v))
+                    .map(|(k, v)| format!("{k}={v}"))
                     .collect(),
                 network: service.networks.first().cloned(),
-                detach: true,
-                broker_port: broker.as_ref().map(|(_, port)| *port),
-                broker: broker
-                    .as_ref()
-                    .map(|(b, _)| crate::runtime::container::BrokerHandle(b.clone())),
+                broker: session.as_ref().map(BrokerSession::handle),
             };
 
-            if let Some((broker, _)) = &broker {
-                Self::prepare_agent_broker(broker, agent_name, &spec).await?;
+            if let Some(session) = &session {
+                session.expect_agent();
             }
-
-            let agent_id = match self.runtime.start_agent(&spec, &config).await {
+            progress.in_flight = Some(agent_name.clone());
+            let started = self.runtime.start_agent(&spec, &config).await;
+            progress.in_flight = None;
+            let agent_id = match started {
                 Ok(id) => id,
                 Err(e) => {
-                    if let Some((broker, _)) = &broker {
-                        broker.registration_done();
+                    if let Some(session) = &session {
+                        session.broker().registration_done();
                     }
-                    return Err(e);
+                    return Err(e.context(format!("cannot start agent {agent_name}")));
                 }
             };
+            progress.started.push(agent_id.clone());
 
-            if let Some((broker, _)) = &broker {
-                Self::register_agent_policy(
-                    broker,
+            if let Some(session) = &session {
+                broker_session::register_agent_policy(
+                    session.broker(),
                     self.runtime.agent_state(&agent_id).ok().flatten(),
                     AgentPolicy {
                         agent_name: agent_name.clone(),
@@ -282,14 +358,17 @@ impl Orchestrator {
                 .await;
             }
 
-            // Readiness gate: dependents must not start until this agent is
-            // actually ready, not merely forked.
-            if !mock {
-                Self::wait_ready(agent_name, service, &depended_upon).await?;
+            if !self.offline {
+                healthcheck::wait_ready(agent_name, service, &depended_upon).await?;
             }
 
             if let Some(budget) = &spec.budget {
-                budgets.push((agent_id, agent_name.clone(), budget.clone(), now_secs()));
+                monitored.push(MonitoredAgent {
+                    id: agent_id,
+                    name: agent_name.clone(),
+                    budget: budget.clone(),
+                    started_at: crate::runtime::now_secs(),
+                });
             }
 
             tracing::info!(
@@ -298,85 +377,33 @@ impl Orchestrator {
                 service.ports,
                 service.depends_on
             );
-
-            println!("  {} started", agent_name);
+            println!("  {agent_name} started");
         }
 
-        if !budgets.is_empty() {
-            Self::spawn_budget_monitor(budgets)?;
+        let monitor = if monitored.is_empty() {
+            None
+        } else {
+            let monitor = BudgetMonitor::new(
+                Arc::new(RuntimeControl(self.runtime.clone())),
+                UsageStore::new()?,
+                BUDGET_CHECK_INTERVAL,
+            );
             println!("  Budget monitor running");
-        }
-
-        Ok(broker.map(|(_, port)| port))
-    }
-
-    /// A vsock-only microVM reaches the broker on its own Unix socket, which
-    /// must exist before the agent's first request.
-    ///
-    /// Also tells the broker a registration is coming, so the agent's first
-    /// requests wait for `register_agent_policy` instead of being refused.
-    pub async fn prepare_agent_broker(
-        _broker: &std::sync::Arc<EgressBroker>,
-        _agent_name: &str,
-        _spec: &AgentSpec,
-    ) -> Result<()> {
-        _broker.expect_registration();
-        #[cfg(krun_any)]
-        if _spec.runtime.isolation == IsolationType::MicroVM
-            && crate::runtime::microvm::uses_vsock_network()
-        {
-            let listener = _broker
-                .bind_unix(
-                    &crate::runtime::microvm::broker_socket(_agent_name),
-                    crate::runtime::microvm::attribution_addr(_agent_name),
-                )
-                .await?;
-            tokio::spawn(async move {
-                if let Err(e) = listener.serve().await {
-                    tracing::error!(error = %e, "Egress broker unix listener exited");
-                }
-            });
-        }
-        Ok(())
-    }
-
-    /// Register an agent's egress policy, keyed by its sandbox address so the
-    /// broker can attribute every request to it.
-    pub async fn register_agent_policy(
-        broker: &EgressBroker,
-        agent_state: Option<crate::state::AgentState>,
-        mut policy: AgentPolicy,
-    ) {
-        if let Some(ip) = agent_state.and_then(|s| s.container_ip) {
-            policy.source_ips = vec![ip];
-            broker.register(policy).await;
-        }
-        broker.registration_done();
-    }
-
-    /// The broker for a single `qontain run` agent: a flight recorder and
-    /// no wires.
-    pub async fn start_run_broker() -> Result<(std::sync::Arc<EgressBroker>, u16)> {
-        let compose = ComposeSpec {
-            version: "1".into(),
-            agents: Default::default(),
-            networks: Default::default(),
-            wires: Vec::new(),
+            Some(budget_monitor::spawn(monitor, monitored))
         };
-        Self::start_broker(&compose, None).await
+        Ok(Launched { session, monitor })
     }
 
-    /// Enforce budgets for the given agents in the background.
-    pub fn spawn_budget_monitor(
-        budgets: Vec<(String, String, crate::spec::Budget, u64)>,
-    ) -> Result<()> {
-        let monitor = BudgetMonitor::new(crate::state::StateStore::new()?)?;
-        tokio::spawn(async move { monitor.run(budgets).await });
+    /// Enforce budgets for agents started outside a compose run (`qontain
+    /// run`), through a runtime over the default state store.
+    pub async fn spawn_budget_monitor(agents: Vec<MonitoredAgent>) -> Result<()> {
+        let monitor = BudgetMonitor::new(
+            budget_monitor::default_control().await?,
+            UsageStore::new()?,
+            BUDGET_CHECK_INTERVAL,
+        );
+        budget_monitor::spawn(monitor, agents);
         Ok(())
-    }
-
-    pub fn now_secs() -> u64 {
-        now_secs()
     }
 
     /// Clear the recorded usage of each agent so a new run starts its
@@ -388,115 +415,14 @@ impl Orchestrator {
         Ok(())
     }
 
-    /// Start the egress broker for a compose run: attach a flight recorder,
-    /// optionally enable replay, declare the compose wires, bind, and serve.
-    /// Returns the broker handle and its bound port.
-    pub async fn start_broker(
-        compose: &ComposeSpec,
-        replay: Option<crate::network::broker::ReplayCache>,
-    ) -> Result<(std::sync::Arc<EgressBroker>, u16)> {
-        let broker = std::sync::Arc::new(
-            EgressBroker::new(UsageStore::new()?)
-                .with_control_token(std::env::var("QONTAIN_CONTROL_TOKEN").ok()),
-        );
-
-        // Flight recorder: one event log per run.
-        let run_id = format!("run-{}", &uuid::Uuid::new_v4().to_string()[..8]);
-        let log = std::sync::Arc::new(crate::state::events::EventLog::create(&run_id)?);
-        broker.attach_event_log(log).await;
-        println!("  Flight recorder: {}", run_id);
-
-        if let Some(cache) = replay {
-            broker.enable_replay(cache).await;
-            println!("  REPLAY MODE: serving recorded responses, no live egress");
-        }
-
-        // Declared wires become the only allowed agent-to-agent routes.
-        for wire in &compose.wires {
-            let (from_agent, channel) = wire.source_parts()?;
-            let to_addr = compose.agents[&wire.to]
-                .ports
-                .first()
-                .and_then(|p| p.split(':').next())
-                .map(|host_port| format!("127.0.0.1:{}", host_port))
-                .unwrap_or_else(|| "127.0.0.1:8080".to_string());
-            broker
-                .add_wire(crate::network::broker::Wire {
-                    from_agent: from_agent.to_string(),
-                    channel: channel.to_string(),
-                    to_agent: wire.to.clone(),
-                    to_addr,
-                    schema: wire.schema.clone(),
-                })
-                .await;
-        }
-
-        // Loopback, plus the addresses agents' traffic arrives at: the
-        // native sandboxes' broker address and the docker bridge. Never a
-        // wildcard unless QONTAIN_BROKER_BIND asks for one.
-        let bind_ip = broker_bind_ip();
-        let (addr, bound) = broker.bind(std::net::SocketAddr::new(bind_ip, 0)).await?;
-        let port = addr.port();
-        let mut listeners = vec![bound];
-        if !bind_ip.is_unspecified() {
-            for ip in agent_facing_broker_ips() {
-                match broker.bind(std::net::SocketAddr::new(ip, port)).await {
-                    Ok((_, bound)) => listeners.push(bound),
-                    Err(e) => {
-                        tracing::warn!(%ip, error = %e, "Broker not reachable from agents on this address")
-                    }
-                }
-            }
-        }
-        for listener in listeners {
-            tokio::spawn(async move {
-                if let Err(e) = listener.serve().await {
-                    tracing::error!(error = %e, "Egress broker listener exited");
-                }
-            });
-        }
-        println!("  Egress broker on :{port}");
-        Ok((broker, port))
-    }
-
-    /// Block until an agent is ready to serve its dependents.
-    ///
-    /// - With an explicit healthcheck: poll the endpoint until healthy or
-    ///   `start_period_secs` elapses (start fails on timeout).
-    /// - Without one, if any agent depends on this one and it declares
-    ///   ports: wait for the first host port to accept TCP connections.
-    pub async fn wait_ready(
-        name: &str,
-        service: &AgentService,
-        depended_upon: &HashSet<&str>,
-    ) -> Result<()> {
-        if let Some(hc) = &service.healthcheck {
-            println!("  Waiting for {} to become healthy ...", name);
-            let endpoint = health_url(&hc.endpoint, first_host_port(service))?;
-            healthcheck::wait_for_healthy(&endpoint, hc.start_period_secs, hc.interval_secs)
-                .await?;
-        } else if depended_upon.contains(name)
-            && let Some(port) = first_host_port(service)
-        {
-            println!(
-                "  Waiting for {} to accept connections on :{} ...",
-                name, port
-            );
-            healthcheck::wait_for_port("127.0.0.1", port, DEFAULT_READY_TIMEOUT_SECS).await?;
-        }
-        Ok(())
-    }
-
     pub async fn down(&self, compose: &ComposeSpec) -> Result<()> {
-        // Use a short per-agent docker stop grace period. Serial teardown
-        // with the old 10s grace multiplied by the agent count (3 × 10s =
-        // 30s) was long enough to trip the supervisor's own shutdown
-        // watchdog and leave a network orphaned. 3s keeps total teardown
-        // bounded (agents that ignore SIGTERM are SIGKILLed after 3s each).
         let order = compose.startup_order()?;
         for agent_name in order.iter().rev() {
-            println!("  Stopping {} ...", agent_name);
-            let _ = self.runtime.stop_agent(agent_name, false, 3).await;
+            println!("  Stopping {agent_name} ...");
+            let _ = self
+                .runtime
+                .stop_agent(agent_name, false, STOP_GRACE_SECS)
+                .await;
             tracing::info!(agent = %agent_name, "Agent stopped");
         }
         Ok(())
@@ -525,80 +451,4 @@ impl Orchestrator {
     }
 }
 
-fn broker_bind_ip() -> std::net::IpAddr {
-    std::env::var("QONTAIN_BROKER_BIND")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
-}
-
-/// Where agents reach the broker: the native sandboxes' broker address
-/// (created on first use) and docker0.
-fn agent_facing_broker_ips() -> Vec<std::net::IpAddr> {
-    let mut ips = Vec::new();
-    #[cfg(native_sandbox)]
-    match qontain_native::network::ensure_broker_address() {
-        Ok(ip) => ips.push(std::net::IpAddr::V4(ip)),
-        Err(e) => tracing::warn!(error = %e, "Native agents cannot reach the broker"),
-    }
-    ips.extend(docker_bridge_ip());
-    ips
-}
-
-/// IPv4 address of `docker0`, which `host.docker.internal` resolves to.
-fn docker_bridge_ip() -> Option<std::net::IpAddr> {
-    let output = std::process::Command::new("ip")
-        .args(["-4", "-o", "addr", "show", "docker0"])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    let cidr = text
-        .split_whitespace()
-        .skip_while(|t| *t != "inet")
-        .nth(1)?;
-    cidr.split('/').next()?.parse().ok()
-}
-
-/// Ctrl+C or SIGTERM: either way the agents' sandboxes must be torn down.
-async fn wait_for_stop_signal() -> Result<()> {
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    tokio::select! {
-        result = tokio::signal::ctrl_c() => result?,
-        _ = sigterm.recv() => {}
-    }
-    Ok(())
-}
-
-fn mock_mode() -> bool {
-    std::env::var("QONTAIN_MOCK_RUNTIME").is_ok_and(|v| v == "1")
-}
-
-fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
-/// First declared host port of a service, if any.
-fn first_host_port(service: &AgentService) -> Option<u16> {
-    service
-        .ports
-        .first()
-        .and_then(|p| p.split(':').next())
-        .and_then(|h| h.parse::<u16>().ok())
-}
-
-/// A healthcheck endpoint may be a full URL or a path on the agent's first
-/// published port, which is where the host reaches it.
-pub fn health_url(endpoint: &str, host_port: Option<u16>) -> Result<String> {
-    if !endpoint.starts_with('/') {
-        return Ok(endpoint.to_string());
-    }
-    let port = host_port.ok_or_else(|| {
-        anyhow::anyhow!(
-            "healthcheck endpoint {endpoint} is a path, but the agent publishes no port"
-        )
-    })?;
-    Ok(format!("http://127.0.0.1:{port}{endpoint}"))
-}
+const BUDGET_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);

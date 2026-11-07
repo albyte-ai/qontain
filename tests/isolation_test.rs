@@ -74,7 +74,8 @@ entrypoint: agent.py
 
     match backend {
         IsolationBackend::Container(c) => {
-            assert_eq!(c.runtime, "runc");
+            assert_eq!(c.memory_mb, 512);
+            assert_eq!(c.cpus, 1.0);
         }
         _ => panic!("Expected Container backend"),
     }
@@ -97,12 +98,7 @@ entrypoint: agent.py
     let spec: AgentSpec = serde_yaml::from_str(yaml).unwrap();
     let backend = IsolationBackend::from_spec(&spec).unwrap();
 
-    match backend {
-        IsolationBackend::Wasm(w) => {
-            assert_eq!(w.engine, "wasmtime");
-        }
-        _ => panic!("Expected Wasm backend"),
-    }
+    assert!(matches!(backend, IsolationBackend::Wasm));
 }
 
 #[test]
@@ -152,13 +148,21 @@ entrypoint: agent.py
 }
 
 #[test]
-fn parse_memory_zero_megabytes() {
-    assert_eq!(parse_memory("0m").unwrap(), 0);
+fn parse_memory_rejects_zero() {
+    for zero in ["0", "0m", "0g", "0G"] {
+        let err = parse_memory(zero).unwrap_err().to_string();
+        assert!(err.contains("greater than zero"), "{zero}: {err}");
+    }
 }
 
 #[test]
-fn parse_memory_zero_gigabytes() {
-    assert_eq!(parse_memory("0g").unwrap(), 0);
+fn parse_memory_rejects_overflow_instead_of_wrapping() {
+    // 4194304g * 1024 = 2^32 MiB: wrapped to 0 in u32 arithmetic.
+    for huge in ["4194304g", "4294967296m", "18446744073709551615g"] {
+        let err = parse_memory(huge).unwrap_err().to_string();
+        assert!(err.contains("too large"), "{huge}: {err}");
+    }
+    assert_eq!(parse_memory("4194303g").unwrap(), 4_294_966_272);
 }
 
 #[test]

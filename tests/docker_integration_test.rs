@@ -137,6 +137,7 @@ async fn stop_agent_force_reaps_docker_container_and_network() {
             isolation: "docker".into(),
             cgroup_path: None,
             container_ip: None,
+            ..Default::default()
         })
         .unwrap();
 

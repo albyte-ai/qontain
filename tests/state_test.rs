@@ -17,6 +17,7 @@ fn agent(id: &str, pid: u32) -> AgentState {
         isolation: "native".into(),
         cgroup_path: None,
         container_ip: None,
+        ..Default::default()
     }
 }
 
@@ -35,6 +36,7 @@ fn state_store_register_and_list() {
         isolation: "native".into(),
         cgroup_path: Some("/sys/fs/cgroup/qontain/test-agent".into()),
         container_ip: Some("10.200.1.2".into()),
+        ..Default::default()
     };
 
     store.register_agent(agent).unwrap();
@@ -60,6 +62,7 @@ fn state_store_get_by_id() {
             isolation: "native".into(),
             cgroup_path: None,
             container_ip: None,
+            ..Default::default()
         })
         .unwrap();
 
@@ -86,6 +89,7 @@ fn state_store_get_by_name() {
             isolation: "docker".into(),
             cgroup_path: None,
             container_ip: None,
+            ..Default::default()
         })
         .unwrap();
 
@@ -109,6 +113,7 @@ fn state_store_remove() {
             isolation: "native".into(),
             cgroup_path: None,
             container_ip: None,
+            ..Default::default()
         })
         .unwrap();
 
@@ -153,6 +158,7 @@ fn state_store_multiple_agents() {
                 isolation: "native".into(),
                 cgroup_path: None,
                 container_ip: None,
+                ..Default::default()
             })
             .unwrap();
     }
@@ -176,6 +182,7 @@ fn state_store_cleanup_removes_dead_pids() {
             isolation: "native".into(),
             cgroup_path: None,
             container_ip: None,
+            ..Default::default()
         })
         .unwrap();
 
@@ -190,6 +197,7 @@ fn state_store_cleanup_removes_dead_pids() {
             isolation: "native".into(),
             cgroup_path: None,
             container_ip: None,
+            ..Default::default()
         })
         .unwrap();
 

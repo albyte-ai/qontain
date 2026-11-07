@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use store::JsonFileStore;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AgentState {
     pub id: String,
     pub name: String,
@@ -21,6 +21,18 @@ pub struct AgentState {
     pub isolation: String,
     pub cgroup_path: Option<String>,
     pub container_ip: Option<String>,
+    /// Start time of `pid` in clock ticks since boot (/proc/<pid>/stat field
+    /// 22), so a recycled pid is never mistaken for the agent and signalled.
+    /// None in records written before it existed.
+    #[serde(default)]
+    pub pid_start_time: Option<u64>,
+    /// The budget the agent was started with, for `inspect`.
+    #[serde(default)]
+    pub budget: Option<crate::spec::Budget>,
+    /// Per-start identifier tagging host resources the runtime creates for
+    /// the agent (host firewall rules), so cleanup only touches its own.
+    #[serde(default)]
+    pub instance_id: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
