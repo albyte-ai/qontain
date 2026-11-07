@@ -606,3 +606,53 @@ fn events_times_are_relative_to_the_first_event() {
     assert!(stdout.contains("0.000s"), "{stdout}");
     assert!(stdout.contains("1.500s"), "{stdout}");
 }
+
+/// A supervisor that can no longer read qontain's state (its ~/.qontain is
+/// gone) gives up and exits instead of supervising nothing forever.
+#[test]
+fn a_supervisor_whose_state_vanished_exits() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("qontain-compose.yaml"),
+        "agents:\n  solo:\n    image: solo:latest\n",
+    )
+    .unwrap();
+    let output = qontain_bin()
+        .env("HOME", home.path())
+        .env("QONTAIN_MOCK_RUNTIME", "1")
+        .env("QONTAIN_FORCE_SUPERVISOR", "1")
+        .args(["compose", "up", "-d"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(output.status.success(), "{stdout}");
+    let pid: i32 = stdout
+        .split("(pid ")
+        .nth(1)
+        .and_then(|rest| rest.split(',').next())
+        .and_then(|p| p.parse().ok())
+        .unwrap_or_else(|| panic!("no supervisor pid in {stdout}"));
+    std::fs::remove_dir_all(home.path().join(".qontain")).unwrap();
+    std::fs::set_permissions(
+        home.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o500),
+    )
+    .unwrap();
+
+    let alive = || unsafe { libc::kill(pid, 0) } == 0;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while alive() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    std::fs::set_permissions(
+        home.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    if alive() {
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        panic!("supervisor {pid} kept running without its state");
+    }
+}
