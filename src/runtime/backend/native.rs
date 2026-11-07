@@ -33,10 +33,11 @@ pub(crate) async fn start(
     };
 
     let image_store = qontain_oci::ImageStore::new(&paths.images())?;
-    let rootfs = image_store.pull(&spec.runtime.base).await?;
+    let pulled = crate::runtime::image::pull_base(&image_store, &spec.runtime.base).await?;
+    let rootfs = pulled.rootfs;
     let broker_url = format!("http://{}", qontain_native::BROKER_VIRTUAL_IP);
     let env = agent_env::with_image_env(
-        qontain_oci::ImageStore::image_env(&rootfs),
+        pulled.env,
         agent_env::agent_env(
             &config.env,
             &spec.env,

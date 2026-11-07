@@ -19,7 +19,7 @@ impl ImageBuilder {
 
         let store_path = crate::runtime::paths::dirs_for_store()?;
         let image_store = qontain_oci::ImageStore::new(&store_path)?;
-        let rootfs_path = image_store.pull(&spec.runtime.base).await?;
+        let rootfs_path = pull_base(&image_store, &spec.runtime.base).await?.rootfs;
 
         let image_id = uuid::Uuid::new_v4().to_string();
 
@@ -32,6 +32,19 @@ impl ImageBuilder {
 
         Ok(image_id)
     }
+}
+
+/// Pull an agent's base image, saying so on stderr when the registry was
+/// unreachable and the cached copy is used instead.
+pub async fn pull_base(
+    store: &qontain_oci::ImageStore,
+    image: &str,
+) -> Result<qontain_oci::PulledImage> {
+    let pulled = store.pull_image(image).await?;
+    if let qontain_oci::PullOutcome::CachedFallback { reason } = &pulled.outcome {
+        eprintln!("warning: {reason}; using the cached {image}");
+    }
+    Ok(pulled)
 }
 
 /// The local agent image store, `~/.qontain/agent-images`.
