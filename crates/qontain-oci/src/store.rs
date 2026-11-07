@@ -32,14 +32,41 @@ impl ImageStore {
             "Pulling image"
         );
 
-        let token = registry::get_auth_token(&image).await?;
-        let manifest = registry::get_manifest(&image, &token).await?;
+        let resolved = async {
+            let token = registry::get_auth_token(&image).await?;
+            let manifest = registry::get_manifest(&image, &token).await?;
+            anyhow::Ok((token, manifest))
+        }
+        .await;
+        let (token, manifest) = match resolved {
+            Ok(found) => found,
+            Err(e) => {
+                // Rate limits and lost connectivity should not stop an agent
+                // whose image is already here.
+                if let Some(cached) = self.cached_rootfs(image_str) {
+                    tracing::warn!(image = %image_str, error = %e, "Registry unavailable; using the cached image");
+                    eprintln!("warning: {e:#}; using the cached {image_str}");
+                    return Ok(cached);
+                }
+                return Err(e);
+            }
+        };
 
         let rootfs_id = self.rootfs_id(&manifest);
         let rootfs_path = self.base_dir.join("rootfs").join(&rootfs_id);
 
+        let env_path = env_file(&rootfs_path);
+        if !env_path.exists() {
+            let config = self
+                .get_or_download_layer(&image, &token, &manifest.config.digest)
+                .await?;
+            fs::create_dir_all(self.base_dir.join("rootfs"))?;
+            fs::write(&env_path, serde_json::to_vec(&config_env(&config))?)?;
+        }
+
         if rootfs_path.exists() {
             tracing::info!(id = %rootfs_id, "Image already cached");
+            self.remember(image_str, &rootfs_id)?;
             return Ok(rootfs_path);
         }
 
@@ -66,7 +93,50 @@ impl ImageStore {
             "Image pulled successfully"
         );
 
+        self.remember(image_str, &rootfs_id)?;
         Ok(rootfs_path)
+    }
+
+    fn ref_file(&self, image_str: &str) -> PathBuf {
+        let name: String = image_str
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        self.base_dir.join("refs").join(name)
+    }
+
+    /// Record which rootfs an image reference last resolved to.
+    fn remember(&self, image_str: &str, rootfs_id: &str) -> Result<()> {
+        let path = self.ref_file(image_str);
+        fs::create_dir_all(path.parent().expect("refs dir"))?;
+        fs::write(path, rootfs_id)?;
+        Ok(())
+    }
+
+    /// The rootfs an image reference last resolved to, if it is still here.
+    pub fn cached_rootfs(&self, image_str: &str) -> Option<PathBuf> {
+        let id = fs::read_to_string(self.ref_file(image_str)).ok()?;
+        let id = id.trim();
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        let path = self.base_dir.join("rootfs").join(id);
+        path.is_dir().then_some(path)
+    }
+
+    /// The image's configured environment (`PATH` and the like) for a
+    /// rootfs returned by `pull`.
+    pub fn image_env(rootfs: &Path) -> Vec<String> {
+        fs::read(env_file(rootfs))
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .unwrap_or_default()
     }
 
     pub fn get_rootfs(&self, image_str: &str) -> Option<PathBuf> {
@@ -149,9 +219,65 @@ impl ImageStore {
     }
 }
 
+fn env_file(rootfs: &Path) -> PathBuf {
+    rootfs.with_extension("env.json")
+}
+
+/// `config.Env` of an OCI image config blob.
+fn config_env(config: &[u8]) -> Vec<String> {
+    serde_json::from_slice::<serde_json::Value>(config)
+        .ok()
+        .and_then(|v| v.get("config")?.get("Env")?.as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|e| e.as_str().map(String::from))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_remembered_reference_resolves_to_its_cached_rootfs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ImageStore::new(dir.path()).unwrap();
+        assert!(store.cached_rootfs("alpine:3.22").is_none());
+        store.remember("alpine:3.22", "0123abcd").unwrap();
+        assert!(
+            store.cached_rootfs("alpine:3.22").is_none(),
+            "rootfs not extracted yet"
+        );
+        std::fs::create_dir_all(dir.path().join("rootfs/0123abcd")).unwrap();
+        assert_eq!(
+            store.cached_rootfs("alpine:3.22").unwrap(),
+            dir.path().join("rootfs/0123abcd")
+        );
+        assert!(store.cached_rootfs("alpine:3.21").is_none());
+        store.remember("evil", "../../etc").unwrap();
+        assert!(store.cached_rootfs("evil").is_none());
+    }
+
+    #[test]
+    fn image_env_comes_from_the_config_blob() {
+        let config = br#"{"config":{"Env":["PATH=/usr/local/bin:/usr/bin","LANG=C.UTF-8"]}}"#;
+        assert_eq!(
+            config_env(config),
+            ["PATH=/usr/local/bin:/usr/bin", "LANG=C.UTF-8"]
+        );
+        assert!(config_env(b"{}").is_empty());
+        assert!(config_env(b"not json").is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        let rootfs = dir.path().join("abc123");
+        assert!(ImageStore::image_env(&rootfs).is_empty());
+        std::fs::write(
+            env_file(&rootfs),
+            serde_json::to_vec(&config_env(config)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ImageStore::image_env(&rootfs).len(), 2);
+    }
 
     #[test]
     fn store_creates_directories() {
