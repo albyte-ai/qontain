@@ -5,8 +5,9 @@ clustered control plane. Read this before deploying it as anything more.
 
 **State is node-local.** All runtime state lives under `~/.qontain` on the
 host running qontain. The directory is created private to the user (0700);
-qontain refuses to start when `HOME` is unset rather than falling back to a
-shared directory such as `/tmp`.
+when `HOME` is unset (root under systemd, cron or SSM) qontain uses the
+user's home directory from the password database, and refuses to start if
+there is none rather than falling back to a shared directory such as `/tmp`.
 
 | Path | Contents | Written by |
 |------|----------|------------|
