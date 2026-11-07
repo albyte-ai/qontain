@@ -177,6 +177,31 @@ for pair in "pub-vm microvm" "pub-native container"; do
   for _ in $(seq 20); do pgrep -f "run $1 --name $1" > /dev/null || break; sleep 1; done
 done
 
+# A holder process killed outright leaves its iptables rules behind. The
+# next agent given that subnet must still reach its own broker.
+qontainfile crash container '[]'
+sed -i "s|entrypoint: /probe/probe.sh|entrypoint: /probe/trap.sh|" "$work/crash.yaml"
+"$qontain" run -d --file "$work/crash.yaml" --name crash crash > "$work/crash.start" 2>&1 || true
+log=$(sed -n 's/.*log \(.*\))$/\1/p' "$work/crash.start")
+for _ in $(seq 30); do grep -q trap-ready "$log" 2>/dev/null && break; sleep 1; done
+pkill -KILL -f "run crash --name crash" || true
+for _ in $(seq 20); do ip -br link | grep -q '^qv' || break; sleep 1; done
+stale=$(( $(iptables -S | grep -c 10.200. || true) + $(iptables -t nat -S | grep -c 10.200. || true) ))
+cat > "$work/after.sh" <<'EOF'
+#!/bin/sh
+echo "broker_health=$(wget -q -T 5 -O- "$QONTAIN_BROKER/healthz" 2>&1)"
+EOF
+chmod 755 "$work/after.sh"
+qontainfile after container '[]'
+sed -i "s|entrypoint: /probe/probe.sh|entrypoint: /probe/after.sh|" "$work/after.yaml"
+run_agent after
+if [ "$stale" -gt 0 ] && grep -qx "broker_health=ok" "$work/after.out"; then
+  echo "ok   after a crash left $stale rules, the next agent still reaches its broker"
+else
+  echo "FAIL crash recovery: stale=$stale, $(grep broker_health "$work/after.out" || echo 'no broker_health line')"
+  failures=$((failures + 1))
+fi
+
 leftovers=$(( $(ip -br link | grep -c '^qv' || true) \
   + $(iptables -S | grep -c 10.200. || true) \
   + $(iptables -t nat -S | grep -c 10.200. || true) ))

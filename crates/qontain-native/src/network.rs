@@ -93,6 +93,7 @@ impl ContainerNetwork {
         let veth_container = veth_container_name(&config.container_name);
         let subnet_lock = SubnetLock::acquire()?;
         let (host_ip, container_ip, subnet) = Self::allocate_subnet()?;
+        purge_stale_rules(&subnet);
 
         // Create veth pair (both ends start in the host namespace)
         run_cmd(
@@ -195,6 +196,23 @@ impl ContainerNetwork {
 
         // Outbound policy
         if config.deny_all_outbound {
+            // Replies to allowed connections. FORWARD's policy is DROP on
+            // hosts running Docker, which would otherwise drop them.
+            if !config.allowed_outbound.is_empty() {
+                let reply_args = vec![
+                    "-d".into(),
+                    subnet.clone(),
+                    "-m".into(),
+                    "conntrack".into(),
+                    "--ctstate".into(),
+                    "ESTABLISHED,RELATED".into(),
+                    "-j".into(),
+                    "ACCEPT".into(),
+                ];
+                run_iptables_rule("-I", "filter", "FORWARD", &reply_args)?;
+                net.iptables_rules
+                    .push(("filter".into(), "FORWARD".into(), reply_args));
+            }
             // Allow specific destinations first (inserted at top of FORWARD)
             for dest in &config.allowed_outbound {
                 let allow_args = vec![
@@ -422,6 +440,42 @@ fn used_subnet_ids(ip_addr_output: &str) -> HashSet<u8> {
         .collect()
 }
 
+/// A free subnet has no interface, so any iptables rule still naming it was
+/// left by a qontain process that died without cleaning up (SIGKILL, OOM),
+/// and would misroute the next agent given this subnet. Remove them.
+fn purge_stale_rules(subnet: &str) {
+    for table in ["filter", "nat"] {
+        let Ok(output) = Command::new("iptables").args(["-t", table, "-S"]).output() else {
+            continue;
+        };
+        for rule in stale_rules(&String::from_utf8_lossy(&output.stdout), subnet) {
+            let mut args = vec!["-t", table, "-D"];
+            args.extend(rule.iter().map(String::as_str));
+            if run_cmd("iptables", &args).is_ok() {
+                tracing::warn!(table, rule = %rule.join(" "), "Removed a stale rule left by a crashed run");
+            }
+        }
+    }
+}
+
+/// The chain and arguments of each `iptables -S` rule whose source or
+/// destination is `subnet`.
+fn stale_rules(listing: &str, subnet: &str) -> Vec<Vec<String>> {
+    listing
+        .lines()
+        .filter_map(|line| line.strip_prefix("-A "))
+        .map(|rule| {
+            rule.split_whitespace()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        })
+        .filter(|args| {
+            args.windows(2)
+                .any(|w| (w[0] == "-s" || w[0] == "-d") && w[1] == subnet)
+        })
+        .collect()
+}
+
 fn pick_free_subnet_id(used: &HashSet<u8>) -> Option<u8> {
     (1..=254).find(|id| !used.contains(id))
 }
@@ -475,6 +529,21 @@ fn run_iptables_rule<S: AsRef<str>>(
 #[cfg(test)]
 mod veth_name_tests {
     use super::*;
+
+    #[test]
+    fn stale_rules_are_the_ones_sourced_from_the_subnet() {
+        let listing = "-P INPUT ACCEPT\n\
+            -A INPUT -s 10.200.1.0/24 -j REJECT --reject-with icmp-port-unreachable\n\
+            -A INPUT -s 10.200.11.0/24 -j REJECT --reject-with icmp-port-unreachable\n\
+            -A PREROUTING -s 10.200.1.0/24 -d 169.254.169.253/32 -p tcp -j DNAT --to-destination 10.200.0.1:44763\n\
+            -A FORWARD -d 10.200.1.0/24 -j ACCEPT\n";
+        let rules = stale_rules(listing, "10.200.1.0/24");
+        assert_eq!(rules.len(), 3);
+        assert_eq!(rules[0][..3], ["INPUT", "-s", "10.200.1.0/24"]);
+        assert_eq!(rules[1][0], "PREROUTING");
+        assert_eq!(rules[2][..3], ["FORWARD", "-d", "10.200.1.0/24"]);
+        assert!(stale_rules(listing, "10.200.2.0/24").is_empty());
+    }
 
     #[test]
     fn subnet_ids_come_from_assigned_addresses() {
