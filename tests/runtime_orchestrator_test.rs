@@ -179,7 +179,7 @@ agents:
     .unwrap();
 
     let service = &compose.agents["worker"];
-    let spec = Orchestrator::build_agent_spec("worker", service);
+    let spec = Orchestrator::build_agent_spec("worker", service).unwrap();
 
     assert_eq!(spec.name, "worker");
     assert_eq!(spec.runtime.base, "worker:v2");
@@ -207,7 +207,7 @@ agents:
     )
     .unwrap();
 
-    let spec = Orchestrator::build_agent_spec("minimal", &compose.agents["minimal"]);
+    let spec = Orchestrator::build_agent_spec("minimal", &compose.agents["minimal"]).unwrap();
     // Empty entrypoint defers to the image's own CMD/ENTRYPOINT
     assert_eq!(spec.entrypoint, "");
     assert!(spec.budget.is_none());
@@ -226,7 +226,7 @@ agents:
     )
     .unwrap();
 
-    let spec = Orchestrator::build_agent_spec("local", &compose.agents["local"]);
+    let spec = Orchestrator::build_agent_spec("local", &compose.agents["local"]).unwrap();
     assert_eq!(spec.runtime.base, "./my-agent");
 }
 
@@ -403,9 +403,9 @@ agents:
 "#,
     )
     .unwrap();
-    let vm = Orchestrator::build_agent_spec("sandboxed", &compose.agents["sandboxed"]);
+    let vm = Orchestrator::build_agent_spec("sandboxed", &compose.agents["sandboxed"]).unwrap();
     assert_eq!(vm.runtime.isolation, IsolationType::MicroVM);
-    let plain = Orchestrator::build_agent_spec("plain", &compose.agents["plain"]);
+    let plain = Orchestrator::build_agent_spec("plain", &compose.agents["plain"]).unwrap();
     assert_eq!(plain.runtime.isolation, IsolationType::Container);
 }
 

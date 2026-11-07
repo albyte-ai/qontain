@@ -23,17 +23,52 @@ impl Orchestrator {
         Ok(Self { runtime })
     }
 
-    /// Build a real AgentSpec from a compose service definition, carrying
-    /// through image, entrypoint, volumes, tools, budget, and healthcheck
-    /// instead of discarding them.
-    pub fn build_agent_spec(name: &str, service: &AgentService) -> AgentSpec {
+    /// Build the AgentSpec for a compose service. An `image:` naming a
+    /// locally stored agent image (built with `qontain build` or pulled)
+    /// starts from that image's spec, with the compose fields applied on
+    /// top; anything else is a plain OCI image run with the compose fields.
+    pub fn build_agent_spec(name: &str, service: &AgentService) -> Result<AgentSpec> {
+        let is_local = |image: &str| {
+            crate::runtime::image::agent_image_store()
+                .and_then(|store| store.resolve(image))
+                .is_ok_and(|found| found.is_some())
+        };
+        let mut spec = match service.image.as_deref() {
+            Some(image) if is_local(image) => AgentSpec::from_image(image)?,
+            _ => return Ok(Self::oci_agent_spec(name, service)),
+        };
+        spec.name = name.to_string();
+        if let Some(isolation) = &service.isolation {
+            spec.runtime.isolation = isolation.clone();
+        }
+        if let Some(entrypoint) = &service.entrypoint {
+            spec.entrypoint = entrypoint.clone();
+        }
+        spec.volumes.extend(service.volumes.iter().cloned());
+        if !service.tools.is_empty() {
+            spec.tools = service.tools.clone();
+            spec.permissions.tools_allowed.clear();
+        }
+        if !service.outbound.is_empty() {
+            spec.permissions.network.outbound = service.outbound.clone();
+        }
+        if service.budget.is_some() {
+            spec.budget = service.budget.clone();
+        }
+        if service.healthcheck.is_some() {
+            spec.healthcheck = service.healthcheck.clone();
+        }
+        Ok(spec)
+    }
+
+    fn oci_agent_spec(name: &str, service: &AgentService) -> AgentSpec {
         let image = service
             .image
             .clone()
             .or_else(|| service.build.clone())
             .unwrap_or_else(|| "scratch".to_string());
 
-        AgentSpec {
+        let mut spec = AgentSpec {
             name: name.to_string(),
             version: "1.0".to_string(),
             description: String::new(),
@@ -53,12 +88,12 @@ impl Orchestrator {
             env: Default::default(),
             volumes: service.volumes.clone(),
             // Empty entrypoint = defer to the image's own CMD/ENTRYPOINT.
-            // (A forced default like "/entrypoint.sh" breaks every image
-            // that doesn't ship that exact file.)
             entrypoint: service.entrypoint.clone().unwrap_or_default(),
             workdir: None,
             healthcheck: service.healthcheck.clone(),
-        }
+        };
+        spec.permissions.network.outbound = service.outbound.clone();
+        spec
     }
 
     pub async fn up(&self, compose: &ComposeSpec, detach: bool) -> Result<()> {
@@ -66,7 +101,7 @@ impl Orchestrator {
 
         if !detach {
             println!("\nAll agents running. Press Ctrl+C to stop.");
-            tokio::signal::ctrl_c().await?;
+            wait_for_stop_signal().await?;
             self.down(compose).await?;
         }
 
@@ -88,7 +123,7 @@ impl Orchestrator {
 
         if !detach {
             println!("\nAll agents running. Press Ctrl+C to stop.");
-            tokio::signal::ctrl_c().await?;
+            wait_for_stop_signal().await?;
             self.down(compose).await?;
         }
 
@@ -201,7 +236,7 @@ impl Orchestrator {
             let service = &compose.agents[agent_name];
             println!("  Starting {} ...", agent_name);
 
-            let spec = Self::build_agent_spec(agent_name, service);
+            let spec = Self::build_agent_spec(agent_name, service)?;
             let config = StartConfig {
                 name: agent_name.clone(),
                 ports: service.ports.clone(),
@@ -239,9 +274,9 @@ impl Orchestrator {
                     AgentPolicy {
                         agent_name: agent_name.clone(),
                         source_ips: vec![],
-                        allowed_hosts: service.outbound.clone(),
-                        budget: service.budget.clone(),
-                        tools_allowed: service.tools.clone(),
+                        allowed_hosts: spec.permissions.network.outbound.clone(),
+                        budget: spec.budget.clone(),
+                        tools_allowed: spec.broker_tools(),
                     },
                 )
                 .await;
@@ -253,7 +288,7 @@ impl Orchestrator {
                 Self::wait_ready(agent_name, service, &depended_upon).await?;
             }
 
-            if let Some(budget) = &service.budget {
+            if let Some(budget) = &spec.budget {
                 budgets.push((agent_id, agent_name.clone(), budget.clone(), now_secs()));
             }
 
@@ -519,6 +554,16 @@ fn docker_bridge_ip() -> Option<std::net::IpAddr> {
         .skip_while(|t| *t != "inet")
         .nth(1)?;
     cidr.split('/').next()?.parse().ok()
+}
+
+/// Ctrl+C or SIGTERM: either way the agents' sandboxes must be torn down.
+async fn wait_for_stop_signal() -> Result<()> {
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result?,
+        _ = sigterm.recv() => {}
+    }
+    Ok(())
 }
 
 fn mock_mode() -> bool {

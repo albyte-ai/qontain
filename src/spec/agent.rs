@@ -239,6 +239,18 @@ impl AgentSpec {
         Ok(spec)
     }
 
+    /// Tools the broker lets this agent call: `tools` and
+    /// `permissions.tools_allowed` together.
+    pub fn broker_tools(&self) -> Vec<String> {
+        let mut tools = self.tools.clone();
+        for tool in &self.permissions.tools_allowed {
+            if !tools.contains(tool) {
+                tools.push(tool.clone());
+            }
+        }
+        tools
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.name.is_empty() {
             anyhow::bail!("Agent name is required");
