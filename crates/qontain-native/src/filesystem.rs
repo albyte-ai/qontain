@@ -206,17 +206,55 @@ pub fn bind_volumes(root: &Path, mounts: &[BindMount]) -> Result<()> {
         })?;
 
         // If read-only, remount with MS_RDONLY (bind mounts ignore rdonly on
-        // the first mount call -- you must remount).
+        // the first mount call -- you must remount). In a user namespace the
+        // source mount's nosuid/nodev/noexec/atime flags are locked, and a
+        // remount that drops them fails with EPERM, so carry them over.
         if bind.read_only {
             mount(
                 None::<&str>,
                 &target,
                 None::<&str>,
-                MsFlags::MS_BIND | MsFlags::MS_REC | MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY,
+                MsFlags::MS_BIND
+                    | MsFlags::MS_REC
+                    | MsFlags::MS_REMOUNT
+                    | MsFlags::MS_RDONLY
+                    | locked_flags(&target),
                 None::<&str>,
             )
             .map_err(|e| anyhow::anyhow!("Failed to remount {:?} read-only: {}", target, e))?;
         }
     }
     Ok(())
+}
+
+/// Mount flags of the filesystem at `path` that a remount must keep.
+fn locked_flags(path: &Path) -> MsFlags {
+    use nix::sys::statvfs::{FsFlags, statvfs};
+    let Ok(stat) = statvfs(path) else {
+        return MsFlags::empty();
+    };
+    let flags = stat.flags();
+    [
+        (FsFlags::ST_NOSUID, MsFlags::MS_NOSUID),
+        (FsFlags::ST_NODEV, MsFlags::MS_NODEV),
+        (FsFlags::ST_NOEXEC, MsFlags::MS_NOEXEC),
+        (FsFlags::ST_NOATIME, MsFlags::MS_NOATIME),
+        (FsFlags::ST_NODIRATIME, MsFlags::MS_NODIRATIME),
+        (FsFlags::ST_RELATIME, MsFlags::MS_RELATIME),
+    ]
+    .into_iter()
+    .filter(|(st, _)| flags.contains(*st))
+    .fold(MsFlags::empty(), |acc, (_, ms)| acc | ms)
+}
+
+#[cfg(test)]
+mod locked_flag_tests {
+    #[test]
+    fn locked_flags_reflect_the_mount() {
+        // /proc is mounted nosuid,nodev,noexec on every Linux host.
+        let flags = super::locked_flags(std::path::Path::new("/proc"));
+        assert!(flags.contains(nix::mount::MsFlags::MS_NOSUID), "{flags:?}");
+        assert!(flags.contains(nix::mount::MsFlags::MS_NOEXEC), "{flags:?}");
+        assert!(super::locked_flags(std::path::Path::new("/nonexistent/x")).is_empty());
+    }
 }
