@@ -326,21 +326,14 @@ impl Orchestrator {
                 broker: session.as_ref().map(BrokerSession::handle),
             };
 
-            if let Some(session) = &session {
-                session.expect_agent();
-            }
+            // Held until the policy is registered; a failed start drops it
+            // and ends the broker's wait for this agent.
+            let registration = session.as_ref().map(BrokerSession::expect_agent);
             progress.in_flight = Some(agent_name.clone());
             let started = self.runtime.start_agent(&spec, &config).await;
             progress.in_flight = None;
-            let agent_id = match started {
-                Ok(id) => id,
-                Err(e) => {
-                    if let Some(session) = &session {
-                        session.broker().registration_done();
-                    }
-                    return Err(e.context(format!("cannot start agent {agent_name}")));
-                }
-            };
+            let agent_id =
+                started.map_err(|e| e.context(format!("cannot start agent {agent_name}")))?;
             progress.started.push(agent_id.clone());
 
             if let Some(session) = &session {
@@ -357,6 +350,7 @@ impl Orchestrator {
                 )
                 .await;
             }
+            drop(registration);
 
             if !self.offline {
                 healthcheck::wait_ready(agent_name, service, &depended_upon).await?;

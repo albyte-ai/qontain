@@ -118,6 +118,7 @@ impl Attribution {
 /// An announced agent start; see `EgressBroker::expect_registration`.
 /// Dropping it ends the announcement, so a failed start cannot leave
 /// requests waiting.
+#[must_use = "dropping the guard at once ends the announcement it makes"]
 pub struct RegistrationGuard {
     state: Arc<BrokerState>,
 }
@@ -127,9 +128,6 @@ impl RegistrationGuard {
         state.attribution.expect();
         Self { state }
     }
-
-    /// End the announcement now; the same as dropping the guard.
-    pub fn done(self) {}
 }
 
 impl Drop for RegistrationGuard {

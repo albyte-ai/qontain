@@ -297,12 +297,6 @@ impl EgressBroker {
         RegistrationGuard::new(self.state.clone())
     }
 
-    /// Ends one expected registration announced by a guard that was not kept.
-    /// Prefer dropping the guard.
-    pub fn registration_done(&self) {
-        self.state.attribution.done();
-    }
-
     /// Bind a TCP listener. Returns the bound address (useful with port 0).
     pub async fn bind(&self, addr: SocketAddr) -> Result<(SocketAddr, BoundBroker)> {
         let listener = tokio::net::TcpListener::bind(addr).await?;
