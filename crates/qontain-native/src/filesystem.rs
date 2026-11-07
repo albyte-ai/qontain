@@ -1,260 +1,690 @@
-use anyhow::Result;
-use nix::mount::{MsFlags, mount};
-use std::fs;
-use std::os::unix::fs::symlink;
-use std::path::Path;
+//! The sandbox's root filesystem.
+//!
+//! The image rootfs is a shared cache, so it is never the writable root.
+//! Each sandbox gets an overlay with the image as its read-only lower layer
+//! and a private upper layer, or, without overlayfs, the image bind-mounted
+//! read-only with tmpfs for /tmp. Both are mounted nosuid,nodev.
+//!
+//! Mounting happens in two stages:
+//!
+//! 1. The sandbox's first child, still host root but already in a private
+//!    mount namespace, mounts the root, /dev, /tmp and the volumes. When it
+//!    then creates the user namespace, the kernel copies these mounts into
+//!    the new mount namespace locked: the sandbox's root user can neither
+//!    unmount them nor clear their read-only, nosuid or nodev flags.
+//! 2. The sandbox's init, inside the new PID and user namespaces, mounts
+//!    /proc and pivots into the root.
+//!
+//! Mount points are resolved one component at a time under the root with
+//! O_NOFOLLOW, and mounted through /proc/self/fd, so neither an image
+//! symlink nor ".." can redirect a mount (or a mkdir made as host root)
+//! outside the root. Both stages run after fork, so they only use
+//! async-signal-safe calls on data prepared beforehand.
 
-pub struct RootfsConfig {
-    pub root_path: String,
-    pub read_only_root: bool,
-    pub mounts: Vec<BindMount>,
-}
+use crate::child::{self, Fail, FdPath, Reporter, Stage, check};
+use anyhow::{Result, anyhow, bail};
+use std::ffi::{CStr, CString};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
 
+/// Where per-sandbox writable layers live unless the caller supplies one.
+/// /run is a tmpfs on most hosts, and tmpfs pages written by the agent are
+/// charged to its memory cgroup.
+pub const MANAGED_LAYER_ROOT: &str = "/run/qontain/layers";
+/// Size of the sandbox's /tmp and /dev/shm.
+pub const TMPFS_OPTIONS: &CStr = c"size=64m";
+const DEV_TMPFS_OPTIONS: &CStr = c"mode=755,size=64k";
+const DEVPTS_OPTIONS: &CStr = c"newinstance,ptmxmode=0666,mode=0620";
+/// Host device nodes bind-mounted into the sandbox's /dev. Not /dev/tty:
+/// that is the host's controlling terminal.
+const DEV_NODES: [(&CStr, &CStr); 4] = [
+    (c"null", c"/dev/null"),
+    (c"zero", c"/dev/zero"),
+    (c"random", c"/dev/random"),
+    (c"urandom", c"/dev/urandom"),
+];
+const DEV_SYMLINKS: [(&CStr, &CStr); 5] = [
+    (c"ptmx", c"pts/ptmx"),
+    (c"fd", c"/proc/self/fd"),
+    (c"stdin", c"/proc/self/fd/0"),
+    (c"stdout", c"/proc/self/fd/1"),
+    (c"stderr", c"/proc/self/fd/2"),
+];
+const ROOT_FLAGS: libc::c_ulong = libc::MS_NOSUID | libc::MS_NODEV;
+
+/// A host path bind-mounted into the sandbox.
+#[derive(Debug, Clone)]
 pub struct BindMount {
     pub host_path: String,
     pub container_path: String,
     pub read_only: bool,
 }
 
-/// Set up the container root filesystem.
-///
-/// This must be called from inside the new mount namespace (after
-/// `unshare(CLONE_NEWNS)`) so that mount changes are invisible to the host.
-///
-/// Steps:
-///  1. Make the mount tree private so nothing propagates back.
-///  2. Bind-mount the rootfs onto itself (pivot_root requirement).
-///  3. Mount /proc, /tmp, a minimal /dev, and /dev/pts.
-///  4. Apply bind mounts (volumes).
-///  5. pivot_root into the new rootfs and unmount the old root.
-pub fn setup_rootfs(config: &RootfsConfig) -> Result<()> {
-    let root = Path::new(&config.root_path);
-    if !root.exists() {
-        anyhow::bail!("Root filesystem path does not exist: {}", config.root_path);
-    }
-
-    // 1. Private mount propagation
-    make_mounts_private()?;
-
-    // 2. Bind-mount rootfs to itself (required by pivot_root)
-    mount(
-        Some(config.root_path.as_str()),
-        config.root_path.as_str(),
-        None::<&str>,
-        MsFlags::MS_BIND | MsFlags::MS_REC,
-        None::<&str>,
-    )
-    .map_err(|e| anyhow::anyhow!("Failed to bind mount rootfs: {}", e))?;
-
-    // 3a. Mount /proc
-    let proc_path = root.join("proc");
-    fs::create_dir_all(&proc_path)?;
-    mount(
-        Some("proc"),
-        &proc_path,
-        Some("proc"),
-        MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
-        None::<&str>,
-    )
-    .map_err(|e| anyhow::anyhow!("Failed to mount /proc: {}", e))?;
-
-    // 3b. Mount /tmp as tmpfs
-    let tmp_path = root.join("tmp");
-    fs::create_dir_all(&tmp_path)?;
-    mount(
-        Some("tmpfs"),
-        &tmp_path,
-        Some("tmpfs"),
-        MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
-        Some("size=64m"),
-    )
-    .map_err(|e| anyhow::anyhow!("Failed to mount /tmp: {}", e))?;
-
-    // 3c. Minimal /dev with only the devices a container needs
-    setup_minimal_dev(root)?;
-
-    // 4. Apply bind mounts (volumes)
-    bind_volumes(root, &config.mounts)?;
-
-    // 5. pivot_root
-    let old_root = root.join(".old_root");
-    fs::create_dir_all(&old_root)?;
-
-    nix::unistd::pivot_root(root, &old_root)
-        .map_err(|e| anyhow::anyhow!("Failed to pivot_root: {}", e))?;
-
-    std::env::set_current_dir("/")?;
-
-    nix::mount::umount2("/.old_root", nix::mount::MntFlags::MNT_DETACH)
-        .map_err(|e| anyhow::anyhow!("Failed to unmount old root: {}", e))?;
-    fs::remove_dir("/.old_root")?;
-
-    tracing::info!(root = %config.root_path, "Rootfs set up with pivot_root");
-    Ok(())
+/// How the sandbox root is made writable, if at all.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum RootfsMode {
+    /// Overlay whose upper layer lives in a directory qontain creates under
+    /// [`MANAGED_LAYER_ROOT`] and deletes when the sandbox is dropped.
+    #[default]
+    ManagedOverlay,
+    /// Overlay whose upper layer lives in `layer_dir`, which the caller
+    /// creates and deletes (after dropping the sandbox). qontain creates
+    /// `upper` and `work` inside it.
+    Overlay { layer_dir: PathBuf },
+    /// The image itself, read-only; only /tmp and writable volumes accept
+    /// writes.
+    ReadOnly,
 }
 
-/// Create a minimal /dev with tmpfs and only the device nodes a container
-/// needs: null, zero, random, urandom, tty, and the standard symlinks
-/// (stdin, stdout, stderr, fd).
-fn setup_minimal_dev(root: &Path) -> Result<()> {
-    let dev_path = root.join("dev");
-    fs::create_dir_all(&dev_path)?;
+/// The sandbox root.
+#[derive(Debug, Clone)]
+pub struct RootfsConfig {
+    /// The image rootfs (shared, never written).
+    pub image_root: PathBuf,
+    pub mode: RootfsMode,
+    pub mounts: Vec<BindMount>,
+}
 
-    // Mount tmpfs on /dev
-    mount(
-        Some("tmpfs"),
-        &dev_path,
-        Some("tmpfs"),
-        MsFlags::MS_NOSUID | MsFlags::MS_STRICTATIME,
-        Some("mode=755,size=65536k"),
-    )
-    .map_err(|e| anyhow::anyhow!("Failed to mount tmpfs on /dev: {}", e))?;
+/// The components of an absolute container path, refusing "..", "." and
+/// relative paths.
+pub fn container_path_components(path: &str) -> Result<Vec<String>> {
+    let path_ref = Path::new(path);
+    if !path_ref.is_absolute() {
+        bail!("container path {path:?} must be absolute");
+    }
+    let mut components = Vec::new();
+    for component in path_ref.components() {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(name) => components.push(
+                name.to_str()
+                    .ok_or_else(|| anyhow!("container path {path:?} is not UTF-8"))?
+                    .to_string(),
+            ),
+            _ => bail!("container path {path:?} must not contain '.' or '..'"),
+        }
+    }
+    // Path::components drops "." silently, so check the raw text too.
+    if path.split('/').any(|c| c == "." || c == "..") {
+        bail!("container path {path:?} must not contain '.' or '..'");
+    }
+    if components.is_empty() {
+        bail!("container path {path:?} cannot be the root");
+    }
+    Ok(components)
+}
 
-    // mknod is never permitted inside a user namespace, so bind-mount the
-    // host's device nodes onto empty files instead.
-    for name in ["null", "zero", "random", "urandom", "tty"] {
-        let path = dev_path.join(name);
-        fs::File::create(&path)
-            .map_err(|e| anyhow::anyhow!("Failed to create /dev/{}: {}", name, e))?;
-        mount(
-            Some(format!("/dev/{name}").as_str()),
-            &path,
-            None::<&str>,
-            MsFlags::MS_BIND,
-            None::<&str>,
-        )
-        .map_err(|e| anyhow::anyhow!("Failed to bind /dev/{}: {}", name, e))?;
+/// The per-sandbox writable layer: `upper` and `work` directories.
+pub(crate) struct Layer {
+    dir: PathBuf,
+    managed: bool,
+}
+
+impl Layer {
+    /// Create the layer directories for `mode`, or None for a read-only
+    /// root or a host without overlayfs.
+    pub fn prepare(name: &str, mode: &RootfsMode) -> Result<Option<Self>> {
+        let (dir, managed) = match mode {
+            RootfsMode::ReadOnly => return Ok(None),
+            RootfsMode::ManagedOverlay => (Path::new(MANAGED_LAYER_ROOT).join(name), true),
+            RootfsMode::Overlay { layer_dir } => (layer_dir.clone(), false),
+        };
+        if !overlay_supported() {
+            tracing::warn!(
+                name,
+                "overlayfs is not available; the sandbox root is read-only, writable only in \
+                 /tmp and writable volumes"
+            );
+            return Ok(None);
+        }
+        if managed {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(MANAGED_LAYER_ROOT)
+                .map_err(|e| anyhow!("Failed to create {MANAGED_LAYER_ROOT}: {e}"))?;
+            if dir.exists() {
+                // Left by a run that died without cleaning up.
+                std::fs::remove_dir_all(&dir)
+                    .map_err(|e| anyhow!("Failed to remove stale layer {}: {e}", dir.display()))?;
+            }
+        }
+        let layer = Self { dir, managed };
+        for sub in [layer.upper(), layer.work()] {
+            std::fs::create_dir_all(&sub)
+                .map_err(|e| anyhow!("Failed to create layer directory {}: {e}", sub.display()))?;
+        }
+        Ok(Some(layer))
     }
 
-    // /dev/pts for pseudo-terminals
-    let pts_path = dev_path.join("pts");
-    fs::create_dir_all(&pts_path)?;
-    mount(
-        Some("devpts"),
-        &pts_path,
-        Some("devpts"),
-        MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC,
-        Some("newinstance,ptmxmode=0666,mode=0620"),
-    )
-    .map_err(|e| anyhow::anyhow!("Failed to mount /dev/pts: {}", e))?;
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
 
-    // Symlink ptmx -> pts/ptmx
-    let ptmx_link = dev_path.join("ptmx");
-    symlink("pts/ptmx", &ptmx_link)
-        .map_err(|e| anyhow::anyhow!("Failed to symlink /dev/ptmx: {}", e))?;
+    fn upper(&self) -> PathBuf {
+        self.dir.join("upper")
+    }
 
-    // /dev/shm as tmpfs
-    let shm_path = dev_path.join("shm");
-    fs::create_dir_all(&shm_path)?;
-    mount(
-        Some("tmpfs"),
-        &shm_path,
-        Some("tmpfs"),
-        MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
-        Some("size=64m"),
-    )
-    .map_err(|e| anyhow::anyhow!("Failed to mount /dev/shm: {}", e))?;
+    fn work(&self) -> PathBuf {
+        self.dir.join("work")
+    }
+}
 
-    // Standard fd symlinks
-    symlink("/proc/self/fd", dev_path.join("fd"))
-        .map_err(|e| anyhow::anyhow!("Failed to symlink /dev/fd: {}", e))?;
-    symlink("/proc/self/fd/0", dev_path.join("stdin"))
-        .map_err(|e| anyhow::anyhow!("Failed to symlink /dev/stdin: {}", e))?;
-    symlink("/proc/self/fd/1", dev_path.join("stdout"))
-        .map_err(|e| anyhow::anyhow!("Failed to symlink /dev/stdout: {}", e))?;
-    symlink("/proc/self/fd/2", dev_path.join("stderr"))
-        .map_err(|e| anyhow::anyhow!("Failed to symlink /dev/stderr: {}", e))?;
+impl Drop for Layer {
+    fn drop(&mut self) {
+        if self.managed
+            && let Err(e) = std::fs::remove_dir_all(&self.dir)
+        {
+            tracing::warn!(dir = %self.dir.display(), error = %e, "Failed to remove sandbox layer");
+        }
+    }
+}
 
-    tracing::info!("Minimal /dev populated");
-    Ok(())
+fn overlay_supported() -> bool {
+    std::fs::read_to_string("/proc/filesystems")
+        .map(|list| {
+            list.lines()
+                .any(|l| l.split_whitespace().last() == Some("overlay"))
+        })
+        .unwrap_or(false)
+}
+
+struct VolumePlan {
+    source: CString,
+    components: Vec<CString>,
+    is_dir: bool,
+    remount_flags: libc::c_ulong,
+}
+
+/// Every mount of a sandbox, prepared before fork.
+pub(crate) struct MountPlan {
+    root: CString,
+    overlay_options: Option<CString>,
+    /// /dev, /tmp and /proc for a container; a VMM's guest gets its own.
+    system_mounts: bool,
+    volumes: Vec<VolumePlan>,
+    proc_dir: CString,
+}
+
+impl MountPlan {
+    pub fn new(
+        image_root: &Path,
+        layer: Option<&Layer>,
+        mounts: &[BindMount],
+        system_mounts: bool,
+    ) -> Result<Self> {
+        if !image_root.is_dir() {
+            bail!(
+                "Root filesystem path does not exist: {}",
+                image_root.display()
+            );
+        }
+        let cstring = |p: &Path| {
+            CString::new(p.as_os_str().as_bytes())
+                .map_err(|_| anyhow!("path contains a NUL byte: {}", p.display()))
+        };
+        let overlay_options = layer
+            .map(|layer| {
+                let (lower, upper, work) = (image_root, layer.upper(), layer.work());
+                for path in [lower, &upper, &work] {
+                    let text = path.as_os_str().as_bytes();
+                    if text.iter().any(|b| matches!(b, b',' | b':' | b'\\')) {
+                        bail!(
+                            "overlay paths cannot contain ',', ':' or '\\': {}",
+                            path.display()
+                        );
+                    }
+                }
+                cstring(Path::new(&format!(
+                    "lowerdir={},upperdir={},workdir={}",
+                    lower.display(),
+                    upper.display(),
+                    work.display()
+                )))
+            })
+            .transpose()?;
+        let volumes = mounts
+            .iter()
+            .map(|bind| {
+                let source = Path::new(&bind.host_path);
+                let meta = std::fs::metadata(source)
+                    .map_err(|e| anyhow!("volume source {}: {e}", bind.host_path))?;
+                let components = container_path_components(&bind.container_path)?
+                    .into_iter()
+                    .map(|c| CString::new(c).map_err(|_| anyhow!("NUL in {}", bind.container_path)))
+                    .collect::<Result<_>>()?;
+                let read_only = if bind.read_only { libc::MS_RDONLY } else { 0 };
+                Ok(VolumePlan {
+                    source: cstring(source)?,
+                    components,
+                    is_dir: meta.is_dir(),
+                    remount_flags: libc::MS_BIND
+                        | libc::MS_REMOUNT
+                        | ROOT_FLAGS
+                        | read_only
+                        | inherited_flags(source),
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            root: cstring(image_root)?,
+            overlay_options,
+            system_mounts,
+            volumes,
+            proc_dir: cstring(&image_root.join("proc"))?,
+        })
+    }
+
+    /// Stage 1, as host root in a fresh private mount namespace.
+    pub fn mount_host_side(&self, reporter: &Reporter) -> Result<(), Fail> {
+        self.mount_root(reporter)?;
+        let root = open_dir(libc::AT_FDCWD, &self.root, Stage::OpenRoot)?;
+        if self.system_mounts {
+            mount_dev(&root)?;
+            let tmp = open_in_root(&root, &[c"tmp"], true)?;
+            mount_at(
+                c"tmpfs",
+                &tmp,
+                c"tmpfs",
+                ROOT_FLAGS,
+                TMPFS_OPTIONS,
+                Stage::MountTmp,
+            )?;
+            open_in_root(&root, &[c"proc"], true)?;
+        }
+        for volume in &self.volumes {
+            let components: Vec<&CStr> = volume.components.iter().map(|c| c.as_c_str()).collect();
+            let target = open_in_root(&root, &components, volume.is_dir)?;
+            let target_path = FdPath::new(target.as_raw_fd());
+            check(
+                unsafe {
+                    libc::mount(
+                        volume.source.as_ptr(),
+                        target_path.as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_BIND | libc::MS_REC,
+                        std::ptr::null(),
+                    )
+                },
+                Stage::BindVolume,
+            )?;
+            // A bind mount ignores flags until remounted. `target` still
+            // refers to the directory under the new mount, so re-resolve
+            // the path to reach the mount itself.
+            drop(target);
+            let mounted = open_in_root(&root, &components, volume.is_dir)
+                .map_err(|Fail(_, e)| Fail(Stage::RemountVolume, e))?;
+            let mounted_path = FdPath::new(mounted.as_raw_fd());
+            check(
+                unsafe {
+                    libc::mount(
+                        std::ptr::null(),
+                        mounted_path.as_ptr(),
+                        std::ptr::null(),
+                        volume.remount_flags,
+                        std::ptr::null(),
+                    )
+                },
+                Stage::RemountVolume,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn mount_root(&self, reporter: &Reporter) -> Result<(), Fail> {
+        if let Some(options) = &self.overlay_options {
+            let mounted = unsafe {
+                libc::mount(
+                    c"overlay".as_ptr(),
+                    self.root.as_ptr(),
+                    c"overlay".as_ptr(),
+                    ROOT_FLAGS,
+                    options.as_ptr().cast(),
+                )
+            };
+            if mounted == 0 {
+                return Ok(());
+            }
+            // e.g. an upper layer on a filesystem overlayfs rejects.
+            reporter.warn(Fail::last(Stage::MountOverlay));
+        }
+        let root = self.root.as_ptr();
+        check(
+            unsafe {
+                libc::mount(
+                    root,
+                    root,
+                    std::ptr::null(),
+                    libc::MS_BIND | libc::MS_REC,
+                    std::ptr::null(),
+                )
+            },
+            Stage::BindRoot,
+        )?;
+        check(
+            unsafe {
+                libc::mount(
+                    std::ptr::null(),
+                    root,
+                    std::ptr::null(),
+                    libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | ROOT_FLAGS,
+                    std::ptr::null(),
+                )
+            },
+            Stage::RemountRootReadOnly,
+        )?;
+        Ok(())
+    }
+
+    /// Stage 2, as the sandbox's root in its own namespaces: mount /proc and
+    /// make the root `/`, detaching the host's tree.
+    pub fn enter_root(&self) -> Result<(), Fail> {
+        check(
+            unsafe {
+                libc::mount(
+                    c"proc".as_ptr(),
+                    self.proc_dir.as_ptr(),
+                    c"proc".as_ptr(),
+                    libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                    std::ptr::null(),
+                )
+            },
+            Stage::MountProc,
+        )?;
+        unsafe {
+            check(libc::chdir(self.root.as_ptr()), Stage::PivotRoot)?;
+            // pivot_root(".", ".") stacks the old root on the new one, so no
+            // directory for it is needed in a possibly read-only root.
+            check(
+                libc::syscall(libc::SYS_pivot_root, c".".as_ptr(), c".".as_ptr()) as libc::c_int,
+                Stage::PivotRoot,
+            )?;
+            check(
+                libc::umount2(c".".as_ptr(), libc::MNT_DETACH),
+                Stage::DetachOldRoot,
+            )?;
+            check(libc::chdir(c"/".as_ptr()), Stage::PivotRoot)?;
+        }
+        Ok(())
+    }
 }
 
 /// Make every mount in the current mount namespace private, so mounts made
 /// afterwards never propagate back to the host.
-pub fn make_mounts_private() -> Result<()> {
-    mount(
-        None::<&str>,
-        "/",
-        None::<&str>,
-        MsFlags::MS_REC | MsFlags::MS_PRIVATE,
-        None::<&str>,
+pub(crate) fn make_mounts_private() -> Result<(), Fail> {
+    check(
+        unsafe {
+            libc::mount(
+                std::ptr::null(),
+                c"/".as_ptr(),
+                std::ptr::null(),
+                libc::MS_REC | libc::MS_PRIVATE,
+                std::ptr::null(),
+            )
+        },
+        Stage::PrivateMounts,
     )
-    .map_err(|e| anyhow::anyhow!("Failed to make mount private: {}", e))?;
-    Ok(())
+    .map(|_| ())
 }
 
-/// Bind-mount each volume under `root`.
-pub fn bind_volumes(root: &Path, mounts: &[BindMount]) -> Result<()> {
-    for bind in mounts {
-        let target = root.join(bind.container_path.trim_start_matches('/'));
-        fs::create_dir_all(&target)?;
-
-        mount(
-            Some(bind.host_path.as_str()),
-            &target,
-            None::<&str>,
-            MsFlags::MS_BIND | MsFlags::MS_REC,
-            None::<&str>,
-        )
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "Failed to bind mount {} -> {:?}: {}",
-                bind.host_path,
-                target,
-                e
+fn open_dir(dirfd: RawFd, name: &CStr, stage: Stage) -> Result<OwnedFd, Fail> {
+    let fd = check(
+        unsafe {
+            libc::openat(
+                dirfd,
+                name.as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             )
-        })?;
+        },
+        stage,
+    )?;
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
 
-        // If read-only, remount with MS_RDONLY (bind mounts ignore rdonly on
-        // the first mount call -- you must remount). In a user namespace the
-        // source mount's nosuid/nodev/noexec/atime flags are locked, and a
-        // remount that drops them fails with EPERM, so carry them over.
-        if bind.read_only {
-            mount(
-                None::<&str>,
-                &target,
-                None::<&str>,
-                MsFlags::MS_BIND
-                    | MsFlags::MS_REC
-                    | MsFlags::MS_REMOUNT
-                    | MsFlags::MS_RDONLY
-                    | locked_flags(&target),
-                None::<&str>,
+/// Open `components` under `root` as an O_PATH fd, creating missing
+/// directories (and, when `is_dir` is false, a missing final file), without
+/// following any symlink. A symlink anywhere fails with ENOTDIR or ELOOP.
+/// Async-signal-safe.
+pub(crate) fn open_in_root(
+    root: &OwnedFd,
+    components: &[&CStr],
+    is_dir: bool,
+) -> Result<OwnedFd, Fail> {
+    let stage = Stage::MountPoint;
+    let mut current: Option<OwnedFd> = None;
+    for (i, name) in components.iter().enumerate() {
+        let parent = current.as_ref().unwrap_or(root).as_raw_fd();
+        let last = i + 1 == components.len();
+        let next = if !last || is_dir {
+            match open_dir(parent, name, stage) {
+                Err(Fail(_, libc::ENOENT)) => {
+                    if unsafe { libc::mkdirat(parent, name.as_ptr(), 0o755) } != 0
+                        && child::errno() != libc::EEXIST
+                    {
+                        return Err(Fail::last(stage));
+                    }
+                    open_dir(parent, name, stage)?
+                }
+                other => other?,
+            }
+        } else {
+            let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+            let mut fd = unsafe { libc::openat(parent, name.as_ptr(), flags) };
+            if fd < 0 && child::errno() == libc::ENOENT {
+                let created = unsafe {
+                    libc::openat(
+                        parent,
+                        name.as_ptr(),
+                        libc::O_CREAT
+                            | libc::O_EXCL
+                            | libc::O_WRONLY
+                            | libc::O_NOFOLLOW
+                            | libc::O_CLOEXEC,
+                        0o644,
+                    )
+                };
+                check(created, stage)?;
+                unsafe { libc::close(created) };
+                fd = unsafe { libc::openat(parent, name.as_ptr(), flags) };
+            }
+            let fd = unsafe { OwnedFd::from_raw_fd(check(fd, stage)?) };
+            // O_PATH|O_NOFOLLOW opens a symlink itself rather than failing.
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            check(unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) }, stage)?;
+            if stat.st_mode & libc::S_IFMT == libc::S_IFLNK {
+                return Err(Fail(stage, libc::ELOOP));
+            }
+            fd
+        };
+        current = Some(next);
+    }
+    current.ok_or(Fail(stage, libc::EINVAL))
+}
+
+fn mount_at(
+    source: &CStr,
+    target: &OwnedFd,
+    fstype: &CStr,
+    flags: libc::c_ulong,
+    options: &CStr,
+    stage: Stage,
+) -> Result<(), Fail> {
+    let path = FdPath::new(target.as_raw_fd());
+    check(
+        unsafe {
+            libc::mount(
+                source.as_ptr(),
+                path.as_ptr(),
+                fstype.as_ptr(),
+                flags,
+                options.as_ptr().cast(),
             )
-            .map_err(|e| anyhow::anyhow!("Failed to remount {:?} read-only: {}", target, e))?;
-        }
+        },
+        stage,
+    )
+    .map(|_| ())
+}
+
+/// A tmpfs /dev with the harmless host device nodes, a private devpts,
+/// /dev/shm and the standard symlinks. mknod would not work inside the user
+/// namespace later, so nodes are bind mounts of the host's.
+fn mount_dev(root: &OwnedFd) -> Result<(), Fail> {
+    let dev_mountpoint = open_in_root(root, &[c"dev"], true)?;
+    mount_at(
+        c"tmpfs",
+        &dev_mountpoint,
+        c"tmpfs",
+        libc::MS_NOSUID | libc::MS_NOEXEC | libc::MS_STRICTATIME,
+        DEV_TMPFS_OPTIONS,
+        Stage::MountDev,
+    )?;
+    // Re-open: the old fd still refers to the directory under the tmpfs.
+    let dev = open_dir(root.as_raw_fd(), c"dev", Stage::MountDev)?;
+    for (name, host) in DEV_NODES {
+        let node =
+            open_in_root(&dev, &[name], false).map_err(|Fail(_, e)| Fail(Stage::DevNode, e))?;
+        let path = FdPath::new(node.as_raw_fd());
+        check(
+            unsafe {
+                libc::mount(
+                    host.as_ptr(),
+                    path.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_BIND,
+                    std::ptr::null(),
+                )
+            },
+            Stage::DevNode,
+        )?;
+    }
+    let pts = open_in_root(&dev, &[c"pts"], true)?;
+    mount_at(
+        c"devpts",
+        &pts,
+        c"devpts",
+        libc::MS_NOSUID | libc::MS_NOEXEC,
+        DEVPTS_OPTIONS,
+        Stage::MountDevPts,
+    )?;
+    let shm = open_in_root(&dev, &[c"shm"], true)?;
+    mount_at(
+        c"tmpfs",
+        &shm,
+        c"tmpfs",
+        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+        TMPFS_OPTIONS,
+        Stage::MountShm,
+    )?;
+    for (name, target) in DEV_SYMLINKS {
+        check(
+            unsafe { libc::symlinkat(target.as_ptr(), dev.as_raw_fd(), name.as_ptr()) },
+            Stage::DevSymlink,
+        )?;
     }
     Ok(())
 }
 
-/// Mount flags of the filesystem at `path` that a remount must keep.
-fn locked_flags(path: &Path) -> MsFlags {
+/// Flags of the filesystem at `path` that a remount of a bind of it keeps.
+fn inherited_flags(path: &Path) -> libc::c_ulong {
     use nix::sys::statvfs::{FsFlags, statvfs};
     let Ok(stat) = statvfs(path) else {
-        return MsFlags::empty();
+        return 0;
     };
     let flags = stat.flags();
     [
-        (FsFlags::ST_NOSUID, MsFlags::MS_NOSUID),
-        (FsFlags::ST_NODEV, MsFlags::MS_NODEV),
-        (FsFlags::ST_NOEXEC, MsFlags::MS_NOEXEC),
-        (FsFlags::ST_NOATIME, MsFlags::MS_NOATIME),
-        (FsFlags::ST_NODIRATIME, MsFlags::MS_NODIRATIME),
-        (FsFlags::ST_RELATIME, MsFlags::MS_RELATIME),
+        (FsFlags::ST_NOEXEC, libc::MS_NOEXEC),
+        (FsFlags::ST_NOATIME, libc::MS_NOATIME),
+        (FsFlags::ST_NODIRATIME, libc::MS_NODIRATIME),
+        (FsFlags::ST_RELATIME, libc::MS_RELATIME),
     ]
     .into_iter()
     .filter(|(st, _)| flags.contains(*st))
-    .fold(MsFlags::empty(), |acc, (_, ms)| acc | ms)
+    .fold(0, |acc, (_, ms)| acc | ms)
 }
 
 #[cfg(test)]
-mod locked_flag_tests {
+mod tests {
+    use super::*;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("qontain-fs-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn open_root(dir: &Path) -> OwnedFd {
+        let path = CString::new(dir.as_os_str().as_bytes()).unwrap();
+        open_dir(libc::AT_FDCWD, &path, Stage::OpenRoot).unwrap()
+    }
+
     #[test]
-    fn locked_flags_reflect_the_mount() {
-        // /proc is mounted nosuid,nodev,noexec on every Linux host.
-        let flags = super::locked_flags(std::path::Path::new("/proc"));
-        assert!(flags.contains(nix::mount::MsFlags::MS_NOSUID), "{flags:?}");
-        assert!(flags.contains(nix::mount::MsFlags::MS_NOEXEC), "{flags:?}");
-        assert!(super::locked_flags(std::path::Path::new("/nonexistent/x")).is_empty());
+    fn container_paths_must_be_absolute_and_plain() {
+        assert_eq!(container_path_components("/data/x").unwrap(), ["data", "x"]);
+        assert_eq!(
+            container_path_components("/data//x/").unwrap(),
+            ["data", "x"]
+        );
+        for bad in ["data", "/", "/a/../etc", "/a/./b", "/..", ""] {
+            assert!(container_path_components(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn mount_points_are_created_inside_the_root() {
+        let dir = temp_root("create");
+        let root = open_root(&dir);
+        open_in_root(&root, &[c"a", c"b"], true).unwrap();
+        open_in_root(&root, &[c"a", c"file"], false).unwrap();
+        assert!(dir.join("a/b").is_dir());
+        assert!(dir.join("a/file").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn symlinks_in_the_image_never_redirect_a_mount_point() {
+        let dir = temp_root("symlink");
+        let outside = temp_root("outside");
+        std::os::unix::fs::symlink(&outside, dir.join("evil")).unwrap();
+        std::os::unix::fs::symlink(outside.join("f"), dir.join("evil-file")).unwrap();
+        std::fs::write(outside.join("f"), "").unwrap();
+        let root = open_root(&dir);
+
+        let err = open_in_root(&root, &[c"evil", c"created"], true).unwrap_err();
+        assert_eq!(err, Fail(Stage::MountPoint, libc::ENOTDIR));
+        assert!(open_in_root(&root, &[c"evil"], true).is_err());
+        assert_eq!(
+            open_in_root(&root, &[c"evil-file"], false).unwrap_err(),
+            Fail(Stage::MountPoint, libc::ELOOP)
+        );
+        assert!(
+            !outside.join("created").exists(),
+            "followed the image symlink"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn volumes_with_dot_dot_are_rejected_before_fork() {
+        let dir = temp_root("plan");
+        let mounts = [BindMount {
+            host_path: dir.display().to_string(),
+            container_path: "/data/../../etc".into(),
+            read_only: false,
+        }];
+        assert!(MountPlan::new(&dir, None, &mounts, true).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_read_only_root_has_no_layer() {
+        assert!(
+            Layer::prepare("x", &RootfsMode::ReadOnly)
+                .unwrap()
+                .is_none()
+        );
     }
 }
