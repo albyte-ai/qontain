@@ -17,6 +17,7 @@ pub struct KillAllArgs {
 }
 
 pub async fn execute(args: KillAllArgs) -> anyhow::Result<()> {
+    use qontain::runtime::process::ProcessIdentity;
     use qontain::runtime::{ContainerRuntime, Runtime};
     use qontain::state::{StateStore, supervisor};
 
@@ -72,7 +73,7 @@ pub async fn execute(args: KillAllArgs) -> anyhow::Result<()> {
         }
     }
     for agent in store.list_agents()? {
-        if agent.pid != 0 && !store.is_agent_alive(agent.pid) {
+        if agent.pid != 0 && !ProcessIdentity::from_state(&agent).is_alive() {
             let _ = store.remove_agent(&agent.id);
         } else {
             report

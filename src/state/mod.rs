@@ -79,36 +79,6 @@ impl StateStore {
         }
         Ok(store.agents.into_values().find(|a| a.name == id_or_name))
     }
-
-    pub fn is_agent_alive(&self, pid: u32) -> bool {
-        // pid 0 marks externally-managed agents (docker); their liveness
-        // is determined by their manager. kill(pid, 0) works on every Unix,
-        // and EPERM still means the process exists.
-        signal_target(pid).is_some_and(|pid| match nix::sys::signal::kill(pid, None) {
-            Ok(()) => true,
-            Err(e) => e == nix::errno::Errno::EPERM,
-        })
-    }
-
-    pub fn cleanup_dead_agents(&self) -> Result<()> {
-        self.cleanup_dead_agents_returning()?;
-        Ok(())
-    }
-
-    /// Prune dead agents from the state file and return the ones removed, so
-    /// the caller can reconcile any host resources they leaked (native
-    /// backend veth/iptables that `Drop` couldn't clean on a crash/SIGKILL).
-    pub fn cleanup_dead_agents_returning(&self) -> Result<Vec<AgentState>> {
-        self.file.update(|store| {
-            let (keep, removed): (HashMap<_, _>, HashMap<_, _>) = std::mem::take(&mut store.agents)
-                .into_iter()
-                // Externally-managed agents (pid 0, e.g. docker) are
-                // cleaned up by their own manager, never by pid probing.
-                .partition(|(_, a)| a.pid == 0 || self.is_agent_alive(a.pid));
-            store.agents = keep;
-            removed.into_values().collect()
-        })
-    }
 }
 
 /// The process a stored pid may be signalled as, or `None` for 0 (docker
