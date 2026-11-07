@@ -4,10 +4,47 @@ use bollard::container::{
     Config, CreateContainerOptions, ListContainersOptions, LogsOptions, RemoveContainerOptions,
     StartContainerOptions, StopContainerOptions,
 };
-use bollard::models::{HostConfig, PortBinding, PortMap};
+use bollard::models::{
+    HostConfig, Mount, MountBindOptions, MountBindOptionsPropagationEnum, MountTypeEnum,
+    PortBinding, PortMap,
+};
 use bollard::network::CreateNetworkOptions;
 use std::collections::HashMap;
 use tokio_stream::StreamExt;
+
+/// Label on every container qontain creates. A container of the same name
+/// without it is someone else's, and is never removed.
+pub const MANAGED_LABEL: &str = "io.qontain.managed";
+/// Processes a container may run unless configured otherwise.
+pub const DEFAULT_PIDS_LIMIT: i64 = 256;
+/// The writable /tmp of a read-only container.
+const READONLY_TMPFS_OPTIONS: &str = "rw,nosuid,nodev,noexec,size=64m";
+
+/// Hardening beyond [`DockerContainerConfig`]; the defaults apply to every
+/// container qontain creates.
+#[derive(Debug, Clone)]
+pub struct DockerHardening {
+    /// `user[:group]` to run as. None keeps the image's USER (the image
+    /// decides whether it runs as root); the container is never privileged
+    /// and holds no capabilities either way.
+    pub user: Option<String>,
+    pub pids_limit: i64,
+    /// Read-only root filesystem, with a tmpfs /tmp.
+    pub readonly_rootfs: bool,
+    /// Capabilities added back after dropping all of them; none by default.
+    pub cap_add: Vec<String>,
+}
+
+impl Default for DockerHardening {
+    fn default() -> Self {
+        Self {
+            user: None,
+            pids_limit: DEFAULT_PIDS_LIMIT,
+            readonly_rootfs: false,
+            cap_add: Vec::new(),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct DockerContainerConfig {
@@ -39,6 +76,7 @@ pub struct VolumeMount {
     pub read_only: bool,
 }
 
+#[derive(Debug)]
 pub struct RunningContainer {
     pub id: String,
     pub name: String,
@@ -80,62 +118,42 @@ impl DockerBackend {
         Ok(())
     }
 
+    /// Create and start with the default [`DockerHardening`].
     pub async fn create_and_start(
         &self,
         config: &DockerContainerConfig,
     ) -> Result<RunningContainer> {
+        self.create_and_start_with(config, &DockerHardening::default())
+            .await
+    }
+
+    pub async fn create_and_start_with(
+        &self,
+        config: &DockerContainerConfig,
+        hardening: &DockerHardening,
+    ) -> Result<RunningContainer> {
         self.ensure_image(&config.image).await?;
-        let exposed_ports = self.build_exposed_ports(config);
-        let port_bindings = self.build_port_bindings(config);
-        let binds = self.build_binds(config);
-
-        let host_config = HostConfig {
-            port_bindings: Some(port_bindings),
-            binds: Some(binds),
-            memory: config.memory_bytes,
-            cpu_quota: config.cpu_quota,
-            network_mode: config.network_mode.clone(),
-            extra_hosts: if config.extra_hosts.is_empty() {
-                None
-            } else {
-                Some(config.extra_hosts.clone())
-            },
-            ..Default::default()
-        };
-
-        let container_config = Config {
-            image: Some(config.image.clone()),
-            cmd: if config.command.is_empty() {
-                None
-            } else {
-                Some(config.command.clone())
-            },
-            env: if config.env.is_empty() {
-                None
-            } else {
-                Some(config.env.clone())
-            },
-            exposed_ports: Some(exposed_ports),
-            host_config: Some(host_config),
-            ..Default::default()
-        };
-
+        let container_config = container_config(config, hardening);
         let options = CreateContainerOptions {
             name: &config.name,
             platform: None,
         };
 
-        // Reap any stale container with this name first. Crashed or
-        // SIGKILL'd prior runs (which skip graceful teardown) leave
-        // orphans; without this, every restart fails with a 409 Conflict.
-        if self
-            .client
-            .inspect_container(&config.name, None)
-            .await
-            .is_ok()
-        {
-            tracing::info!(name = %config.name, "Removing pre-existing container with same name");
-            let _ = self.remove(&config.name, true).await;
+        // Reap a stale container of ours with this name first: crashed or
+        // SIGKILL'd runs skip teardown, and every restart would then fail
+        // with 409 Conflict. Anything else of that name is left alone.
+        if let Ok(existing) = self.client.inspect_container(&config.name, None).await {
+            let labels = existing.config.and_then(|c| c.labels);
+            if !is_managed(labels.as_ref()) {
+                anyhow::bail!(
+                    "a container named '{}' already exists and was not created by qontain; \
+                     remove or rename it (docker rm {}) and retry",
+                    config.name,
+                    config.name
+                );
+            }
+            tracing::info!(name = %config.name, "Removing stale qontain container with same name");
+            self.remove(&config.name, true).await?;
         }
 
         let response = self
@@ -386,58 +404,113 @@ impl DockerBackend {
     }
 
     pub async fn is_available() -> bool {
-        Docker::connect_with_local_defaults()
-            .ok()
-            .map(|client| {
-                tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current()
-                        .block_on(client.ping())
-                        .is_ok()
-                })
-            })
-            .unwrap_or(false)
-    }
-
-    fn build_exposed_ports(
-        &self,
-        config: &DockerContainerConfig,
-    ) -> HashMap<String, HashMap<(), ()>> {
-        let mut exposed = HashMap::new();
-        for port in &config.ports {
-            let key = format!("{}/{}", port.container_port, port.protocol);
-            exposed.insert(key, HashMap::new());
+        match Docker::connect_with_local_defaults() {
+            Ok(client) => client.ping().await.is_ok(),
+            Err(_) => false,
         }
-        exposed
     }
+}
 
-    fn build_port_bindings(&self, config: &DockerContainerConfig) -> PortMap {
-        let mut bindings: PortMap = HashMap::new();
-        for port in &config.ports {
-            let key = format!("{}/{}", port.container_port, port.protocol);
-            bindings.insert(
-                key,
+/// Whether a container's labels mark it as created by qontain.
+fn is_managed(labels: Option<&HashMap<String, String>>) -> bool {
+    labels.is_some_and(|l| l.contains_key(MANAGED_LABEL))
+}
+
+fn non_empty(items: &[String]) -> Option<Vec<String>> {
+    (!items.is_empty()).then(|| items.to_vec())
+}
+
+/// The create request for `config`, hardened.
+fn container_config(config: &DockerContainerConfig, hardening: &DockerHardening) -> Config<String> {
+    Config {
+        image: Some(config.image.clone()),
+        cmd: non_empty(&config.command),
+        env: non_empty(&config.env),
+        user: hardening.user.clone(),
+        labels: Some(HashMap::from([(
+            MANAGED_LABEL.to_string(),
+            "true".to_string(),
+        )])),
+        exposed_ports: Some(exposed_ports(config)),
+        host_config: Some(host_config(config, hardening)),
+        ..Default::default()
+    }
+}
+
+fn host_config(config: &DockerContainerConfig, hardening: &DockerHardening) -> HostConfig {
+    HostConfig {
+        port_bindings: Some(port_bindings(config)),
+        mounts: Some(mounts(config)),
+        memory: config.memory_bytes,
+        // Equal to memory: no swap on top of the memory limit.
+        memory_swap: config.memory_bytes,
+        cpu_quota: config.cpu_quota,
+        pids_limit: Some(hardening.pids_limit),
+        network_mode: config.network_mode.clone(),
+        extra_hosts: non_empty(&config.extra_hosts),
+        privileged: Some(false),
+        cap_drop: Some(vec!["ALL".to_string()]),
+        cap_add: non_empty(&hardening.cap_add),
+        security_opt: Some(vec!["no-new-privileges:true".to_string()]),
+        // A real init reaps orphans and forwards signals to the agent.
+        init: Some(true),
+        readonly_rootfs: Some(hardening.readonly_rootfs),
+        tmpfs: hardening
+            .readonly_rootfs
+            .then(|| HashMap::from([("/tmp".to_string(), READONLY_TMPFS_OPTIONS.to_string())])),
+        ..Default::default()
+    }
+}
+
+fn exposed_ports(config: &DockerContainerConfig) -> HashMap<String, HashMap<(), ()>> {
+    config
+        .ports
+        .iter()
+        .map(|port| {
+            (
+                format!("{}/{}", port.container_port, port.protocol),
+                HashMap::new(),
+            )
+        })
+        .collect()
+}
+
+fn port_bindings(config: &DockerContainerConfig) -> PortMap {
+    config
+        .ports
+        .iter()
+        .map(|port| {
+            (
+                format!("{}/{}", port.container_port, port.protocol),
                 Some(vec![PortBinding {
                     host_ip: Some("127.0.0.1".to_string()),
                     host_port: Some(port.host_port.to_string()),
                 }]),
-            );
-        }
-        bindings
-    }
+            )
+        })
+        .collect()
+}
 
-    fn build_binds(&self, config: &DockerContainerConfig) -> Vec<String> {
-        config
-            .volumes
-            .iter()
-            .map(|v| {
-                if v.read_only {
-                    format!("{}:{}:ro", v.host_path, v.container_path)
-                } else {
-                    format!("{}:{}", v.host_path, v.container_path)
-                }
-            })
-            .collect()
-    }
+/// Volumes as structured bind mounts: unlike "src:dst:ro" strings, a path
+/// containing ':' cannot be misparsed into different options.
+fn mounts(config: &DockerContainerConfig) -> Vec<Mount> {
+    config
+        .volumes
+        .iter()
+        .map(|v| Mount {
+            typ: Some(MountTypeEnum::BIND),
+            source: Some(v.host_path.clone()),
+            target: Some(v.container_path.clone()),
+            read_only: Some(v.read_only),
+            bind_options: Some(MountBindOptions {
+                propagation: Some(MountBindOptionsPropagationEnum::RPRIVATE),
+                // As `-v` did: create a missing host directory.
+                create_mountpoint: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -457,4 +530,122 @@ pub struct ContainerInspect {
     pub status: String,
     pub started_at: String,
     pub ip_address: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> DockerContainerConfig {
+        DockerContainerConfig {
+            name: "agent".into(),
+            image: "busybox:latest".into(),
+            command: vec!["sleep".into(), "1".into()],
+            env: vec![],
+            ports: vec![PortMapping {
+                host_port: 8080,
+                container_port: 80,
+                protocol: "tcp".into(),
+            }],
+            volumes: vec![
+                VolumeMount {
+                    host_path: "/srv/data:weird".into(),
+                    container_path: "/data".into(),
+                    read_only: true,
+                },
+                VolumeMount {
+                    host_path: "/srv/out".into(),
+                    container_path: "/out".into(),
+                    read_only: false,
+                },
+            ],
+            memory_bytes: Some(256 << 20),
+            cpu_quota: Some(50_000),
+            network_mode: None,
+            extra_hosts: vec![],
+        }
+    }
+
+    #[test]
+    fn every_container_is_hardened_by_default() {
+        let created = container_config(&config(), &DockerHardening::default());
+        let host = created.host_config.unwrap();
+        assert_eq!(host.cap_drop, Some(vec!["ALL".to_string()]));
+        assert_eq!(host.cap_add, None);
+        assert_eq!(host.privileged, Some(false));
+        assert_eq!(
+            host.security_opt,
+            Some(vec!["no-new-privileges:true".to_string()])
+        );
+        assert_eq!(host.pids_limit, Some(DEFAULT_PIDS_LIMIT));
+        assert_eq!(
+            host.memory_swap, host.memory,
+            "swap must not extend the memory limit"
+        );
+        assert_eq!(host.init, Some(true));
+        assert_eq!(host.readonly_rootfs, Some(false));
+        assert_eq!(host.tmpfs, None);
+        assert_eq!(host.binds, None, "volumes must not go through bind strings");
+        assert_eq!(
+            created.user, None,
+            "the image's user applies unless configured"
+        );
+        assert!(is_managed(created.labels.as_ref()));
+    }
+
+    #[test]
+    fn hardening_options_reach_the_request() {
+        let hardening = DockerHardening {
+            user: Some("1000:1000".into()),
+            pids_limit: 32,
+            readonly_rootfs: true,
+            cap_add: vec!["NET_BIND_SERVICE".into()],
+        };
+        let created = container_config(&config(), &hardening);
+        assert_eq!(created.user.as_deref(), Some("1000:1000"));
+        let host = created.host_config.unwrap();
+        assert_eq!(host.pids_limit, Some(32));
+        assert_eq!(host.readonly_rootfs, Some(true));
+        assert_eq!(host.tmpfs.unwrap()["/tmp"], READONLY_TMPFS_OPTIONS);
+        assert_eq!(host.cap_add, Some(vec!["NET_BIND_SERVICE".to_string()]));
+        assert_eq!(host.cap_drop, Some(vec!["ALL".to_string()]));
+    }
+
+    #[test]
+    fn volumes_become_structured_bind_mounts() {
+        let mounts = mounts(&config());
+        assert_eq!(mounts.len(), 2);
+        // A ':' in the path stays part of the path.
+        assert_eq!(mounts[0].source.as_deref(), Some("/srv/data:weird"));
+        assert_eq!(mounts[0].target.as_deref(), Some("/data"));
+        assert_eq!(mounts[0].read_only, Some(true));
+        assert_eq!(mounts[1].read_only, Some(false));
+        for mount in &mounts {
+            assert_eq!(mount.typ, Some(MountTypeEnum::BIND));
+            let options = mount.bind_options.as_ref().unwrap();
+            assert_eq!(
+                options.propagation,
+                Some(MountBindOptionsPropagationEnum::RPRIVATE)
+            );
+        }
+    }
+
+    #[test]
+    fn ports_publish_on_loopback_only() {
+        let bindings = port_bindings(&config());
+        let binding = &bindings["80/tcp"].as_ref().unwrap()[0];
+        assert_eq!(binding.host_ip.as_deref(), Some("127.0.0.1"));
+        assert_eq!(binding.host_port.as_deref(), Some("8080"));
+        assert!(exposed_ports(&config()).contains_key("80/tcp"));
+    }
+
+    #[test]
+    fn only_labelled_containers_count_as_ours() {
+        assert!(!is_managed(None));
+        assert!(!is_managed(Some(&HashMap::new())));
+        let other = HashMap::from([("com.example".to_string(), "x".to_string())]);
+        assert!(!is_managed(Some(&other)));
+        let ours = HashMap::from([(MANAGED_LABEL.to_string(), "true".to_string())]);
+        assert!(is_managed(Some(&ours)));
+    }
 }
