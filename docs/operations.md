@@ -44,6 +44,12 @@ boundary and scope budgets to it.
 - The broker and `qontain dashboard` listen on loopback and on agent-facing
   internal addresses only.
 
+**Images and registries:** base images are pulled once and cached under
+`~/.qontain/images`. If the registry is unreachable or rate-limits the
+pull (Docker Hub limits anonymous pulls), qontain runs the copy it already
+has and prints a warning. Native agents get the image's own environment
+(`PATH` and the like), with the agent's variables taking precedence.
+
 **How to scale it:** don't rebuild orchestration — compose qontain into the
 platform you already have.
 - **Per-node isolation + governance:** run `qontain run` / `compose` on each

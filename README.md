@@ -242,7 +242,9 @@ agent.serve()
 
 ## Multi-agent topologies
 
-Compose agents run OCI images, with your code mounted in:
+A compose agent's `image:` is either an image built with `qontain build`,
+which brings its own spec and code, or any OCI image with your code mounted
+in:
 
 ```yaml
 agents:
@@ -348,8 +350,6 @@ qontain is pre-1.0. The isolation and broker paths are covered by more than
 370 tests and the end-to-end suites above, but the spec format may still
 change. Known gaps:
 
-- Compose `image:` is an OCI image; it does not yet resolve images built
-  with `qontain build`.
 - Accepted in specs but not enforced: `permissions.filesystem`,
   `resources.gpu`, `replicas` above 1 and compose `networks`. Mount what an
   agent should see with `volumes:` instead.
