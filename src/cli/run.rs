@@ -1,7 +1,10 @@
 use clap::Args;
 use qontain::network::broker::AgentPolicy;
-use qontain::runtime::container::{BrokerHandle, StartConfig};
+use qontain::runtime::StartConfig;
+use qontain::runtime::broker_session::{self, BrokerSession};
+use qontain::runtime::budget_monitor::MonitoredAgent;
 use qontain::runtime::orchestrator::Orchestrator;
+use qontain::runtime::signals::StopSignals;
 use qontain::spec::agent::{PortMapping, VolumeMount, validate_ports};
 use qontain::spec::{AgentName, AgentSpec, Budget};
 use std::ffi::OsString;
@@ -67,14 +70,15 @@ pub async fn execute(args: RunArgs) -> anyhow::Result<()> {
     println!("  Ports: {:?}", prepared.ports);
 
     let runtime = super::runtime().await?;
-    let broker = if qontain::mode::mock_runtime() {
+    // Installed before anything starts: until then SIGINT/SIGTERM kill the
+    // process on the spot and leave the sandbox and broker behind.
+    let mut signals = StopSignals::register()?;
+    let session = if qontain::mode::mock_runtime() {
         None
     } else {
         // Budgets are per run, as in compose.
         qontain::state::usage::UsageStore::new()?.reset(instance_name)?;
-        let (broker, port) = Orchestrator::start_run_broker().await?;
-        Orchestrator::prepare_agent_broker(&broker, instance_name, spec).await?;
-        Some((broker, port))
+        Some(BrokerSession::start_for_run().await?)
     };
 
     let config = StartConfig {
@@ -82,17 +86,34 @@ pub async fn execute(args: RunArgs) -> anyhow::Result<()> {
         ports: prepared.ports.clone(),
         env: args.env.clone(),
         network: None,
-        detach: args.detach,
-        broker_port: broker.as_ref().map(|(_, port)| *port),
-        broker: broker.as_ref().map(|(b, _)| BrokerHandle(b.clone())),
+        broker: session.as_ref().map(BrokerSession::handle),
     };
 
-    let container_id = runtime.start_agent(spec, &config).await?;
+    if let Some(session) = &session {
+        session.expect_agent();
+    }
+    let started = tokio::select! {
+        started = runtime.start_agent(spec, &config) => started,
+        signal = signals.recv() => {
+            // The interrupted start may have created the agent already.
+            let _ = runtime.stop_agent(instance_name, true, 0).await;
+            Err(anyhow::anyhow!("{signal} received during startup"))
+        }
+    };
+    let container_id = match started {
+        Ok(id) => id,
+        Err(e) => {
+            if let Some(session) = &session {
+                session.broker().registration_done();
+            }
+            return Err(e);
+        }
+    };
 
-    if let Some((broker, _)) = &broker {
+    if let Some(session) = &session {
         let state = qontain::state::StateStore::new()?;
-        Orchestrator::register_agent_policy(
-            broker,
+        broker_session::register_agent_policy(
+            session.broker(),
             state.get_agent(&container_id)?,
             AgentPolicy {
                 agent_name: instance_name.to_string(),
@@ -104,21 +125,28 @@ pub async fn execute(args: RunArgs) -> anyhow::Result<()> {
         )
         .await;
         if let Some(budget) = spec.budget.clone() {
-            Orchestrator::spawn_budget_monitor(vec![(
-                container_id.clone(),
-                instance_name.to_string(),
+            Orchestrator::spawn_budget_monitor(vec![MonitoredAgent {
+                id: container_id.clone(),
+                name: instance_name.to_string(),
                 budget,
-                Orchestrator::now_secs(),
-            )])?;
+                started_at: qontain::runtime::now_secs(),
+            }])
+            .await?;
         }
     }
 
     let short_id = &container_id[..container_id.len().min(12)];
-    if config.detach {
+    if args.detach {
         println!("Agent started in background: {short_id}");
     } else {
         println!("Agent running: {short_id}");
-        let attached = runtime.attach(&container_id).await;
+        let attached = tokio::select! {
+            attached = runtime.attach(&container_id) => attached,
+            signal = signals.recv() => {
+                println!("{signal} received; stopping {instance_name}");
+                Ok(())
+            }
+        };
         // The broker lives in this process, so the agent stops with it.
         let _ = runtime.stop_agent(&container_id, false, 3).await;
         attached?;

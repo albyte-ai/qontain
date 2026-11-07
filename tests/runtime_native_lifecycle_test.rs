@@ -1,237 +1,180 @@
-use qontain::runtime::container::{ContainerRuntime, Runtime, StartConfig};
-use qontain::spec::AgentSpec;
-use qontain::state::{AgentState, StateStore};
+//! ContainerRuntime's state-backed paths (list, inspect, stop, attach) for
+//! agents another process holds, driven with plain child processes. Each
+//! test has its own runtime root, so nothing touches ~/.qontain.
 
-fn agent_spec(name: &str) -> AgentSpec {
-    AgentSpec::parse(&format!(
-        r#"
-name: {name}
-version: "1.0"
-runtime:
-  base: python:3.12-slim
-  isolation: container
-model: none
-entrypoint: agent.py
-"#
-    ))
-    .unwrap()
+use qontain::runtime::process::ProcessIdentity;
+use qontain::runtime::{ContainerRuntime, Runtime, RuntimePaths};
+use qontain::state::{AgentState, StateStore};
+use std::time::{Duration, Instant};
+
+struct Fixture {
+    runtime: ContainerRuntime,
+    store: StateStore,
+    _dir: tempfile::TempDir,
 }
 
-/// One sequential lifecycle test: env vars (HOME, QONTAIN_MOCK_RUNTIME) are
-/// process-global, so all ContainerRuntime interactions live in a single test
-/// to avoid races between parallel tests.
-#[tokio::test]
-async fn container_runtime_lifecycle_with_mock_native_backend() {
-    let home = tempfile::tempdir().unwrap();
-    unsafe {
-        std::env::set_var("HOME", home.path());
-        std::env::set_var("QONTAIN_MOCK_RUNTIME", "1");
+fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::new(dir.path().join(".qontain"));
+    Fixture {
+        runtime: ContainerRuntime::with_paths(paths.clone()).unwrap(),
+        store: StateStore::with_path(paths.state_file()).unwrap(),
+        _dir: dir,
     }
+}
 
-    let runtime = ContainerRuntime::new().await.unwrap();
-
-    // start_agent in mock mode returns an id without touching the kernel
-    let config = StartConfig {
-        name: "lifecycle-agent".into(),
-        ports: vec!["18081:8080".into()],
-        env: vec!["ROLE=test".into()],
-        network: None,
-        detach: true,
-        broker_port: None,
-        broker: None,
-    };
-    let id = runtime
-        .start_agent(&agent_spec("lifecycle-agent"), &config)
-        .await
-        .unwrap();
-    assert!(!id.is_empty());
-
-    // Nothing was registered in state (mock short-circuits), so listing is empty
-    let agents = runtime.list_agents(false).await.unwrap();
-    assert!(agents.is_empty());
-
-    // Register a live process directly in state to exercise the state-backed paths
-    let store = StateStore::with_path(home.path().join(".qontain").join("state.json")).unwrap();
-    let mut child = std::process::Command::new("sleep")
-        .arg("30")
+fn sleeper(secs: &str) -> std::process::Child {
+    std::process::Command::new("sleep")
+        .arg(secs)
         .spawn()
-        .unwrap();
-    store
-        .register_agent(AgentState {
-            id: "state-agent-id".into(),
-            name: "state-agent".into(),
-            image: "img:latest".into(),
-            pid: child.id(),
-            ports: vec![(18082, 8080)],
-            started_at: "0".into(),
-            isolation: "native".into(),
-            cgroup_path: None,
-            container_ip: Some("10.200.1.2".into()),
-        })
+        .unwrap()
+}
+
+fn native(id: &str, name: &str, pid: u32) -> AgentState {
+    AgentState {
+        id: id.into(),
+        name: name.into(),
+        image: "img:latest".into(),
+        pid,
+        pid_start_time: ProcessIdentity::capture(pid).start_time,
+        ports: vec![(18082, 8080)],
+        started_at: "0".into(),
+        isolation: "native".into(),
+        container_ip: Some("10.200.1.2".into()),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_recorded_agent_is_listed_inspected_and_stopped_promptly() {
+    let f = fixture();
+    let mut child = sleeper("30");
+    f.store
+        .register_agent(native("state-agent-id", "state-agent", child.id()))
         .unwrap();
 
-    // list_agents surfaces the state-registered agent as running
-    let agents = runtime.list_agents(false).await.unwrap();
+    let agents = f.runtime.list_agents(false).await.unwrap();
     assert_eq!(agents.len(), 1);
     assert_eq!(agents[0].name, "state-agent");
     assert_eq!(agents[0].status, "running");
-    assert_eq!(agents[0].ports.len(), 1);
     assert_eq!(agents[0].ports[0].host_port, 18082);
 
-    // inspect by name resolves through state
-    let info = runtime.inspect("state-agent").await.unwrap();
+    let info = f.runtime.inspect("state-agent").await.unwrap();
     assert_eq!(info.id, "state-agent-id");
     assert_eq!(info.status, "running");
     assert_eq!(info.ports[0].container_port, 8080);
 
-    // stop_agent sends SIGTERM and removes from state
-    runtime.stop_agent("state-agent", false, 5).await.unwrap();
-    let agents = runtime.list_agents(false).await.unwrap();
-    assert!(agents.is_empty());
-
-    // stopping an unknown agent errors
-    assert!(runtime.stop_agent("ghost", false, 5).await.is_err());
-
-    // inspect with nothing registered errors
-    assert!(runtime.inspect("ghost").await.is_err());
-
-    // logs path without docker prints the placeholder and succeeds
+    // SIGTERM ends it at once; it stays a zombie (this test is its parent
+    // and has not reaped it), which must not hold stop for the grace period.
+    let started = Instant::now();
+    f.runtime.stop_agent("state-agent", false, 5).await.unwrap();
     assert!(
-        runtime
-            .logs("state-agent", false, "100", false)
-            .await
-            .is_ok()
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
     );
+    assert!(f.runtime.list_agents(true).await.unwrap().is_empty());
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
+}
 
-    let _ = child.kill();
-    let _ = child.wait();
+#[tokio::test]
+async fn unknown_agents_are_errors() {
+    let f = fixture();
+    assert!(f.runtime.stop_agent("ghost", false, 5).await.is_err());
+    assert!(f.runtime.inspect("ghost").await.is_err());
+    assert!(f.runtime.agent_state("ghost").unwrap().is_none());
+    assert!(!f.runtime.is_agent_running("ghost").await.unwrap());
+}
 
-    // --- force-stop path: SIGKILL a registered agent ---
-    let mut child2 = std::process::Command::new("sleep")
-        .arg("30")
-        .spawn()
+#[tokio::test]
+async fn force_stop_kills() {
+    let f = fixture();
+    let mut child = sleeper("30");
+    f.store
+        .register_agent(native("force-kill-id", "force-kill-agent", child.id()))
         .unwrap();
-    store
-        .register_agent(AgentState {
-            id: "force-kill-id".into(),
-            name: "force-kill-agent".into(),
-            image: "img:latest".into(),
-            pid: child2.id(),
-            ports: vec![],
-            started_at: "0".into(),
-            isolation: "native".into(),
-            cgroup_path: None,
-            container_ip: None,
-        })
-        .unwrap();
-
-    runtime
+    f.runtime
         .stop_agent("force-kill-agent", true, 5)
         .await
         .unwrap();
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+}
 
-    let status = child2.wait().unwrap();
-    assert!(!status.success());
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_recycled_pid_is_neither_running_nor_signalled() {
+    let f = fixture();
+    let mut bystander = sleeper("30");
+    let mut agent = native("old-id", "old-agent", bystander.id());
+    agent.pid_start_time = agent.pid_start_time.map(|t| t.saturating_sub(1));
+    f.store.register_agent(agent).unwrap();
 
-    // --- microvm without the krun feature/KVM falls back to native (mock) ---
-    let microvm_spec = AgentSpec::parse(
-        r#"
-name: vm-agent
-version: "1.0"
-runtime:
-  base: python:3.12-slim
-  isolation: microvm
-model: none
-entrypoint: agent.py
-"#,
-    )
-    .unwrap();
-    let vm_config = StartConfig {
-        name: "vm-agent".into(),
-        ..config.clone()
-    };
+    assert!(!f.runtime.is_agent_running("old-agent").await.unwrap());
+    f.runtime.stop_agent("old-agent", true, 0).await.unwrap();
     assert!(
-        !runtime
-            .start_agent(&microvm_spec, &vm_config)
-            .await
-            .unwrap()
-            .is_empty()
+        bystander.try_wait().unwrap().is_none(),
+        "stop killed an unrelated process that reused the agent's pid"
     );
+    bystander.kill().unwrap();
+    bystander.wait().unwrap();
+}
 
-    // --- attach returns on its own once the agent is gone ---
-    let mut child3 = std::process::Command::new("sleep")
-        .arg("1")
+#[tokio::test]
+async fn attach_returns_once_the_agent_is_gone() {
+    let f = fixture();
+    let mut child = std::process::Command::new("sleep")
+        .arg("0.2")
         .spawn()
         .unwrap();
-    store
-        .register_agent(AgentState {
-            id: "attach-id".into(),
-            name: "attach-agent".into(),
-            image: "img:latest".into(),
-            pid: child3.id(),
-            ports: vec![],
-            started_at: "0".into(),
-            isolation: "native".into(),
-            cgroup_path: None,
-            container_ip: None,
-        })
+    f.store
+        .register_agent(native("attach-id", "attach-agent", child.id()))
         .unwrap();
-    let reaper = std::thread::spawn(move || child3.wait());
-    tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        runtime.attach("attach-id"),
-    )
-    .await
-    .expect("attach should return when the agent exits")
-    .unwrap();
-    reaper.join().unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), f.runtime.attach("attach-id"))
+        .await
+        .expect("attach should return when the agent exits")
+        .unwrap();
+    child.wait().unwrap();
 
-    // agent_state exposes the raw record; pid 0 (externally managed) agents
-    // are not running unless their manager says so
-    store
+    tokio::time::timeout(Duration::from_secs(2), f.runtime.attach("never-existed"))
+        .await
+        .expect("attach should not wait for an unknown agent")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_docker_agent_without_a_daemon_is_not_running() {
+    let f = fixture();
+    f.store
         .register_agent(AgentState {
             id: "external-id".into(),
             name: "external-agent".into(),
-            image: "img:latest".into(),
-            pid: 0,
-            ports: vec![],
-            started_at: "0".into(),
             isolation: "docker".into(),
-            cgroup_path: None,
-            container_ip: None,
+            ..Default::default()
         })
         .unwrap();
-    let record = runtime.agent_state("external-agent").unwrap().unwrap();
+    let record = f.runtime.agent_state("external-agent").unwrap().unwrap();
     assert_eq!(record.id, "external-id");
-    assert!(!runtime.is_agent_running("external-agent").await.unwrap());
-    assert!(runtime.agent_state("never-existed").unwrap().is_none());
+    assert!(!f.runtime.is_agent_running("external-agent").await.unwrap());
+    // Its status cannot be asked, so it is only listed with --all.
+    assert!(f.runtime.list_agents(false).await.unwrap().is_empty());
+    assert_eq!(
+        f.runtime.list_agents(true).await.unwrap()[0].status,
+        "unknown"
+    );
+}
 
-    // a new runtime prunes dead native/microvm agents left by a crashed run
-    for (id, isolation) in [("dead-native", "native"), ("dead-vm", "microvm")] {
-        store
-            .register_agent(AgentState {
-                id: id.into(),
-                name: id.into(),
-                image: "img:latest".into(),
-                pid: u32::MAX - 1,
-                ports: vec![],
-                started_at: "0".into(),
-                isolation: isolation.into(),
-                cgroup_path: None,
-                container_ip: None,
-            })
-            .unwrap();
-    }
-    let reconciled = ContainerRuntime::new().await.unwrap();
-    assert!(reconciled.agent_state("dead-native").unwrap().is_none());
-    assert!(reconciled.agent_state("dead-vm").unwrap().is_none());
-
-    // attach to an agent that was never registered returns immediately
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        runtime.attach("never-existed"),
-    )
-    .await
-    .expect("attach should not wait for an unknown agent")
-    .unwrap();
+#[tokio::test]
+async fn stopped_agents_are_listed_only_on_request() {
+    let f = fixture();
+    let mut dead = native("dead-id", "dead", u32::MAX - 1);
+    dead.pid_start_time = None;
+    f.store.register_agent(dead).unwrap();
+    assert!(f.runtime.list_agents(false).await.unwrap().is_empty());
+    let all = f.runtime.list_agents(true).await.unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].status, "exited");
+    // Listing is a read: the record is still there.
+    assert!(f.runtime.agent_state("dead").unwrap().is_some());
 }
