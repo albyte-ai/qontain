@@ -54,21 +54,23 @@ pub async fn execute(args: LogsArgs) -> anyhow::Result<()> {
     }
 
     let mut out = std::io::stdout().lock();
-    for line in qontain::tail::last_lines(&path, args.tail, 64 << 20)? {
+    // Follow from where the tail was read, not from wherever the file has
+    // grown to by then, so no line appended in between is lost.
+    let (lines, end) = qontain::tail::last_lines_and_end(&path, args.tail, 64 << 20)?;
+    for line in lines {
         writeln!(out, "{}", sanitize(&line))?;
     }
     out.flush()?;
     drop(out);
     if args.follow {
-        follow(&path).await?;
+        follow(&path, end).await?;
     }
     Ok(())
 }
 
 /// Print what is appended to `path` until Ctrl+C. Starts over if the file
 /// is truncated (a new run under the same name).
-async fn follow(path: &Path) -> anyhow::Result<()> {
-    let mut offset = std::fs::metadata(path)?.len();
+async fn follow(path: &Path, mut offset: u64) -> anyhow::Result<()> {
     let mut pending = Vec::new();
     loop {
         tokio::select! {
