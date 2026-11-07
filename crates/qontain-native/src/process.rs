@@ -54,10 +54,16 @@ pub(crate) fn reset_signals_for_exec() {
     }
 }
 
-/// Drop every capability of the calling process (async-signal-safe).
-/// Lowering capabilities is not a credential change that clears
-/// PR_SET_PDEATHSIG, unlike setuid.
-pub(crate) fn drop_all_capabilities() -> Result<(), i32> {
+/// Drop every capability of the calling supervisor except CAP_KILL
+/// (async-signal-safe). Lowering capabilities is not a credential change
+/// that clears PR_SET_PDEATHSIG, unlike setuid.
+///
+/// CAP_KILL stays because a supervisor runs as container root while the
+/// workload it forwards stop signals to has switched to its own uid: without
+/// the capability kill() fails with EPERM and the workload never hears of a
+/// stop. The supervisors live in the sandbox's user namespace, so the
+/// capability reaches only processes of this sandbox.
+pub(crate) fn drop_capabilities_but_kill() -> Result<(), i32> {
     #[repr(C)]
     struct Header {
         version: u32,
@@ -75,11 +81,20 @@ pub(crate) fn drop_all_capabilities() -> Result<(), i32> {
         version: LINUX_CAPABILITY_VERSION_3,
         pid: 0,
     };
-    let data = [Data {
-        effective: 0,
-        permitted: 0,
-        inheritable: 0,
-    }; 2];
+    const CAP_KILL: u32 = 5;
+    let kill = 1u32 << CAP_KILL;
+    let data = [
+        Data {
+            effective: kill,
+            permitted: kill,
+            inheritable: 0,
+        },
+        Data {
+            effective: 0,
+            permitted: 0,
+            inheritable: 0,
+        },
+    ];
     unsafe {
         libc::prctl(
             libc::PR_CAP_AMBIENT,
@@ -100,7 +115,7 @@ pub(crate) fn drop_all_capabilities() -> Result<(), i32> {
 /// is PID 1 of a namespace or a subreaper), and exit with its status.
 ///
 /// Used for the sandbox's init and for the shim outside the PID namespace.
-/// The supervisor keeps no capabilities, and gives up its copy of the
+/// The supervisor keeps only CAP_KILL, and gives up its copy of the
 /// report pipe so the parent sees end-of-file once the workload has exec'd.
 pub(crate) fn supervise(reporter: Reporter, spawn: impl FnOnce()) -> ! {
     // Block stop signals across fork so none arrives before the handler
@@ -120,7 +135,7 @@ pub(crate) fn supervise(reporter: Reporter, spawn: impl FnOnce()) -> ! {
         reporter.fail(Fail::last(Stage::Fork));
     }
     reporter.close();
-    let _ = drop_all_capabilities();
+    let _ = drop_capabilities_but_kill();
 
     FORWARD_TO.store(pid, Ordering::Relaxed);
     for signal in STOP_SIGNALS {
