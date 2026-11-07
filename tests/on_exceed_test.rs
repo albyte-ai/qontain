@@ -60,7 +60,7 @@ async fn over_budget_request(action: BudgetAction) -> Run {
         ))
         .await;
     broker
-        .register(AgentPolicy {
+        .try_register(AgentPolicy {
             agent_name: "a".into(),
             source_ips: vec!["127.0.0.1".into()],
             allowed_hosts: vec![format!("127.0.0.1:{}", up.port())],
@@ -73,7 +73,8 @@ async fn over_budget_request(action: BudgetAction) -> Run {
             }),
             tools_allowed: vec![],
         })
-        .await;
+        .await
+        .unwrap();
     let (addr, bound) = broker
         .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await

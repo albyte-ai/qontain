@@ -27,14 +27,15 @@ async fn unix_socket_requests_are_attributed_to_the_socket_agent() {
         UsageStore::with_path(dir.path().join("usage.json")).unwrap(),
     );
     broker
-        .register(AgentPolicy {
+        .try_register(AgentPolicy {
             agent_name: "worker".into(),
             source_ips: vec!["0.77.1.2".into()],
             allowed_hosts: vec![],
             budget: None,
             tools_allowed: vec!["lookup".into()],
         })
-        .await;
+        .await
+        .unwrap();
 
     let worker_sock = dir.path().join("worker.sock");
     let stranger_sock = dir.path().join("stranger.sock");

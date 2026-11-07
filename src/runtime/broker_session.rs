@@ -20,22 +20,21 @@ impl BrokerSession {
     /// optionally enable replay, declare the compose wires, bind, and serve.
     pub async fn start(compose: &ComposeSpec, replay: Option<ReplayCache>) -> Result<Self> {
         let wires = wire_targets(compose)?;
-        let broker = Arc::new(
-            EgressBroker::new(UsageStore::new()?)
-                .with_control_token(std::env::var("QONTAIN_CONTROL_TOKEN").ok()),
-        );
+        let mut broker = EgressBroker::new(UsageStore::new()?)
+            .with_control_token(std::env::var("QONTAIN_CONTROL_TOKEN").ok());
+        if let Some(cache) = replay {
+            broker = broker.with_replay(cache);
+            println!("  REPLAY MODE: serving recorded responses, no live egress");
+        }
+        let broker = Arc::new(broker);
 
         let run_id = format!("run-{}", &uuid::Uuid::new_v4().to_string()[..8]);
         let log = Arc::new(crate::state::events::EventLog::create(&run_id)?);
         broker.attach_event_log(log).await;
         println!("  Flight recorder: {run_id}");
 
-        if let Some(cache) = replay {
-            broker.enable_replay(cache).await;
-            println!("  REPLAY MODE: serving recorded responses, no live egress");
-        }
         for wire in wires {
-            broker.add_wire(wire).await;
+            broker.try_add_wire(wire).await?;
         }
 
         // Loopback, plus the addresses agents' traffic arrives at: the
@@ -112,15 +111,19 @@ impl BrokerSession {
 /// Register an agent's egress policy, keyed by its sandbox address so the
 /// broker can attribute every request to it. The wait `expect_agent` began
 /// ends when its guard is dropped, after this.
+///
+/// Fails if another agent already holds the address: its requests would
+/// otherwise be attributed (and budgeted) to the wrong agent.
 pub async fn register_agent_policy(
     broker: &EgressBroker,
     agent_state: Option<crate::state::AgentState>,
     mut policy: AgentPolicy,
-) {
+) -> Result<()> {
     if let Some(ip) = agent_state.and_then(|s| s.container_ip) {
         policy.source_ips = vec![ip];
-        broker.register(policy).await;
+        broker.try_register(policy).await?;
     }
+    Ok(())
 }
 
 /// The compose wires as broker routes. A wire goes to the first port its

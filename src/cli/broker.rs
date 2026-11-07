@@ -74,26 +74,26 @@ fn check_bind(addr: SocketAddr, auth_on: bool, insecure_public_bind: bool) -> an
 pub async fn apply_config(config: &BrokerConfig, broker: &EgressBroker) -> anyhow::Result<()> {
     for agent in &config.agents {
         broker
-            .register(AgentPolicy {
+            .try_register(AgentPolicy {
                 agent_name: agent.name.clone(),
                 source_ips: agent.source_ips.clone(),
                 allowed_hosts: agent.outbound.clone(),
                 budget: agent.budget.clone(),
                 tools_allowed: agent.tools.clone(),
             })
-            .await;
+            .await?;
     }
     for wire in &config.wires {
         let (from_agent, channel) = parse_wire_source(&wire.from)?;
         broker
-            .add_wire(Wire {
+            .try_add_wire(Wire {
                 from_agent: from_agent.to_string(),
                 channel,
                 to_agent: wire.to.clone(),
                 to_addr: wire.to_addr.clone(),
                 schema: wire.schema.clone(),
             })
-            .await;
+            .await?;
     }
     Ok(())
 }
@@ -204,6 +204,41 @@ pub async fn execute(args: BrokerArgs) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_conflicting_config_fails_instead_of_being_half_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = |name: &str| qontain::spec::broker::AgentConfig {
+            name: name.into(),
+            source_ips: vec!["10.0.0.5".into()],
+            outbound: vec![],
+            tools: vec![],
+            budget: None,
+        };
+        let shared_ip = BrokerConfig {
+            agents: vec![agent("a"), agent("b")],
+            wires: vec![],
+            max_total_cost_usd: None,
+        };
+        let broker = EgressBroker::new_insecure_for_tests(usage_store(&dir));
+        let err = apply_config(&shared_ip, &broker).await.unwrap_err();
+        assert!(format!("{err:#}").contains("10.0.0.5"), "{err:#}");
+
+        let wire = || qontain::spec::broker::WireConfig {
+            from: "a.out".into(),
+            to: "b".into(),
+            to_addr: "127.0.0.1:9".into(),
+            schema: None,
+        };
+        let duplicate_wire = BrokerConfig {
+            agents: vec![],
+            wires: vec![wire(), wire()],
+            max_total_cost_usd: None,
+        };
+        let broker = EgressBroker::new_insecure_for_tests(usage_store(&dir));
+        let err = apply_config(&duplicate_wire, &broker).await.unwrap_err();
+        assert!(err.to_string().contains("already wired"), "{err}");
+    }
 
     fn usage_store(dir: &tempfile::TempDir) -> UsageStore {
         UsageStore::with_path(dir.path().join("u.json")).unwrap()

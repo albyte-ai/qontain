@@ -57,7 +57,7 @@ async fn tripping_the_breaker_mid_burst_stops_every_later_request() {
     let broker = EgressBroker::new_insecure_for_tests(
         UsageStore::with_path(dir.path().join("u.json")).unwrap(),
     );
-    broker.register(policy(&up)).await;
+    broker.try_register(policy(&up)).await.unwrap();
     let breaker = broker.breaker();
     let (addr, bound) = broker
         .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
@@ -131,7 +131,7 @@ async fn unauthenticated_requests_never_reach_upstream_under_load() {
         UsageStore::with_path(dir.path().join("u.json")).unwrap(),
     )
     .with_auth_token(Some("s3cret".into()));
-    broker.register(policy(&up)).await;
+    broker.try_register(policy(&up)).await.unwrap();
     let (addr, bound) = broker
         .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await

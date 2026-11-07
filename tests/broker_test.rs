@@ -30,7 +30,7 @@ async fn start_broker(usage_path: std::path::PathBuf, policies: Vec<AgentPolicy>
     let usage = UsageStore::with_path(usage_path).unwrap();
     let broker = EgressBroker::new_insecure_for_tests(usage);
     for policy in policies {
-        broker.register(policy).await;
+        broker.try_register(policy).await.unwrap();
     }
     let (addr, bound) = broker
         .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
@@ -253,7 +253,7 @@ async fn unregister_removes_agent_policy() {
 
     let usage = UsageStore::with_path(dir.path().join("usage.json")).unwrap();
     let broker = EgressBroker::new_insecure_for_tests(usage);
-    broker.register(policy(&upstream, None)).await;
+    broker.try_register(policy(&upstream, None)).await.unwrap();
     broker.unregister("test-agent").await;
 
     let (addr, bound) = broker
@@ -445,14 +445,15 @@ async fn huge_response_body_is_truncated_in_recorder_but_relayed_whole() {
     let log = std::sync::Arc::new(EventLog::create_at("run-big", events_path.clone()).unwrap());
     broker.attach_event_log(log).await;
     broker
-        .register(AgentPolicy {
+        .try_register(AgentPolicy {
             agent_name: "a".into(),
             source_ips: vec!["127.0.0.1".into()],
             allowed_hosts: vec![format!("127.0.0.1:{}", up.port())],
             budget: None,
             tools_allowed: vec![],
         })
-        .await;
+        .await
+        .unwrap();
     let (addr, bound) = broker
         .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
@@ -551,14 +552,15 @@ async fn requests_during_registration_wait_for_the_agent_policy() {
     let late = broker.clone();
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        late.register(AgentPolicy {
+        late.try_register(AgentPolicy {
             agent_name: "late".into(),
             source_ips: vec!["127.0.0.1".into()],
             allowed_hosts: vec![],
             budget: None,
             tools_allowed: vec![],
         })
-        .await;
+        .await
+        .unwrap();
         drop(guard);
     });
     let resp = client.post(&url).body("{}").send().await.unwrap();

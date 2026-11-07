@@ -43,14 +43,15 @@ async fn streaming_response_arrives_incrementally() {
         UsageStore::with_path(dir.path().join("u.json")).unwrap(),
     );
     broker
-        .register(AgentPolicy {
+        .try_register(AgentPolicy {
             agent_name: "a".into(),
             source_ips: vec!["127.0.0.1".into()],
             allowed_hosts: vec![format!("127.0.0.1:{}", up.port())],
             budget: None,
             tools_allowed: vec![],
         })
-        .await;
+        .await
+        .unwrap();
     let (addr, bound) = broker
         .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
@@ -123,14 +124,15 @@ async fn streamed_sse_usage_is_metered_from_tail() {
     let broker =
         EgressBroker::new_insecure_for_tests(UsageStore::with_path(usage_path.clone()).unwrap());
     broker
-        .register(AgentPolicy {
+        .try_register(AgentPolicy {
             agent_name: "s".into(),
             source_ips: vec!["127.0.0.1".into()],
             allowed_hosts: vec![format!("127.0.0.1:{}", up.port())],
             budget: None,
             tools_allowed: vec![],
         })
-        .await;
+        .await
+        .unwrap();
     let (addr, bound) = broker
         .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
@@ -211,14 +213,15 @@ async fn meter(up: SocketAddr, request_body: &'static str) -> Metered {
         ))
         .await;
     broker
-        .register(AgentPolicy {
+        .try_register(AgentPolicy {
             agent_name: "m".into(),
             source_ips: vec!["127.0.0.1".into()],
             allowed_hosts: vec![format!("127.0.0.1:{}", up.port())],
             budget: None,
             tools_allowed: vec![],
         })
-        .await;
+        .await
+        .unwrap();
     let metrics = broker.metrics();
     let (addr, bound) = broker
         .bind(SocketAddr::from(([127, 0, 0, 1], 0)))

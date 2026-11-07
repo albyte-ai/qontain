@@ -55,17 +55,19 @@ async fn channel_message_routes_along_declared_wire() {
     let usage = UsageStore::with_path(dir.path().join("usage.json")).unwrap();
     let broker = EgressBroker::new_insecure_for_tests(usage);
     broker
-        .register(loopback_policy("researcher", None, vec![]))
-        .await;
+        .try_register(loopback_policy("researcher", None, vec![]))
+        .await
+        .unwrap();
     broker
-        .add_wire(Wire {
+        .try_add_wire(Wire {
             from_agent: "researcher".into(),
             channel: "findings".into(),
             to_agent: "coder".into(),
             to_addr: receiver.to_string(),
             schema: None,
         })
-        .await;
+        .await
+        .unwrap();
     let addr = serve(broker).await;
 
     let resp = reqwest::Client::new()
@@ -87,8 +89,9 @@ async fn channel_message_denied_without_wire() {
     let usage = UsageStore::with_path(dir.path().join("usage.json")).unwrap();
     let broker = EgressBroker::new_insecure_for_tests(usage);
     broker
-        .register(loopback_policy("researcher", None, vec![]))
-        .await;
+        .try_register(loopback_policy("researcher", None, vec![]))
+        .await
+        .unwrap();
     // No wires declared at all
     let addr = serve(broker).await;
 
@@ -151,8 +154,9 @@ async fn tool_call_dispatches_to_registered_backend() {
     let broker = EgressBroker::new_insecure_for_tests(usage)
         .with_tool_endpoint("search-alpha", &format!("http://{backend}/"));
     broker
-        .register(loopback_policy("worker", None, vec!["search-alpha".into()]))
-        .await;
+        .try_register(loopback_policy("worker", None, vec!["search-alpha".into()]))
+        .await
+        .unwrap();
     let addr = serve(broker).await;
 
     let resp = reqwest::Client::new()
@@ -176,8 +180,9 @@ async fn tool_call_denied_when_not_in_tools_allowed() {
     let usage = UsageStore::with_path(dir.path().join("usage.json")).unwrap();
     let broker = EgressBroker::new_insecure_for_tests(usage);
     broker
-        .register(loopback_policy("worker", None, vec!["web-search".into()]))
-        .await;
+        .try_register(loopback_policy("worker", None, vec!["web-search".into()]))
+        .await
+        .unwrap();
     let addr = serve(broker).await;
 
     let resp = reqwest::Client::new()
@@ -209,12 +214,13 @@ async fn tool_call_denied_once_max_tool_calls_reached() {
         on_exceed: BudgetAction::Stop,
     };
     broker
-        .register(loopback_policy(
+        .try_register(loopback_policy(
             "worker",
             Some(budget),
             vec!["search-beta".into()],
         ))
-        .await;
+        .await
+        .unwrap();
     let addr = serve(broker).await;
 
     let client = reqwest::Client::new();
@@ -246,8 +252,9 @@ async fn tool_call_without_backend_returns_501() {
     let usage = UsageStore::with_path(dir.path().join("usage.json")).unwrap();
     let broker = EgressBroker::new_insecure_for_tests(usage);
     broker
-        .register(loopback_policy("worker", None, vec!["ghost-tool".into()]))
-        .await;
+        .try_register(loopback_policy("worker", None, vec!["ghost-tool".into()]))
+        .await
+        .unwrap();
     let addr = serve(broker).await;
 
     let resp = reqwest::Client::new()
@@ -294,14 +301,15 @@ async fn flight_recorder_captures_egress_and_replay_serves_it() {
     let log = Arc::new(EventLog::create_at("run-rec", events_path.clone()).unwrap());
     broker.attach_event_log(log).await;
     broker
-        .register(AgentPolicy {
+        .try_register(AgentPolicy {
             agent_name: "researcher".into(),
             source_ips: vec!["127.0.0.1".into()],
             allowed_hosts: vec![format!("127.0.0.1:{}", upstream.port())],
             budget: None,
             tools_allowed: vec![],
         })
-        .await;
+        .await
+        .unwrap();
     let addr = serve(broker).await;
 
     let client = reqwest::Client::new();
@@ -339,14 +347,15 @@ async fn flight_recorder_captures_egress_and_replay_serves_it() {
     let replay_broker =
         EgressBroker::new_insecure_for_tests(usage2).with_replay(ReplayCache::from_events(&events));
     replay_broker
-        .register(AgentPolicy {
+        .try_register(AgentPolicy {
             agent_name: "researcher".into(),
             source_ips: vec!["127.0.0.1".into()],
             allowed_hosts: vec![format!("127.0.0.1:{}", upstream.port())],
             budget: None,
             tools_allowed: vec![],
         })
-        .await;
+        .await
+        .unwrap();
     let replay_addr = serve(replay_broker).await;
     let replay_url = format!(
         "http://{}/egress/127.0.0.1:{}/v1/messages",
@@ -388,8 +397,9 @@ async fn flight_recorder_captures_denials() {
     let log = Arc::new(EventLog::create_at("run-den", events_path.clone()).unwrap());
     broker.attach_event_log(log).await;
     broker
-        .register(loopback_policy("rogue", None, vec![]))
-        .await;
+        .try_register(loopback_policy("rogue", None, vec![]))
+        .await
+        .unwrap();
     let addr = serve(broker).await;
 
     let resp = reqwest::Client::new()
@@ -419,10 +429,11 @@ async fn schema_wire_delivers_conforming_and_rejects_nonconforming() {
     let usage = UsageStore::with_path(dir.path().join("usage.json")).unwrap();
     let broker = EgressBroker::new_insecure_for_tests(usage);
     broker
-        .register(loopback_policy("researcher", None, vec![]))
-        .await;
+        .try_register(loopback_policy("researcher", None, vec![]))
+        .await
+        .unwrap();
     broker
-        .add_wire(Wire {
+        .try_add_wire(Wire {
             from_agent: "researcher".into(),
             channel: "findings".into(),
             to_agent: "coder".into(),
@@ -436,7 +447,8 @@ async fn schema_wire_delivers_conforming_and_rejects_nonconforming() {
                 }
             })),
         })
-        .await;
+        .await
+        .unwrap();
     let addr = serve(broker).await;
     let client = reqwest::Client::new();
     let url = format!("http://{}/channels/findings", addr);
@@ -488,17 +500,19 @@ async fn schema_rejections_are_recorded_in_flight_recorder() {
     let log = Arc::new(EventLog::create_at("run-schema", events_path.clone()).unwrap());
     broker.attach_event_log(log).await;
     broker
-        .register(loopback_policy("researcher", None, vec![]))
-        .await;
+        .try_register(loopback_policy("researcher", None, vec![]))
+        .await
+        .unwrap();
     broker
-        .add_wire(Wire {
+        .try_add_wire(Wire {
             from_agent: "researcher".into(),
             channel: "findings".into(),
             to_agent: "coder".into(),
             to_addr: receiver.to_string(),
             schema: Some(serde_json::json!({"type": "object", "required": ["topic"]})),
         })
-        .await;
+        .await
+        .unwrap();
     let addr = serve(broker).await;
 
     let resp = reqwest::Client::new()
@@ -557,12 +571,13 @@ async fn failed_tool_calls_do_not_consume_the_tool_budget() {
         .with_tool_endpoint("flaky", &format!("http://{dead}/"))
         .with_tool_endpoint("ok", &format!("http://{live}/"));
     broker
-        .register(loopback_policy(
+        .try_register(loopback_policy(
             "worker",
             Some(tool_budget(1)),
             vec!["flaky".into(), "ok".into(), "nowhere".into()],
         ))
-        .await;
+        .await
+        .unwrap();
     let addr = serve(broker).await;
     let client = reqwest::Client::new();
     let call = |tool: &str| {
@@ -618,22 +633,24 @@ async fn tool_and_channel_responses_over_the_body_limit_are_refused() {
     .with_tool_endpoint("big", &format!("http://{big}/"))
     .with_tool_endpoint("small", &format!("http://{small}/"));
     broker
-        .register(loopback_policy(
+        .try_register(loopback_policy(
             "worker",
             None,
             vec!["big".into(), "small".into()],
         ))
-        .await;
+        .await
+        .unwrap();
     for (channel, to) in [("big", big), ("small", small)] {
         broker
-            .add_wire(Wire {
+            .try_add_wire(Wire {
                 from_agent: "worker".into(),
                 channel: channel.into(),
                 to_agent: "peer".into(),
                 to_addr: to.to_string(),
                 schema: None,
             })
-            .await;
+            .await
+            .unwrap();
     }
     let addr = serve(broker).await;
     let client = reqwest::Client::new();
@@ -671,17 +688,19 @@ async fn a_channel_whose_destination_drops_the_connection_is_a_502() {
         ))
         .await;
     broker
-        .register(loopback_policy("worker", None, vec![]))
-        .await;
+        .try_register(loopback_policy("worker", None, vec![]))
+        .await
+        .unwrap();
     broker
-        .add_wire(Wire {
+        .try_add_wire(Wire {
             from_agent: "worker".into(),
             channel: "out".into(),
             to_agent: "peer".into(),
             to_addr: dead.to_string(),
             schema: None,
         })
-        .await;
+        .await
+        .unwrap();
     let addr = serve(broker).await;
     let resp = reqwest::Client::new()
         .post(format!("http://{addr}/channels/out"))
@@ -736,14 +755,15 @@ async fn replay_serves_the_recorded_content_type_and_refuses_truncated_recording
         recorded("data: partial", true),
     ]));
     broker
-        .register(AgentPolicy {
+        .try_register(AgentPolicy {
             agent_name: "r".into(),
             source_ips: vec!["127.0.0.1".into()],
             allowed_hosts: vec!["api.example.com".into()],
             budget: None,
             tools_allowed: vec![],
         })
-        .await;
+        .await
+        .unwrap();
     let addr = serve(broker).await;
     let client = reqwest::Client::new();
     let url = format!("http://{addr}/egress/api.example.com/v1/messages");
