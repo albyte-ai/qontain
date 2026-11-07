@@ -246,14 +246,29 @@ fn stop_signals_reach_the_workload_and_its_status_comes_back() {
     let fixture = Fixture::new("signal");
     let script = "trap 'exit 42' TERM; echo up > /out/up; while :; do sleep 0.1; done";
     let mut sandbox = NativeContainer::start(&fixture.config("root-signal", script)).unwrap();
-    for _ in 0..100 {
-        if fixture.read("up").contains("up") {
-            break;
+    let started = (0..100).any(|_| {
+        let up = fixture.read("up").contains("up");
+        if !up {
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
+        up
+    });
+    assert!(started, "the workload never started");
+    // The supervisors run as container root and the workload as its own
+    // uid, so forwarding needs CAP_KILL: without it the signal is lost.
     sandbox.signal_stop().unwrap();
-    assert_eq!(sandbox.wait().unwrap(), 42);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let code = loop {
+        if let Some(code) = sandbox.try_wait().unwrap() {
+            break code;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "SIGTERM never reached the workload"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(code, 42);
     // Reaped: signalling again must not reach a recycled pid.
     sandbox.kill().unwrap();
 }
