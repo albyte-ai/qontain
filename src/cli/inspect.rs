@@ -1,6 +1,6 @@
 use super::text::sanitize;
 use clap::Args;
-use qontain::runtime::container::{PortInfo, Runtime};
+use qontain::runtime::{PortInfo, Runtime};
 use qontain::spec::{Budget, BudgetRemaining, ComposeSpec};
 use qontain::state::events::{Event, EventKind, EventLog};
 use qontain::state::usage::UsageStore;
@@ -41,8 +41,8 @@ struct Inspection {
     started_at: String,
     ports: Vec<PortInfo>,
     usage: Usage,
-    /// From the compose file of a running supervisor that declares this
-    /// agent; `None` when no such file is known.
+    /// The budget the agent was started with, or else the one a running
+    /// supervisor's compose file gives it; `None` when neither is known.
     budget: Option<Budget>,
     budget_remaining: Option<BudgetRemaining>,
     /// The newest recorded run with events from this agent.
@@ -73,7 +73,9 @@ struct ToolCall {
 pub async fn execute(args: InspectArgs, runtime: &dyn Runtime) -> anyhow::Result<()> {
     let info = runtime.inspect(&args.agent).await?;
     let usage = UsageStore::new()?.get(&info.name).unwrap_or_default();
-    let budget = compose_budget(&info.name);
+    // The budget the agent was started with, as recorded; a running
+    // supervisor's compose file for agents recorded without one.
+    let budget = info.budget.clone().or_else(|| compose_budget(&info.name));
     let elapsed = info
         .started_at
         .parse::<u64>()

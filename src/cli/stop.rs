@@ -1,5 +1,5 @@
 use clap::Args;
-use qontain::runtime::container::Runtime;
+use qontain::runtime::Runtime;
 
 #[derive(Args)]
 pub struct StopArgs {

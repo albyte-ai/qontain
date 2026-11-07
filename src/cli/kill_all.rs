@@ -17,7 +17,7 @@ pub struct KillAllArgs {
 }
 
 pub async fn execute(args: KillAllArgs) -> anyhow::Result<()> {
-    use qontain::runtime::container::{ContainerRuntime, Runtime};
+    use qontain::runtime::{ContainerRuntime, Runtime};
     use qontain::state::{StateStore, supervisor};
 
     let supervisors = supervisor::list_all()?;

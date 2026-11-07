@@ -169,7 +169,7 @@ async fn stop_and_remove_lifecycle() {
 /// left containers running and qontain-<name> networks orphaned).
 #[tokio::test]
 async fn stop_agent_force_reaps_docker_container_and_network() {
-    use qontain::runtime::container::{ContainerRuntime, Runtime};
+    use qontain::runtime::{ContainerRuntime, Runtime};
     use qontain::state::{AgentState, StateStore};
 
     let Some(docker) = backend().await else {

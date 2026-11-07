@@ -16,10 +16,8 @@ mod text;
 mod top;
 
 use clap::{Parser, Subcommand};
-use qontain::runtime::container::{
-    AgentInspectInfo, AgentInstance, ContainerRuntime, MockRuntime, NetworkStats, PortInfo,
-    Runtime, TokenUsage,
-};
+use qontain::runtime::testing::MockRuntime;
+use qontain::runtime::{AgentInspectInfo, AgentInstance, ContainerRuntime, PortInfo, Runtime};
 
 #[derive(Parser)]
 #[command(
@@ -122,20 +120,8 @@ fn create_mock_runtime() -> MockRuntime {
             status: "running".into(),
             started_at: "2026-01-01T00:00:00Z".into(),
             ports,
-            // `inspect` reads usage, budgets and tool calls from qontain's
-            // own records, not from these.
-            network_stats: NetworkStats {
-                bytes_in: 0,
-                bytes_out: 0,
-                active_connections: 0,
-            },
-            token_usage: TokenUsage {
-                total_tokens: 0,
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                total_cost: 0.0,
-            },
-            recent_tool_calls: vec![],
+            // `inspect` reads usage and tool calls from qontain's own
+            // records.
             budget: None,
         }),
     }
