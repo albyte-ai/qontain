@@ -6,8 +6,17 @@ through the broker, which it reaches on `QONTAIN_BROKER`
 (`http://127.0.0.1:9118` in the guest, relayed over vsock to a per-agent
 Unix socket). Allowlisted `outbound:` hosts are reached through the broker
 too; direct egress is always blocked. Published ports still listen on
-`127.0.0.1` only. The VMM process itself is not sandboxed on macOS, unlike
-on Linux. Design: [design/macos-microvm.md](design/macos-microvm.md).
+`127.0.0.1` only. Design: [design/macos-microvm.md](design/macos-microvm.md).
+
+By default the VMM process itself is not sandboxed on macOS, unlike on
+Linux. With `QONTAIN_MACOS_SANDBOX=1` it applies a sandbox profile to itself
+once libkrun is configured: no IP networking (it reaches the host only
+over Unix sockets), no executing other programs, and writes only to the
+agent's rootfs, run directory and volumes. To check it on your Mac:
+
+```
+QONTAIN_MACOS_SANDBOX=1 scripts/macos-e2e.sh --skip-setup
+```
 
 `scripts/macos-e2e.sh` installs libkrun and libkrunfw from the `slp/krun`
 Homebrew tap, builds qontain and the `qontain-guest` helper, signs qontain

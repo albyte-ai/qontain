@@ -35,6 +35,7 @@ microVM path or the broker need the end-to-end suites on a real host:
 |---|---|
 | `sudo scripts/microvm-e2e.sh target/release/qontain` | Linux with `/dev/kvm`, built with `--features krun` |
 | `sudo scripts/broker-e2e.sh target/release/qontain` | Same, plus outbound HTTPS |
+| `sudo scripts/docker-e2e.sh target/release/qontain` | Linux with Docker, built with `--features docker` |
 | `scripts/macos-e2e.sh` | Apple Silicon Mac |
 
 The Linux suites also run against vsock-only VMs with

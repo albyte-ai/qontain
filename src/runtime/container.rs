@@ -195,11 +195,19 @@ pub struct ContainerRuntime {
     /// the agent is stopped.
     #[cfg(any(native_sandbox, krun_any))]
     sandboxes: std::sync::Mutex<std::collections::HashMap<String, Sandbox>>,
-    /// Published ports of docker agents on internal networks, which docker
-    /// itself cannot publish. Dropping one closes its listeners.
+    /// What qontain holds for docker agents on internal networks: published
+    /// ports, which docker cannot publish there, and the host firewall.
+    /// Dropping an entry closes the listeners and removes the rules.
     #[cfg(feature = "docker")]
-    docker_ports:
-        std::sync::Mutex<std::collections::HashMap<String, super::port_forward::PortForwarder>>,
+    docker_ports: std::sync::Mutex<std::collections::HashMap<String, DockerLockdown>>,
+}
+
+#[cfg(feature = "docker")]
+#[derive(Default)]
+struct DockerLockdown {
+    _ports: Option<super::port_forward::PortForwarder>,
+    #[cfg(target_os = "linux")]
+    _firewall: Option<super::host_firewall::HostFirewall>,
 }
 
 /// A live native or microVM agent plus the loopback listeners that publish
@@ -700,6 +708,7 @@ impl ContainerRuntime {
             config.network.clone()
         };
         let mut broker_host = "host.docker.internal".to_string();
+        let mut lockdown_state = DockerLockdown::default();
         if lockdown
             && let (Some(network), Some(port), Some(broker)) =
                 (&network_mode, config.broker_port, &config.broker)
@@ -715,6 +724,19 @@ impl ContainerRuntime {
                     tracing::error!(error = %e, "Egress broker listener exited");
                 }
             });
+            #[cfg(target_os = "linux")]
+            if nix::unistd::geteuid().is_root() {
+                let bridge = docker.network_bridge(network).await?;
+                lockdown_state._firewall = Some(super::host_firewall::HostFirewall::lock(
+                    &bridge, &gateway, port,
+                )?);
+            } else {
+                eprintln!(
+                    "warning: not running as root, so docker agent {} can reach services \
+                     listening on this host; run qontain with sudo to block them",
+                    config.name
+                );
+            }
             broker_host = gateway;
         }
         let ports = if lockdown { Vec::new() } else { ports };
@@ -764,22 +786,36 @@ impl ContainerRuntime {
             extra_hosts,
         };
 
-        let container = docker.create_and_start(&docker_config).await?;
+        let container = match docker.create_and_start(&docker_config).await {
+            Ok(container) => container,
+            Err(e) => {
+                if config.broker_port.is_some() {
+                    let _ = docker
+                        .remove_network(&format!("qontain-{}", config.name))
+                        .await;
+                }
+                return Err(e);
+            }
+        };
 
         // Register in the state store so the orchestrator can look up the
         // container IP for broker policy registration, and so ps/inspect/
         // stop see docker agents uniformly with native ones.
         let info = docker.inspect_container(&container.id).await?;
         if lockdown && !config.ports.is_empty() {
-            let forwarder = super::port_forward::PortForwarder::start(
-                info.ip_address.parse()?,
-                &parse_port_pairs(&config.ports)?,
-            )
-            .await?;
+            lockdown_state._ports = Some(
+                super::port_forward::PortForwarder::start(
+                    info.ip_address.parse()?,
+                    &parse_port_pairs(&config.ports)?,
+                )
+                .await?,
+            );
+        }
+        if lockdown {
             self.docker_ports
                 .lock()
                 .unwrap()
-                .insert(container.id.clone(), forwarder);
+                .insert(container.id.clone(), lockdown_state);
         }
         self.state.register_agent(crate::state::AgentState {
             id: container.id.clone(),
@@ -903,7 +939,15 @@ impl ContainerRuntime {
             ports: vec![],
             volumes: vec![],
             vsock_ports: Some(vsock),
+            writable: [
+                rootfs.to_string_lossy().into_owned(),
+                run_dir.to_string_lossy().into_owned(),
+            ]
+            .into_iter()
+            .chain(shares.iter().map(|(_, host)| host.clone()))
+            .collect(),
             shares,
+            sandbox: microvm::sandbox_requested(),
         };
         let child = launch.command()?.spawn()?;
         let pid = child.id();
@@ -1103,6 +1147,8 @@ fn microvm_launch(
         volumes: vec![],
         vsock_ports: None,
         shares: vec![],
+        sandbox: false,
+        writable: vec![],
     };
     launch.into_vmm()
 }
