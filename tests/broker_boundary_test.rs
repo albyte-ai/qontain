@@ -47,14 +47,15 @@ async fn broker_allowing(hosts: Vec<String>) -> (SocketAddr, tempfile::TempDir) 
         UsageStore::with_path(dir.path().join("usage.json")).unwrap(),
     );
     broker
-        .register(AgentPolicy {
+        .try_register(AgentPolicy {
             agent_name: "agent".into(),
             source_ips: vec!["127.0.0.1".into()],
             allowed_hosts: hosts,
             budget: None,
             tools_allowed: vec![],
         })
-        .await;
+        .await
+        .unwrap();
     let (addr, bound) = broker
         .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await

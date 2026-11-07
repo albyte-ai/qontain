@@ -103,19 +103,30 @@ pub async fn execute(args: RunArgs) -> anyhow::Result<()> {
     let container_id = started?;
 
     if let Some(session) = &session {
-        let state = qontain::state::StateStore::new()?;
-        broker_session::register_agent_policy(
-            session.broker(),
-            state.get_agent(&container_id)?,
-            AgentPolicy {
-                agent_name: instance_name.to_string(),
-                source_ips: vec![],
-                allowed_hosts: spec.permissions.network.outbound.clone(),
-                budget: spec.budget.clone(),
-                tools_allowed: spec.broker_tools(),
-            },
-        )
-        .await;
+        let registered = match runtime.agent_state(&container_id) {
+            Ok(state) => {
+                broker_session::register_agent_policy(
+                    session.broker(),
+                    state,
+                    AgentPolicy {
+                        agent_name: instance_name.to_string(),
+                        source_ips: vec![],
+                        allowed_hosts: spec.permissions.network.outbound.clone(),
+                        budget: spec.budget.clone(),
+                        tools_allowed: spec.broker_tools(),
+                    },
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = registered {
+            // An agent the broker cannot attribute must not run.
+            let _ = runtime.stop_agent(&container_id, true, 0).await;
+            return Err(e.context(format!(
+                "cannot register agent {instance_name} with the broker"
+            )));
+        }
     }
     drop(registration);
     if let (Some(_), Some(budget)) = (&session, spec.budget.clone()) {

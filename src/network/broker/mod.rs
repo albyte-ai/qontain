@@ -239,13 +239,6 @@ impl EgressBroker {
         }
     }
 
-    /// Enter replay mode; prefer `with_replay`. Only the first cache is used.
-    pub async fn enable_replay(&self, cache: ReplayCache) {
-        if self.state.replay.set(cache).is_err() {
-            tracing::warn!("Replay is already enabled; ignoring another cache");
-        }
-    }
-
     /// Declare an allowed agent-to-agent wire. Each (agent, channel) has one
     /// destination; declaring a second is an error.
     pub async fn try_add_wire(&self, wire: Wire) -> Result<()> {
@@ -263,26 +256,11 @@ impl EgressBroker {
         Ok(())
     }
 
-    /// `try_add_wire`, logging a duplicate instead of returning it.
-    pub async fn add_wire(&self, wire: Wire) {
-        if let Err(e) = self.try_add_wire(wire).await {
-            tracing::error!(error = %e, "Wire not added");
-        }
-    }
-
     /// Register (or replace) an agent's policy, keyed by its source IPs. The
     /// agent's previous addresses stop being attributed to it. An address
     /// another agent already holds is refused.
     pub async fn try_register(&self, policy: AgentPolicy) -> Result<()> {
         self.state.attribution.register(policy).await
-    }
-
-    /// `try_register`, logging a refusal instead of returning it.
-    pub async fn register(&self, policy: AgentPolicy) {
-        let agent = policy.agent_name.clone();
-        if let Err(e) = self.try_register(policy).await {
-            tracing::error!(%agent, error = %e, "Agent policy not registered");
-        }
     }
 
     pub async fn unregister(&self, agent_name: &str) {

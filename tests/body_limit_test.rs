@@ -31,14 +31,15 @@ async fn post(max_body_bytes: Option<usize>, len: usize) -> (u16, String, tempfi
         broker = broker.with_max_body_bytes(max);
     }
     broker
-        .register(AgentPolicy {
+        .try_register(AgentPolicy {
             agent_name: "a".into(),
             source_ips: vec!["127.0.0.1".into()],
             allowed_hosts: vec![format!("127.0.0.1:{}", up.port())],
             budget: None,
             tools_allowed: vec![],
         })
-        .await;
+        .await
+        .unwrap();
     let (addr, bound) = broker
         .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await

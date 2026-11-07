@@ -348,7 +348,12 @@ impl Orchestrator {
                         tools_allowed: spec.broker_tools(),
                     },
                 )
-                .await;
+                .await
+                .map_err(|e| {
+                    e.context(format!(
+                        "cannot register agent {agent_name} with the broker"
+                    ))
+                })?;
             }
             drop(registration);
 

@@ -43,7 +43,7 @@ async fn auth_required_rejects_without_token_allows_with() {
         UsageStore::with_path(dir.path().join("u.json")).unwrap(),
     )
     .with_auth_token(Some("s3cret".into()));
-    broker.register(policy(&up)).await;
+    broker.try_register(policy(&up)).await.unwrap();
     let addr = serve(broker).await;
     let url = format!("http://{}/egress/127.0.0.1:{}/v1/messages", addr, up.port());
     let c = reqwest::Client::new();
@@ -100,7 +100,7 @@ async fn auth_disabled_by_default_and_empty_token() {
         UsageStore::with_path(dir.path().join("u.json")).unwrap(),
     )
     .with_auth_token(Some("".into()));
-    broker.register(policy(&up)).await;
+    broker.try_register(policy(&up)).await.unwrap();
     let addr = serve(broker).await;
     let ok = reqwest::Client::new()
         .post(format!(
@@ -122,7 +122,7 @@ async fn circuit_breaker_halts_all_egress_with_503() {
     let broker = EgressBroker::new_insecure_for_tests(
         UsageStore::with_path(dir.path().join("u.json")).unwrap(),
     );
-    broker.register(policy(&up)).await;
+    broker.try_register(policy(&up)).await.unwrap();
     let breaker = broker.breaker();
     let addr = serve(broker).await;
     let url = format!("http://{}/egress/127.0.0.1:{}/v1/messages", addr, up.port());
@@ -158,7 +158,7 @@ async fn breaker_control_endpoint_trips_and_resets_at_runtime() {
         UsageStore::with_path(dir.path().join("u.json")).unwrap(),
     )
     .with_control_token(Some("operator".into()));
-    broker.register(policy(&up)).await;
+    broker.try_register(policy(&up)).await.unwrap();
     let addr = serve(broker).await;
     let c = reqwest::Client::new();
     let egress = format!("http://{}/egress/127.0.0.1:{}/v1/messages", addr, up.port());
@@ -214,7 +214,7 @@ async fn breaker_control_requires_auth_when_enabled() {
     )
     .with_auth_token(Some("s3cret".into()))
     .with_control_token(Some("operator".into()));
-    broker.register(policy(&up)).await;
+    broker.try_register(policy(&up)).await.unwrap();
     let addr = serve(broker).await;
     let c = reqwest::Client::new();
     let ctl = format!("http://{}/control/breaker", addr);
@@ -242,7 +242,7 @@ async fn breaker_control_rejects_malformed_body() {
         UsageStore::with_path(dir.path().join("u.json")).unwrap(),
     )
     .with_control_token(Some("operator".into()));
-    broker.register(policy(&up)).await;
+    broker.try_register(policy(&up)).await.unwrap();
     let addr = serve(broker).await;
     let r = reqwest::Client::new()
         .post(format!("http://{}/control/breaker", addr))
@@ -264,7 +264,7 @@ async fn metrics_open_by_default_even_with_auth_on() {
         UsageStore::with_path(dir.path().join("u.json")).unwrap(),
     )
     .with_auth_token(Some("s3cret".into()));
-    broker.register(policy(&up)).await;
+    broker.try_register(policy(&up)).await.unwrap();
     let addr = serve(broker).await;
     let c = reqwest::Client::new();
     assert_eq!(
@@ -294,7 +294,7 @@ async fn metrics_auth_opt_in_requires_token() {
     )
     .with_auth_token(Some("s3cret".into()))
     .with_metrics_auth(true);
-    broker.register(policy(&up)).await;
+    broker.try_register(policy(&up)).await.unwrap();
     let addr = serve(broker).await;
     let c = reqwest::Client::new();
 
@@ -341,7 +341,7 @@ async fn metrics_auth_flag_noop_without_token() {
         UsageStore::with_path(dir.path().join("u.json")).unwrap(),
     )
     .with_metrics_auth(true); // no with_auth_token
-    broker.register(policy(&up)).await;
+    broker.try_register(policy(&up)).await.unwrap();
     let addr = serve(broker).await;
     assert_eq!(
         reqwest::Client::new()
@@ -362,7 +362,7 @@ async fn the_broker_token_is_accepted_in_its_own_header_or_as_any_case_bearer() 
         UsageStore::with_path(dir.path().join("u.json")).unwrap(),
     )
     .with_auth_token(Some("s3cret".into()));
-    broker.register(policy(&up)).await;
+    broker.try_register(policy(&up)).await.unwrap();
     let addr = serve(broker).await;
     let url = format!("http://{}/egress/127.0.0.1:{}/v1/messages", addr, up.port());
     let c = reqwest::Client::new();

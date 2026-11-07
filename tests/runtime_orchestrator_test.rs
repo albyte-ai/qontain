@@ -360,7 +360,9 @@ async fn agent_policies_register_by_sandbox_address_and_end_the_wait() {
     // No address known: nothing is registered, and the wait still ends
     // with the guard.
     let guard = broker.expect_registration();
-    broker_session::register_agent_policy(&broker, Some(state(None)), policy()).await;
+    broker_session::register_agent_policy(&broker, Some(state(None)), policy())
+        .await
+        .unwrap();
     drop(guard);
     let started = std::time::Instant::now();
     let body = client
@@ -375,7 +377,9 @@ async fn agent_policies_register_by_sandbox_address_and_end_the_wait() {
     assert!(started.elapsed() < std::time::Duration::from_secs(1));
 
     let guard = broker.expect_registration();
-    broker_session::register_agent_policy(&broker, Some(state(Some("127.0.0.1"))), policy()).await;
+    broker_session::register_agent_policy(&broker, Some(state(Some("127.0.0.1"))), policy())
+        .await
+        .unwrap();
     drop(guard);
     let body = client
         .post(&url)
@@ -386,4 +390,15 @@ async fn agent_policies_register_by_sandbox_address_and_end_the_wait() {
         .await
         .unwrap();
     assert!(body.contains("allowlist"), "{body}");
+
+    // Another agent claiming the same address is refused, not silently
+    // dropped: its requests would be billed to "solo".
+    let other = AgentPolicy {
+        agent_name: "other".into(),
+        ..policy()
+    };
+    let err = broker_session::register_agent_policy(&broker, Some(state(Some("127.0.0.1"))), other)
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("127.0.0.1"), "{err:#}");
 }
