@@ -295,8 +295,8 @@ impl MountPlan {
             open_in_root(&root, &[c"proc"], true)?;
         }
         for volume in &self.volumes {
-            let components: Vec<&CStr> = volume.components.iter().map(|c| c.as_c_str()).collect();
-            let target = open_in_root(&root, &components, volume.is_dir)?;
+            let components = &volume.components;
+            let target = open_in_root(&root, components, volume.is_dir)?;
             let target_path = FdPath::new(target.as_raw_fd());
             check(
                 unsafe {
@@ -314,7 +314,7 @@ impl MountPlan {
             // refers to the directory under the new mount, so re-resolve
             // the path to reach the mount itself.
             drop(target);
-            let mounted = open_in_root(&root, &components, volume.is_dir)
+            let mounted = open_in_root(&root, components, volume.is_dir)
                 .map_err(|Fail(_, e)| Fail(Stage::RemountVolume, e))?;
             let mounted_path = FdPath::new(mounted.as_raw_fd());
             check(
@@ -381,6 +381,24 @@ impl MountPlan {
     /// Stage 2, as the sandbox's root in its own namespaces: mount /proc and
     /// make the root `/`, detaching the host's tree.
     pub fn enter_root(&self) -> Result<(), Fail> {
+        // Copied into this user namespace's mount namespace, the root mount
+        // is MNT_LOCKED, and pivot_root refuses a locked new root. A
+        // recursive bind of it is not locked itself, while it keeps the
+        // locked read-only/nosuid/nodev flags and its submounts (volumes,
+        // /dev, /tmp) stay locked.
+        let root = self.root.as_ptr();
+        check(
+            unsafe {
+                libc::mount(
+                    root,
+                    root,
+                    std::ptr::null(),
+                    libc::MS_BIND | libc::MS_REC,
+                    std::ptr::null(),
+                )
+            },
+            Stage::BindRoot,
+        )?;
         check(
             unsafe {
                 libc::mount(
@@ -447,14 +465,15 @@ fn open_dir(dirfd: RawFd, name: &CStr, stage: Stage) -> Result<OwnedFd, Fail> {
 /// directories (and, when `is_dir` is false, a missing final file), without
 /// following any symlink. A symlink anywhere fails with ENOTDIR or ELOOP.
 /// Async-signal-safe.
-pub(crate) fn open_in_root(
+pub(crate) fn open_in_root<C: AsRef<CStr>>(
     root: &OwnedFd,
-    components: &[&CStr],
+    components: &[C],
     is_dir: bool,
 ) -> Result<OwnedFd, Fail> {
     let stage = Stage::MountPoint;
     let mut current: Option<OwnedFd> = None;
     for (i, name) in components.iter().enumerate() {
+        let name = name.as_ref();
         let parent = current.as_ref().unwrap_or(root).as_raw_fd();
         let last = i + 1 == components.len();
         let next = if !last || is_dir {

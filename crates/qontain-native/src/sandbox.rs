@@ -119,6 +119,10 @@ impl NativeContainer {
         Self::start_with(config, &SandboxOptions::default())
     }
 
+    /// Start a sandbox. Call from a thread that lives as long as the
+    /// sandbox should (e.g. a tokio worker, not `spawn_blocking`): the
+    /// kernel's parent-death signal follows the forking thread, so the
+    /// sandbox is killed when that thread exits.
     pub fn start_with(config: &NativeContainerConfig, options: &SandboxOptions) -> Result<Self> {
         tracing::info!(name = %config.name, "Starting native container");
         crate::validate_name(&config.name)?;
@@ -143,12 +147,15 @@ impl NativeContainer {
         let hostname = CString::new(config.name.as_str())?;
 
         // Host state, each part undone by its Drop if a later step fails.
-        let layer = Layer::prepare(&config.name, &options.rootfs)?;
+        // The network goes first: its veth is named after the sandbox, so
+        // creating it fails while a sandbox of this name is alive, and only
+        // then are a leftover layer and cgroup of that name treated as stale.
         let network = ContainerNetwork::setup_host_side(&NetworkConfig {
             container_name: config.name.clone(),
             allowed_outbound: config.allowed_outbound.clone(),
             broker_port: config.broker_port,
         })?;
+        let layer = Layer::prepare(&config.name, &options.rootfs)?;
         let id_map = IdMap::for_slot(network.slot());
         let workload_uid = id_map.host_id(options.uid).expect("uid checked above");
         let cgroup = Cgroup::create(
@@ -352,7 +359,7 @@ impl Payload {
         if landlock.is_none() {
             tracing::warn!(
                 name = %config.name,
-                "Landlock is unavailable on this kernel; the VMM's writes are confined only by its uid"
+                "Landlock (ABI 2+, Linux 5.19+) is unavailable; the VMM's writes are confined only by its uid"
             );
         }
         Ok(Payload::Vmm {
@@ -380,6 +387,9 @@ fn child1(plan: &ChildPlan, ready: RawFd, go: RawFd, reporter: Reporter) -> ! {
         if libc::getppid() != plan.parent {
             libc::_exit(child::EXIT_SETUP_FAILED);
         }
+    }
+    child::close_fds_except([ready, go, reporter.fd()]);
+    unsafe {
         check(
             libc::unshare(libc::CLONE_NEWNS),
             Stage::UnshareMountNamespace,
@@ -417,12 +427,35 @@ fn child1(plan: &ChildPlan, ready: RawFd, go: RawFd, reporter: Reporter) -> ! {
         check(libc::unshare(libc::CLONE_NEWCGROUP), Stage::UnshareCgroup)
             .unwrap_or_else(|f| r.fail(f));
     }
-    process::supervise(reporter, || init(plan, reporter))
+    // Init cannot see child1's pid from inside the PID namespace, so it
+    // checks this pipe instead: child1 holds the write end until it dies.
+    let mut lifeline = [0; 2];
+    unsafe {
+        check(
+            libc::pipe2(lifeline.as_mut_ptr(), libc::O_CLOEXEC),
+            Stage::Fork,
+        )
+    }
+    .unwrap_or_else(|f| r.fail(f));
+    process::supervise(reporter, || init(plan, reporter, lifeline))
 }
 
 /// PID 1 of the sandbox.
-fn init(plan: &ChildPlan, reporter: Reporter) -> ! {
-    unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
+fn init(plan: &ChildPlan, reporter: Reporter, [lifeline, child1_end]: [RawFd; 2]) -> ! {
+    unsafe {
+        libc::close(child1_end);
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+        // child1 died before the death signal was armed: nobody would
+        // ever stop this sandbox.
+        let mut poll = libc::pollfd {
+            fd: lifeline,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if libc::poll(&mut poll, 1, 0) != 0 {
+            libc::_exit(child::EXIT_SETUP_FAILED);
+        }
+    }
     if matches!(plan.payload, Payload::Agent { .. }) {
         plan.mounts
             .enter_root()
