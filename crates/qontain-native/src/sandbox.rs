@@ -162,7 +162,21 @@ impl NativeContainer {
             &config.name,
             &cgroup_limits(config, image_root, layer.as_ref(), &volumes),
         )?;
-        let mounts = MountPlan::new(image_root, layer.as_ref(), &volumes, config.vmm.is_none())?;
+        // A VMM keeps the host tree and runs as the workload uid: its
+        // program must be reachable from there, like the root.
+        let reachable: Vec<PathBuf> = config
+            .vmm
+            .iter()
+            .map(|vmm| PathBuf::from(&vmm.program))
+            .filter(|program| program.is_absolute())
+            .collect();
+        let mounts = MountPlan::new(
+            image_root,
+            layer.as_ref(),
+            &volumes,
+            config.vmm.is_none(),
+            &reachable,
+        )?;
         let plan = ChildPlan {
             parent: unsafe { libc::getpid() },
             hostname,
