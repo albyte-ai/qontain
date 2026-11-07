@@ -161,7 +161,7 @@ log=$(sed -n 's/.*log \(.*\))$/\1/p' "$work/bg.start")
 if wait_for "$log" trap-ready 60; then pass "agent keeps running after run -d"; else fail "agent not running after run -d: $(cat "$work/bg.start")"; fi
 "$qontain" stop mac-bg > /dev/null 2>&1 || true
 stopped=0
-for _ in $(seq 30); do pgrep -f "run mac-bg --name mac-bg" > /dev/null || { stopped=1; break; }; sleep 1; done
+for _ in $(seq 30); do pgrep -f "run --name mac-bg " > /dev/null || { stopped=1; break; }; sleep 1; done
 if [ "$stopped" = 1 ]; then pass "stop ends the microVM"; else fail "microVM still running after stop"; fi
 
 echo "--- broker"
