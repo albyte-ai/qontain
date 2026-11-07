@@ -1,3 +1,4 @@
+mod background;
 mod broker;
 mod build;
 mod compose;
@@ -10,12 +11,14 @@ mod ps;
 mod registry;
 mod run;
 mod stop;
+mod supervisors;
+mod text;
 mod top;
 
 use clap::{Parser, Subcommand};
 use qontain::runtime::container::{
     AgentInspectInfo, AgentInstance, ContainerRuntime, MockRuntime, NetworkStats, PortInfo,
-    Runtime, TokenUsage, ToolCallRecord,
+    Runtime, TokenUsage,
 };
 
 #[derive(Parser)]
@@ -38,16 +41,16 @@ pub enum Command {
     /// Pull an agent image from an OCI registry
     Pull(registry::PullArgs),
     /// List local agent images
-    Images,
+    Images(registry::ImagesArgs),
     /// Run an agent in an isolated container
     Run(run::RunArgs),
     /// Start a multi-agent topology from a compose file
     Compose(compose::ComposeArgs),
     /// List running agents
     Ps(ps::PsArgs),
-    /// View agent logs and communication
+    /// Show the output of a detached agent
     Logs(logs::LogsArgs),
-    /// Inspect agent network traffic, token usage, and tool calls
+    /// Inspect an agent's ports, metered usage, budget and tool calls
     Inspect(inspect::InspectArgs),
     /// Stop a running agent
     Stop(stop::StopArgs),
@@ -66,24 +69,17 @@ pub enum Command {
 }
 
 pub async fn execute(cli: Cli) -> anyhow::Result<()> {
-    let runtime: Box<dyn Runtime> = if std::env::var("QONTAIN_MOCK_RUNTIME").is_ok_and(|v| v == "1")
-    {
-        Box::new(create_mock_runtime())
-    } else {
-        Box::new(ContainerRuntime::new().await?)
-    };
-
     match cli.command {
         Command::Build(args) => build::execute(args).await,
         Command::Push(args) => registry::push(args).await,
         Command::Pull(args) => registry::pull(args).await,
-        Command::Images => registry::images(),
-        Command::Run(args) => run::execute(args, runtime.as_ref()).await,
+        Command::Images(args) => registry::images(args),
+        Command::Run(args) => run::execute(args).await,
         Command::Compose(args) => compose::execute(args).await,
-        Command::Ps(args) => ps::execute(args, runtime.as_ref()).await,
-        Command::Logs(args) => logs::execute(args, runtime.as_ref()).await,
-        Command::Inspect(args) => inspect::execute(args, runtime.as_ref()).await,
-        Command::Stop(args) => stop::execute(args, runtime.as_ref()).await,
+        Command::Ps(args) => ps::execute(args, runtime().await?.as_ref()).await,
+        Command::Logs(args) => logs::execute(args).await,
+        Command::Inspect(args) => inspect::execute(args, runtime().await?.as_ref()).await,
+        Command::Stop(args) => stop::execute(args, runtime().await?.as_ref()).await,
         Command::Events(args) => events::execute(args).await,
         Command::Top(args) => top::execute(args).await,
         Command::Broker(args) => broker::execute(args).await,
@@ -93,18 +89,30 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
     }
 }
 
+/// The agent runtime, for the commands that manage agents. Constructing it
+/// connects to docker (with the docker feature) and prepares state, so
+/// commands that only read files do not.
+async fn runtime() -> anyhow::Result<Box<dyn Runtime>> {
+    if qontain::mode::mock_runtime() {
+        Ok(Box::new(create_mock_runtime()))
+    } else {
+        Ok(Box::new(ContainerRuntime::new().await?))
+    }
+}
+
 fn create_mock_runtime() -> MockRuntime {
+    let ports = vec![PortInfo {
+        host_port: 8080,
+        container_port: 8080,
+        protocol: "tcp".into(),
+    }];
     MockRuntime {
         agents: vec![AgentInstance {
             id: "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6".into(),
             name: "mock-researcher".into(),
             image: "researcher:v1".into(),
             status: "running".into(),
-            ports: vec![PortInfo {
-                host_port: 8080,
-                container_port: 8080,
-                protocol: "http".into(),
-            }],
+            ports: ports.clone(),
             started_at: "2026-01-01T00:00:00Z".into(),
         }],
         inspect_result: Some(AgentInspectInfo {
@@ -113,34 +121,22 @@ fn create_mock_runtime() -> MockRuntime {
             image: "researcher:v1".into(),
             status: "running".into(),
             started_at: "2026-01-01T00:00:00Z".into(),
-            ports: vec![PortInfo {
-                host_port: 8080,
-                container_port: 8080,
-                protocol: "http".into(),
-            }],
+            ports,
+            // `inspect` reads usage, budgets and tool calls from qontain's
+            // own records, not from these.
             network_stats: NetworkStats {
-                bytes_in: 4096,
-                bytes_out: 2048,
-                active_connections: 2,
+                bytes_in: 0,
+                bytes_out: 0,
+                active_connections: 0,
             },
             token_usage: TokenUsage {
-                total_tokens: 5000,
-                prompt_tokens: 3000,
-                completion_tokens: 2000,
-                total_cost: 0.25,
+                total_tokens: 0,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_cost: 0.0,
             },
-            recent_tool_calls: vec![ToolCallRecord {
-                timestamp: "2026-01-01T00:01:00Z".into(),
-                tool_name: "web-search".into(),
-                status: "success".into(),
-            }],
-            budget: Some(qontain::spec::Budget {
-                max_tokens: Some(10000),
-                max_cost_usd: Some(1.0),
-                max_duration_secs: None,
-                max_tool_calls: None,
-                on_exceed: qontain::spec::BudgetAction::Stop,
-            }),
+            recent_tool_calls: vec![],
+            budget: None,
         }),
     }
 }
