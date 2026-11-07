@@ -292,17 +292,20 @@ qontain kill-all                                   # stop every agent on the hos
 | Namespaces, cgroup, seccomp | Yes | Yes, around the VMM | No | Docker defaults |
 | Direct egress | Blocked (iptables) | Blocked (iptables) | Impossible: no network device | Blocked on Linux (internal network); **not on macOS** |
 | Brokered egress, tools, wires | Allowlist, budgets, recorder | Same | Same | Same |
-| Host services | Only the broker | Only the broker | Unreachable | Reachable |
+| Host services | Only the broker | Only the broker | Unreachable | Only the broker on Linux as root; otherwise reachable |
 | Published ports | `127.0.0.1` only | `127.0.0.1` only | `127.0.0.1` only | `127.0.0.1` only |
 
 What qontain does not do:
 
-- **The docker backend isolates less.** Agents share the host kernel and
-  can reach services listening on the host. On macOS, where Docker runs in
-  a VM, they can also open direct connections that bypass the broker. Use
-  it for development, or where your platform already isolates containers.
-- **On macOS the VMM process is not sandboxed.** A guest escape would run as
-  your user.
+- **The docker backend isolates less.** Agents share the host kernel. On
+  Linux, qontain run as root firewalls them from host services; without
+  root they can reach them. On macOS, where Docker runs in a VM, they can
+  also open direct connections that bypass the broker. Use it for
+  development, or where your platform already isolates containers.
+- **On macOS the VMM process is not sandboxed by default.** A guest escape
+  would run as your user. `QONTAIN_MACOS_SANDBOX=1` confines the VMM (no IP
+  networking, no new programs, writes only to the agent's own files); it is
+  opt-in until it has been verified on more Macs.
 - **No secret management.** Whatever you put in an agent's environment, the
   agent can read.
 - **Single node.** State, budgets and the circuit breaker are per broker

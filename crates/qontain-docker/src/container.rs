@@ -63,10 +63,28 @@ impl DockerBackend {
         Ok(Self { client })
     }
 
+    /// Pull `image` unless the daemon already has it.
+    pub async fn ensure_image(&self, image: &str) -> Result<()> {
+        if self.client.inspect_image(image).await.is_ok() {
+            return Ok(());
+        }
+        tracing::info!(image, "Pulling image");
+        let options = bollard::image::CreateImageOptions {
+            from_image: image,
+            ..Default::default()
+        };
+        let mut progress = self.client.create_image(Some(options), None, None);
+        while let Some(step) = progress.next().await {
+            step.map_err(|e| anyhow::anyhow!("Failed to pull {}: {}", image, e))?;
+        }
+        Ok(())
+    }
+
     pub async fn create_and_start(
         &self,
         config: &DockerContainerConfig,
     ) -> Result<RunningContainer> {
+        self.ensure_image(&config.image).await?;
         let exposed_ports = self.build_exposed_ports(config);
         let port_bindings = self.build_port_bindings(config);
         let binds = self.build_binds(config);
@@ -216,6 +234,26 @@ impl DockerBackend {
             .into_iter()
             .flatten()
             .find_map(|c| c.gateway))
+    }
+
+    /// The host interface of a bridge network.
+    pub async fn network_bridge(&self, name: &str) -> Result<String> {
+        let network = self
+            .client
+            .inspect_network::<String>(name, None)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to inspect network '{}': {}", name, e))?;
+        if let Some(bridge) = network
+            .options
+            .as_ref()
+            .and_then(|o| o.get("com.docker.network.bridge.name"))
+        {
+            return Ok(bridge.clone());
+        }
+        let id = network
+            .id
+            .ok_or_else(|| anyhow::anyhow!("network '{}' has no id", name))?;
+        Ok(format!("br-{}", &id[..id.len().min(12)]))
     }
 
     pub async fn remove_network(&self, name: &str) -> Result<()> {

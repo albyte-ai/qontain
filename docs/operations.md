@@ -37,9 +37,10 @@ boundary and scope budgets to it.
   proxy you run and secure.
 - Native and microVM agents can reach the host only on the broker port and
   in replies to connections the host opened; every other host service is
-  closed to them. Docker-backend agents can reach services listening on the
-  host. On Linux each one gets an internal network whose only reachable
-  address is the broker; on macOS they can also open direct outbound
+  closed to them. On Linux each docker-backend agent gets an internal network
+  with no route out, and, when qontain runs as root, a firewall on its
+  bridge that admits only the broker port; without root it can reach
+  services listening on the host; on macOS they can also open direct outbound
   connections, and the broker governs only what is sent through it.
 - The broker and `qontain dashboard` listen on loopback and on agent-facing
   internal addresses only.
@@ -74,4 +75,5 @@ platform you already have.
 | `QONTAIN_TOOL_<NAME>` | Host-side HTTP endpoint backing a broker tool (e.g. `QONTAIN_TOOL_WEB_SEARCH=http://127.0.0.1:9201`). |
 | `QONTAIN_MICROVM_NETWORK` | Set to `vsock` on Linux to run microVMs without a network device, as on macOS. |
 | `QONTAIN_GUEST` | Path to the `qontain-guest` helper for vsock-only microVMs (default: next to the qontain binary). |
+| `QONTAIN_MACOS_SANDBOX` | Set to `1` on macOS to confine each VMM with a sandbox profile. Opt-in. |
 | `QONTAIN_MOCK_RUNTIME=1` | Run without a real backend (used by tests). |

@@ -1,6 +1,8 @@
 pub mod budget_monitor;
 pub mod container;
 pub mod healthcheck;
+#[cfg(all(feature = "docker", target_os = "linux"))]
+pub mod host_firewall;
 pub mod image;
 pub mod isolation;
 pub mod logs;

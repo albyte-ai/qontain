@@ -35,6 +35,64 @@ pub struct VmLaunch {
     /// (virtio-fs tag, host directory) pairs the guest mounts itself.
     #[serde(default)]
     pub shares: Vec<(String, String)>,
+    /// macOS: confine the VMM with a sandbox profile (QONTAIN_MACOS_SANDBOX=1).
+    #[serde(default)]
+    pub sandbox: bool,
+    /// Directories the sandboxed VMM may write: the rootfs, the agent's run
+    /// directory and its volumes.
+    #[serde(default)]
+    pub writable: Vec<String>,
+}
+
+/// Whether to confine macOS VMMs; opt-in until it has more mileage.
+pub fn sandbox_requested() -> bool {
+    cfg!(target_os = "macos") && std::env::var("QONTAIN_MACOS_SANDBOX").is_ok_and(|v| v == "1")
+}
+
+/// The sandbox profile for a VMM that may write only `writable`: no IP
+/// networking (the VMM talks to the host over Unix sockets), no new
+/// programs, no writes elsewhere. Everything else is left alone so that
+/// Hypervisor.framework and libkrun keep working.
+pub fn sandbox_profile(writable: &[String]) -> String {
+    let quote = |path: &str| path.replace('\\', "\\\\").replace('"', "\\\"");
+    let paths: String = writable
+        .iter()
+        .map(|p| format!(" (subpath \"{}\")", quote(p)))
+        .collect();
+    format!(
+        "(version 1)\n(allow default)\n\
+         (deny network-outbound (remote ip))\n\
+         (deny network-inbound (local ip))\n\
+         (deny network-bind (local ip))\n\
+         (deny process-exec)\n\
+         (deny file-write*)\n\
+         (allow file-write*{paths} (literal \"/dev/null\") (regex #\"^/dev/tty\"))\n"
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn apply_sandbox(writable: &[String]) -> Result<()> {
+    unsafe extern "C" {
+        fn sandbox_init(
+            profile: *const std::ffi::c_char,
+            flags: u64,
+            errorbuf: *mut *mut std::ffi::c_char,
+        ) -> std::ffi::c_int;
+    }
+    let profile = std::ffi::CString::new(sandbox_profile(writable))?;
+    let mut error: *mut std::ffi::c_char = std::ptr::null_mut();
+    let ret = unsafe { sandbox_init(profile.as_ptr(), 0, &mut error) };
+    if ret != 0 {
+        let message = if error.is_null() {
+            "unknown error".to_string()
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(error) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        anyhow::bail!("cannot sandbox the VMM: {message}");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -205,6 +263,10 @@ pub fn exec_from_env() -> Result<()> {
     };
     let vm = qontain_krun::MicroVM::configure(&config)?;
     install_stop_handlers(&vm);
+    #[cfg(target_os = "macos")]
+    if launch.sandbox {
+        apply_sandbox(&launch.writable)?;
+    }
     #[cfg(krun_sandbox)]
     qontain_native::seccomp::apply_vmm_seccomp_filter()?;
     vm.start(&config)
@@ -246,6 +308,20 @@ fn install_stop_handlers(_vm: &qontain_krun::MicroVM) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sandbox_profile_confines_writes_and_networking() {
+        let profile = sandbox_profile(&["/tmp/root fs".into(), "/Users/a/\"q\"".into()]);
+        assert!(profile.starts_with("(version 1)\n(allow default)\n"));
+        assert!(profile.contains("(deny network-outbound (remote ip))"));
+        assert!(profile.contains("(deny process-exec)"));
+        assert!(profile.contains("(deny file-write*)"));
+        assert!(profile.contains("(subpath \"/tmp/root fs\")"));
+        assert!(
+            profile.contains(r#"(subpath "/Users/a/\"q\"")"#),
+            "{profile}"
+        );
+    }
 
     #[test]
     fn attribution_addresses_are_stable_and_never_routable() {

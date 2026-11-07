@@ -14,8 +14,9 @@ policy bypasses as vulnerabilities, including:
 
 Known limits are documented in the
 [security model](README.md#security-model) and are not vulnerabilities in
-themselves: docker-backend agents can reach host services (and, on macOS,
-open direct connections), and on macOS the VMM process is not sandboxed.
+themselves: docker-backend agents can reach host services unless qontain
+runs as root on Linux (and on macOS can open direct connections), and on
+macOS the VMM process is sandboxed only with `QONTAIN_MACOS_SANDBOX=1`.
 
 ## Reporting
 
