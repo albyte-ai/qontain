@@ -96,7 +96,7 @@ pub async fn execute(args: RunArgs, runtime: &dyn Runtime) -> anyhow::Result<()>
                 source_ips: vec![],
                 allowed_hosts: spec.permissions.network.outbound.clone(),
                 budget: budget.clone(),
-                tools_allowed: allowed_tools(&spec),
+                tools_allowed: spec.broker_tools(),
             },
         )
         .await;
@@ -144,16 +144,6 @@ fn effective_budget(spec: &AgentSpec, args: &RunArgs) -> Option<Budget> {
         }
     }
     budget
-}
-
-fn allowed_tools(spec: &AgentSpec) -> Vec<String> {
-    let mut tools = spec.tools.clone();
-    for tool in &spec.permissions.tools_allowed {
-        if !tools.contains(tool) {
-            tools.push(tool.clone());
-        }
-    }
-    tools
 }
 
 /// A detached agent needs a background qontain process to hold its broker,
@@ -330,6 +320,6 @@ mod tests {
     fn allowed_tools_merge_tools_and_tools_allowed() {
         let spec =
             spec_with("tools: [search, fetch]\npermissions:\n  tools_allowed: [fetch, calc]\n");
-        assert_eq!(allowed_tools(&spec), vec!["search", "fetch", "calc"]);
+        assert_eq!(spec.broker_tools(), vec!["search", "fetch", "calc"]);
     }
 }
