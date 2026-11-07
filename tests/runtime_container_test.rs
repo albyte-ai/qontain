@@ -16,7 +16,7 @@ name: test-agent
 version: "1.0"
 runtime:
   base: python:3.12
-  isolation: wasm
+  isolation: container
 model: test-model
 entrypoint: agent.py
 "#,
@@ -48,7 +48,7 @@ name: test-agent
 version: "1.0"
 runtime:
   base: python:3.12
-  isolation: wasm
+  isolation: container
 model: test-model
 entrypoint: agent.py
 "#,
