@@ -1,6 +1,6 @@
 mod container;
 
 pub use container::{
-    ContainerInfo, ContainerInspect, DockerBackend, DockerContainerConfig, PortMapping,
-    RunningContainer, VolumeMount,
+    ContainerInfo, ContainerInspect, DEFAULT_PIDS_LIMIT, DockerBackend, DockerContainerConfig,
+    DockerHardening, MANAGED_LABEL, PortMapping, RunningContainer, VolumeMount,
 };

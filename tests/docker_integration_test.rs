@@ -51,6 +51,77 @@ async fn create_is_idempotent_over_stale_container() {
     let _ = docker.remove(name, true).await;
 }
 
+/// A same-named container qontain did not create is someone else's: refuse
+/// instead of force-removing it.
+#[tokio::test]
+async fn an_unrelated_container_with_the_same_name_is_never_removed() {
+    use bollard::container::{Config, CreateContainerOptions};
+
+    let Some(docker) = backend().await else {
+        eprintln!("SKIP: no docker daemon");
+        return;
+    };
+    let client = bollard::Docker::connect_with_local_defaults().unwrap();
+    let name = "qontain-it-foreign";
+    let _ = docker.remove(name, true).await;
+    docker.ensure_image("busybox:latest").await.unwrap();
+    client
+        .create_container(
+            Some(CreateContainerOptions {
+                name,
+                platform: None,
+            }),
+            Config {
+                image: Some("busybox:latest"),
+                cmd: Some(vec!["sleep", "300"]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let err = docker
+        .create_and_start(&base_config(name))
+        .await
+        .expect_err("clobbered a foreign container");
+    assert!(err.to_string().contains("not created by qontain"), "{err}");
+    assert!(client.inspect_container(name, None).await.is_ok());
+
+    let _ = docker.remove(name, true).await;
+}
+
+#[tokio::test]
+async fn containers_run_without_capabilities_or_new_privileges() {
+    let Some(docker) = backend().await else {
+        eprintln!("SKIP: no docker daemon");
+        return;
+    };
+    let client = bollard::Docker::connect_with_local_defaults().unwrap();
+    let name = "qontain-it-hardened";
+    let _ = docker.remove(name, true).await;
+    docker.create_and_start(&base_config(name)).await.unwrap();
+
+    let host = client
+        .inspect_container(name, None)
+        .await
+        .unwrap()
+        .host_config
+        .unwrap();
+    assert_eq!(host.cap_drop, Some(vec!["ALL".to_string()]));
+    assert!(
+        host.security_opt
+            .unwrap_or_default()
+            .iter()
+            .any(|o| o.starts_with("no-new-privileges"))
+    );
+    assert_eq!(host.privileged, Some(false));
+    assert_eq!(host.init, Some(true));
+    assert_eq!(host.pids_limit, Some(qontain_docker::DEFAULT_PIDS_LIMIT));
+    assert_eq!(host.memory_swap, host.memory);
+
+    let _ = docker.remove(name, true).await;
+}
+
 #[tokio::test]
 async fn per_agent_networks_are_created_and_removed() {
     let Some(docker) = backend().await else {
