@@ -172,17 +172,13 @@ entrypoint: ""
 }
 
 #[test]
-fn reject_entrypoint_without_extension() {
-    let yaml = r#"
-name: test-agent
-version: "1.0"
-runtime:
-  base: python:3.12
-model: test-model
-entrypoint: agent_no_ext
-"#;
-    let err = AgentSpec::parse(yaml).unwrap_err();
-    assert!(err.to_string().contains("file extension"));
+fn entrypoints_may_be_binaries_without_an_extension() {
+    for entrypoint in ["agent_no_ext", "/usr/local/bin/agent", "agent.py"] {
+        let yaml = format!(
+            "name: test-agent\nversion: \"1.0\"\nruntime:\n  base: python:3.12\nmodel: test-model\nentrypoint: {entrypoint}\n"
+        );
+        AgentSpec::parse(&yaml).unwrap_or_else(|e| panic!("{entrypoint}: {e}"));
+    }
 }
 
 #[test]

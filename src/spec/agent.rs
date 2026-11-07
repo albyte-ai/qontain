@@ -1,7 +1,6 @@
 use super::Budget;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentSpec {
@@ -276,9 +275,6 @@ impl AgentSpec {
         }
         if self.entrypoint.is_empty() {
             anyhow::bail!("Entrypoint is required");
-        }
-        if Path::new(&self.entrypoint).extension().is_none() {
-            anyhow::bail!("Entrypoint must have a file extension");
         }
 
         self.validate_ports()?;
