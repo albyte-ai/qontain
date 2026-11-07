@@ -1,34 +1,65 @@
-/** The qontain broker refused or could not complete a request. */
+export const BROKER_ENV = "QONTAIN_BROKER";
+
+/**
+ * The qontain broker refused or could not complete a request. `status` is
+ * the HTTP status, or undefined when no response arrived.
+ */
 export class BrokerError extends Error {
-  readonly status: number;
+  readonly status: number | undefined;
   readonly detail: unknown;
 
-  constructor(status: number, message: string, detail?: unknown) {
-    super(`${message} (HTTP ${status})`);
+  constructor(status: number | undefined, message: string, detail?: unknown, options?: ErrorOptions) {
+    super(status === undefined ? message : `${message} (HTTP ${status})`, options);
     this.name = new.target.name;
     this.status = status;
     this.detail = detail;
   }
+
+  /** True when the broker's policy refused the request. */
+  get isDenial(): boolean {
+    return false;
+  }
+}
+
+/** The broker's policy refused the request. */
+export class BrokerDenied extends BrokerError {
+  override get isDenial(): boolean {
+    return true;
+  }
 }
 
 /** Missing or wrong QONTAIN_BROKER_TOKEN. */
-export class BrokerAuthError extends BrokerError {}
+export class BrokerAuthError extends BrokerDenied {}
 /** Destination, tool or channel not allowed for this agent. */
-export class PolicyDenied extends BrokerError {}
+export class PolicyDenied extends BrokerDenied {}
 /** Replay mode has no more recorded responses for this agent. */
-export class ReplayExhausted extends BrokerError {}
+export class ReplayExhausted extends BrokerDenied {}
 /** The channel message does not match the wire's JSON schema. */
-export class SchemaViolation extends BrokerError {}
+export class SchemaViolation extends BrokerDenied {}
 /** Token, cost or tool-call budget is used up. */
-export class BudgetExceeded extends BrokerError {}
+export class BudgetExceeded extends BrokerDenied {}
 /** No backend is registered on the host for this tool. */
-export class ToolUnavailable extends BrokerError {}
+export class ToolUnavailable extends BrokerDenied {}
 /** The upstream API, tool backend or receiving agent failed. */
-export class UpstreamError extends BrokerError {}
+export class UpstreamError extends BrokerDenied {}
 /** The broker's circuit breaker is tripped (fleet spend ceiling or kill switch). */
-export class BrokerUnavailable extends BrokerError {}
+export class BrokerUnavailable extends BrokerDenied {}
 
-const BY_STATUS: Record<number, typeof BrokerError> = {
+/** The request could not be sent or the reply not read, including timeouts. */
+export class BrokerTransportError extends BrokerError {
+  constructor(message: string, cause?: unknown) {
+    super(undefined, message, undefined, { cause });
+  }
+}
+
+/** QONTAIN_BROKER is not set. */
+export class BrokerNotConfigured extends BrokerError {
+  constructor() {
+    super(undefined, `${BROKER_ENV} is not set; is this agent running under qontain with a broker?`);
+  }
+}
+
+const BY_STATUS: Record<number, typeof BrokerDenied> = {
   401: BrokerAuthError,
   403: PolicyDenied,
   410: ReplayExhausted,
@@ -41,11 +72,11 @@ const BY_STATUS: Record<number, typeof BrokerError> = {
 
 export const DENIAL_TYPE = "qontain_egress_denied";
 
-/** The BrokerError a broker response represents, or undefined if it is not a broker denial. */
+/** The BrokerDenied a broker response represents, or undefined if it is not a broker denial. */
 export function errorFor(status: number, body: unknown): BrokerError | undefined {
   const error = isRecord(body) ? body.error : undefined;
   if (!isRecord(error) || error.type !== DENIAL_TYPE) return undefined;
-  const ErrorType = BY_STATUS[status] ?? BrokerError;
+  const ErrorType = BY_STATUS[status] ?? BrokerDenied;
   return new ErrorType(status, String(error.message ?? ""), error.detail);
 }
 

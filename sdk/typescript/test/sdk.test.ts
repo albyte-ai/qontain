@@ -2,17 +2,25 @@ import assert from "node:assert/strict";
 import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, describe, it } from "node:test";
+import { createConnection } from "node:net";
 import {
   Agent,
+  AgentError,
   Broker,
   BrokerAuthError,
+  BrokerDenied,
   BrokerError,
+  BrokerNotConfigured,
+  BrokerTransportError,
   BrokerUnavailable,
   BudgetExceeded,
   PolicyDenied,
+  ReplayExhausted,
   SchemaViolation,
   ToolUnavailable,
+  UpstreamError,
 } from "../src/index.ts";
+import { MAX_BODY_BYTES } from "../src/agent.ts";
 
 type Reply = [status: number, body: unknown];
 
@@ -53,7 +61,12 @@ describe("Broker", () => {
   });
 
   it("explains a missing broker", () => {
-    assert.throws(() => Broker.fromEnv({}), /QONTAIN_BROKER is not set/);
+    assert.throws(() => Broker.fromEnv({}), (e: unknown) => {
+      assert.ok(e instanceof BrokerNotConfigured && e instanceof BrokerError);
+      assert.match(e.message, /QONTAIN_BROKER is not set/);
+      assert.equal(e.isDenial, false);
+      return true;
+    });
   });
 
   it("builds egress URLs", () => {
@@ -63,20 +76,48 @@ describe("Broker", () => {
     );
   });
 
-  it("posts JSON to tools and channels with the bearer token", async () => {
+  it("posts JSON to tools and channels with the broker token", async () => {
     const fake = await fakeBroker({ "/tools/web-search": [200, { hits: 3 }], "/channels/findings": [200, { ack: true }] });
     const broker = new Broker(fake.url, { token: "secret" });
     assert.deepEqual(await broker.callTool("web-search", { q: "rust" }), { hits: 3 });
     assert.deepEqual(await broker.send("findings", { n: 1 }), { ack: true });
     assert.equal(fake.requests[0].path, "/tools/web-search");
     assert.deepEqual(JSON.parse(fake.requests[0].body), { q: "rust" });
-    assert.equal(fake.requests[0].headers.authorization, "Bearer secret");
+    assert.equal(fake.requests[0].headers["x-qontain-token"], "secret");
+    assert.equal(fake.requests[0].headers.authorization, undefined);
   });
 
-  it("sends no authorization header without a token", async () => {
+  it("sends no token header without a token, and null without arguments", async () => {
     const fake = await fakeBroker({ "/tools/t": [200, null] });
     assert.equal(await new Broker(fake.url).callTool("t"), null);
-    assert.equal(fake.requests[0].headers.authorization, undefined);
+    assert.equal(fake.requests[0].headers["x-qontain-token"], undefined);
+    assert.equal(fake.requests[0].body, "null");
+    assert.equal(fake.requests[0].headers["content-type"], "application/json");
+  });
+
+  it("raises a transport error when the broker is unreachable", async () => {
+    const server = createServer();
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const url = urlOf(server);
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await assert.rejects(new Broker(url).callTool("t"), (e: unknown) => {
+      assert.ok(e instanceof BrokerTransportError && e instanceof BrokerError, String(e));
+      assert.equal(e.status, undefined);
+      assert.equal(e.isDenial, false);
+      return true;
+    });
+  });
+
+  it("raises a transport error when the broker does not answer in time", async () => {
+    const server = createServer(() => {});
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    servers.push(server);
+    await assert.rejects(new Broker(urlOf(server), { timeoutMs: 200 }).callTool("t"), (e: unknown) => {
+      assert.ok(e instanceof BrokerTransportError, String(e));
+      assert.match((e as Error).message, /timed out/);
+      return true;
+    });
+    server.closeAllConnections();
   });
 
   it("maps broker denials to typed errors", async () => {
@@ -87,6 +128,9 @@ describe("Broker", () => {
       d: [denial(429, "max_tool_calls exhausted"), BudgetExceeded],
       e: [denial(501, "no backend"), ToolUnavailable],
       f: [denial(503, "circuit breaker tripped"), BrokerUnavailable],
+      g: [denial(410, "replay exhausted"), ReplayExhausted],
+      h: [denial(502, "backend failed"), UpstreamError],
+      i: [denial(418, "unknown"), BrokerDenied],
     };
     const fake = await fakeBroker(
       Object.fromEntries(Object.entries(cases).map(([name, [reply]]) => [`/tools/${name}`, reply])),
@@ -96,6 +140,7 @@ describe("Broker", () => {
       await assert.rejects(broker.callTool(name), (e: unknown) => {
         assert.ok(e instanceof ErrorType, `${name}: ${String(e)}`);
         assert.equal((e as BrokerError).status, status);
+        assert.equal((e as BrokerError).isDenial, true);
         return true;
       });
     }
@@ -110,6 +155,7 @@ describe("Broker", () => {
     await assert.rejects(new Broker(fake.url).callTool("x"), (e: unknown) => {
       assert.equal((e as Error).constructor, BrokerError);
       assert.match((e as Error).message, /nope/);
+      assert.equal((e as BrokerError).isDenial, false);
       return true;
     });
   });
@@ -128,7 +174,10 @@ describe("Agent", () => {
       .route("/text", () => "plain")
       .route("/nothing", () => undefined)
       .route("/boom", () => {
-        throw new Error("bad input");
+        throw new Error("secret detail");
+      })
+      .route("/refuse", () => {
+        throw new AgentError(422, "need a topic");
       })
       .channel("findings", async (message, source) => ({ from: source, got: message }));
     const url = await start(agent);
@@ -144,9 +193,22 @@ describe("Agent", () => {
     assert.equal(await (await fetch(`${url}/text`, { method: "POST" })).text(), "plain");
     assert.equal((await fetch(`${url}/nothing`, { method: "POST" })).status, 204);
 
+    const logged: unknown[] = [];
+    const original = console.error;
+    console.error = (...args: unknown[]) => void logged.push(...args);
     const boom = await fetch(`${url}/boom`, { method: "POST", body: "{}" });
+    console.error = original;
     assert.equal(boom.status, 500);
-    assert.equal(((await boom.json()) as { error: { message: string } }).error.message, "bad input");
+    const boomText = await boom.text();
+    assert.equal((JSON.parse(boomText) as { error: { message: string } }).error.message, "internal error");
+    assert.ok(!boomText.includes("secret detail"));
+    assert.ok(logged.some((x) => x instanceof Error && x.message === "secret detail"));
+
+    const refuse = await fetch(`${url}/refuse`, { method: "POST", body: "{}" });
+    assert.equal(refuse.status, 422);
+    assert.equal(((await refuse.json()) as { error: { message: string } }).error.message, "need a topic");
+
+    assert.equal((await fetch(`${url}/text?x=1`, { method: "POST" })).status, 200);
 
     const channel = await fetch(`${url}/channels/findings`, {
       method: "POST",
@@ -162,6 +224,30 @@ describe("Agent", () => {
     const url = await start(new Agent("a").route("/raw", (body) => body));
     const res = await fetch(`${url}/raw`, { method: "POST", body: new Uint8Array([0, 1, 98]) });
     assert.deepEqual(new Uint8Array(await res.arrayBuffer()), new Uint8Array([0, 1, 98]));
+  });
+
+  it("refuses oversized bodies", async () => {
+    const url = await start(new Agent("a").route("/x", () => ({ ok: true })));
+    const big = await fetch(`${url}/x`, { method: "POST", body: new Uint8Array(MAX_BODY_BYTES + 1) });
+    assert.equal(big.status, 413);
+
+    const port = Number(new URL(url).port);
+    const status = await new Promise<string>((resolve, reject) => {
+      const socket = createConnection(port, "127.0.0.1", () => {
+        socket.write("POST /x HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\n");
+        const chunk = Buffer.alloc(1 << 20);
+        for (let i = 0; i < 9; i++) {
+          socket.write(`${chunk.length.toString(16)}\r\n`);
+          socket.write(chunk);
+          socket.write("\r\n");
+        }
+      });
+      let data = "";
+      socket.on("data", (d) => (data += d.toString()));
+      socket.on("close", () => resolve(data.split("\r\n")[0]));
+      socket.on("error", (e) => (data ? resolve(data.split("\r\n")[0]) : reject(e)));
+    });
+    assert.match(status, /413/);
   });
 
   it("rejects invalid handler paths", () => {
