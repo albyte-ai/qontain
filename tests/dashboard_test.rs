@@ -93,6 +93,13 @@ async fn dashboard_serves_fleet_state_to_loopback_only() {
     let snapshot = dashboard::snapshot().await.unwrap();
     assert_eq!(snapshot.agents.len(), 1);
     assert!(snapshot.agents[0].running);
+
+    // A pid reused by another process (different start time) is not the
+    // agent: the dashboard must not show it running.
+    let mut recycled = state.get_agent("worker").unwrap().unwrap();
+    recycled.pid_start_time = recycled.pid_start_time.map(|t| t + 1).or(Some(1));
+    state.register_agent(recycled).unwrap();
+    assert!(!dashboard::snapshot().await.unwrap().agents[0].running);
     let worker = &snapshot.usage[0];
     assert_eq!(
         (
