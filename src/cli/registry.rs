@@ -40,8 +40,23 @@ pub async fn pull(args: PullArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn images() -> anyhow::Result<()> {
+#[derive(Args)]
+pub struct ImagesArgs {
+    /// Output as JSON
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+}
+
+pub fn images(args: ImagesArgs) -> anyhow::Result<()> {
     let images = agent_image_store()?.list()?;
+    if args.json {
+        let images: Vec<_> = images
+            .iter()
+            .map(|(reference, digest)| serde_json::json!({ "reference": reference, "digest": digest }))
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&images)?);
+        return Ok(());
+    }
     println!("{:<60} DIGEST", "IMAGE");
     for (reference, digest) in images {
         let short = digest.trim_start_matches("sha256:");

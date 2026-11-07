@@ -8,3 +8,4 @@ __pycache__/
 /sdk/python/dist/
 /sdk/typescript/node_modules/
 /sdk/typescript/dist/
+/.claude/

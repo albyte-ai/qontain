@@ -91,7 +91,10 @@ runtime:
 model: test-model
 entrypoint: agent.py
 "#;
-    let spec = AgentSpec::parse(yaml).unwrap();
+    // Specs refuse `isolation: wasm`; the backend mapping is tested on an
+    // unvalidated spec.
+    assert!(AgentSpec::parse(yaml).is_err());
+    let spec: AgentSpec = serde_yaml::from_str(yaml).unwrap();
     let backend = IsolationBackend::from_spec(&spec).unwrap();
 
     match backend {

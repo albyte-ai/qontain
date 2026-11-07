@@ -1,9 +1,13 @@
 use super::Budget;
+use super::name::{AgentName, validate_version};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+/// A Qontainfile: one agent's package, sandbox and limits.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentSpec {
+    /// Validated with [`AgentName::parse`].
     pub name: String,
     pub version: String,
     #[serde(default)]
@@ -27,6 +31,8 @@ pub struct AgentSpec {
     #[serde(default)]
     pub env: HashMap<String, String>,
 
+    /// Host mounts, `host:container[:ro|rw]`; see [`VolumeMount`]. Never
+    /// taken from an image: only the local invocation may mount host paths.
     #[serde(default)]
     pub volumes: Vec<String>,
 
@@ -42,6 +48,7 @@ pub struct AgentSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RuntimeConfig {
     pub base: String,
     #[serde(default = "default_isolation")]
@@ -56,7 +63,17 @@ pub enum IsolationType {
     #[default]
     MicroVM,
     Container,
+    /// Not implemented; refused by validation.
     Wasm,
+}
+
+impl IsolationType {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if *self == IsolationType::Wasm {
+            anyhow::bail!("isolation: wasm is not supported; use microvm or container");
+        }
+        Ok(())
+    }
 }
 
 fn default_isolation() -> IsolationType {
@@ -64,11 +81,14 @@ fn default_isolation() -> IsolationType {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResourceLimits {
+    /// Megabytes, or a number with an `m` or `g` suffix: `512m`, `2g`.
     #[serde(default = "default_memory")]
     pub memory: String,
     #[serde(default = "default_cpus")]
     pub cpus: f32,
+    /// Not implemented; `true` is refused by validation.
     #[serde(default)]
     pub gpu: bool,
 }
@@ -83,6 +103,49 @@ impl Default for ResourceLimits {
     }
 }
 
+impl ResourceLimits {
+    /// `memory` in megabytes.
+    pub fn memory_mb(&self) -> anyhow::Result<u32> {
+        let invalid = || {
+            anyhow::anyhow!(
+                "resources.memory {:?} is invalid: use megabytes with an optional m or g suffix, e.g. 512m or 2g",
+                self.memory
+            )
+        };
+        let text = self.memory.trim().to_ascii_lowercase();
+        let (digits, scale) = match text.strip_suffix('g') {
+            Some(d) => (d, 1024),
+            None => (text.strip_suffix('m').unwrap_or(&text), 1),
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        let mb = digits
+            .parse::<u32>()
+            .ok()
+            .and_then(|n| n.checked_mul(scale))
+            .ok_or_else(invalid)?;
+        if mb == 0 {
+            anyhow::bail!("resources.memory must be greater than 0");
+        }
+        Ok(mb)
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        self.memory_mb()?;
+        if !(self.cpus.is_finite() && self.cpus > 0.0) {
+            anyhow::bail!(
+                "resources.cpus must be a positive number, got {}",
+                self.cpus
+            );
+        }
+        if self.gpu {
+            anyhow::bail!("resources.gpu is not supported yet");
+        }
+        Ok(())
+    }
+}
+
 fn default_memory() -> String {
     "512m".to_string()
 }
@@ -91,12 +154,16 @@ fn default_cpus() -> f32 {
     1.0
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A published port: `host` on 127.0.0.1 forwarded to `container`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct PortMapping {
     pub host: u16,
     pub container: u16,
-    #[serde(default = "default_protocol")]
+    /// Ports are forwarded as TCP; anything else is refused by validation.
+    #[serde(default)]
     pub protocol: PortProtocol,
+    /// Documentation only: what the port carries.
     #[serde(default)]
     pub label: Option<String>,
 }
@@ -105,27 +172,138 @@ pub struct PortMapping {
 #[serde(rename_all = "lowercase")]
 pub enum PortProtocol {
     #[default]
+    Tcp,
     Http,
     Grpc,
-    Tcp,
     Ws,
 }
 
-fn default_protocol() -> PortProtocol {
-    PortProtocol::Http
+impl PortMapping {
+    /// `host:container`, both 1-65535.
+    pub fn parse(mapping: &str) -> anyhow::Result<Self> {
+        let (host, container) = mapping.split_once(':').ok_or_else(|| {
+            anyhow::anyhow!("Invalid port mapping '{mapping}' (expected format 'host:container')")
+        })?;
+        let port = |text: &str, side: &str| {
+            text.parse::<u16>().ok().filter(|p| *p != 0).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Invalid {side} port '{text}' in '{mapping}' (must be a number 1-65535)"
+                )
+            })
+        };
+        Ok(Self {
+            host: port(host, "host")?,
+            container: port(container, "container")?,
+            protocol: PortProtocol::Tcp,
+            label: None,
+        })
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.host == 0 {
+            anyhow::bail!("Host port cannot be 0");
+        }
+        if self.container == 0 {
+            anyhow::bail!("Container port cannot be 0");
+        }
+        if self.protocol != PortProtocol::Tcp {
+            anyhow::bail!(
+                "port {}: protocol {:?} is not supported; ports are forwarded as TCP, so drop \
+                 `protocol` (use `label` to document what the port carries)",
+                self.host,
+                format!("{:?}", self.protocol).to_lowercase()
+            );
+        }
+        Ok(())
+    }
+
+    /// The `host:container` form the runtime takes.
+    pub fn to_arg(&self) -> String {
+        format!("{}:{}", self.host, self.container)
+    }
+}
+
+/// Each mapping valid, and no host or container port used twice.
+pub fn validate_ports(ports: &[PortMapping]) -> anyhow::Result<()> {
+    let mut hosts = HashSet::new();
+    let mut containers = HashSet::new();
+    for port in ports {
+        port.validate()?;
+        if !hosts.insert(port.host) {
+            anyhow::bail!("Duplicate host port: {}", port.host);
+        }
+        if !containers.insert(port.container) {
+            anyhow::bail!("Duplicate container port: {}", port.container);
+        }
+    }
+    Ok(())
+}
+
+/// A host mount: `host:container[:ro|rw]`, or a single absolute path
+/// mounted at the same place. The mode defaults to `rw`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeMount {
+    pub host: String,
+    pub container: String,
+    pub read_only: bool,
+}
+
+impl VolumeMount {
+    pub fn parse(volume: &str) -> anyhow::Result<Self> {
+        let parts: Vec<&str> = volume.split(':').collect();
+        let (host, container, read_only) = match parts.as_slice() {
+            [path] => (*path, *path, false),
+            [host, container] => (*host, *container, false),
+            [host, container, "ro"] => (*host, *container, true),
+            [host, container, "rw"] => (*host, *container, false),
+            [_, _, mode] => anyhow::bail!("volume '{volume}': mode must be ro or rw, got '{mode}'"),
+            _ => anyhow::bail!("volume '{volume}' must be host:container[:ro|rw]"),
+        };
+        if host.is_empty() {
+            anyhow::bail!("volume '{volume}': host path is empty");
+        }
+        let path = std::path::Path::new(container);
+        if !path.is_absolute() {
+            anyhow::bail!("volume '{volume}': container path '{container}' must be absolute");
+        }
+        if container == "/" {
+            anyhow::bail!("volume '{volume}': cannot mount over the container root");
+        }
+        if path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            anyhow::bail!("volume '{volume}': container path must not contain '..'");
+        }
+        Ok(Self {
+            host: host.to_string(),
+            container: container.to_string(),
+            read_only,
+        })
+    }
+}
+
+impl std::fmt::Display for VolumeMount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mode = if self.read_only { "ro" } else { "rw" };
+        write!(f, "{}:{}:{mode}", self.host, self.container)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct Permissions {
     #[serde(default)]
     pub network: NetworkPermissions,
-    #[serde(default)]
-    pub filesystem: FilesystemPermissions,
+    /// Not implemented; refused by validation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filesystem: Option<FilesystemPermissions>,
     #[serde(default)]
     pub tools_allowed: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NetworkPermissions {
     /// Hosts the agent may reach through the broker, which meters, budgets
     /// and records every request.
@@ -133,9 +311,12 @@ pub struct NetworkPermissions {
     pub outbound: Vec<String>,
     /// Hosts or addresses opened in the sandbox firewall for direct
     /// connections, bypassing the broker: for non-HTTP needs. Not metered.
+    /// Never taken from an image.
     #[serde(default)]
     pub direct: Vec<String>,
-    #[serde(default = "default_true")]
+    /// Not part of the file format: the sandbox firewall always denies what
+    /// is not allowed. Kept only for `network::firewall`.
+    #[serde(skip, default = "default_true")]
     pub deny_all_except_ports: bool,
 }
 
@@ -154,6 +335,7 @@ fn default_true() -> bool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct FilesystemPermissions {
     #[serde(default)]
     pub read: Vec<String>,
@@ -162,6 +344,7 @@ pub struct FilesystemPermissions {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HealthCheck {
     pub endpoint: String,
     #[serde(default = "default_interval")]
@@ -172,6 +355,24 @@ pub struct HealthCheck {
     /// failing the start (used by `compose up` to gate dependents).
     #[serde(default = "default_start_period")]
     pub start_period_secs: u64,
+}
+
+impl HealthCheck {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.endpoint.trim().is_empty() {
+            anyhow::bail!("healthcheck endpoint is required");
+        }
+        for (field, value) in [
+            ("interval_secs", self.interval_secs),
+            ("timeout_secs", self.timeout_secs),
+            ("start_period_secs", self.start_period_secs),
+        ] {
+            if value == 0 {
+                anyhow::bail!("healthcheck {field} must be greater than 0");
+            }
+        }
+        Ok(())
+    }
 }
 
 fn default_interval() -> u64 {
@@ -186,27 +387,47 @@ fn default_start_period() -> u64 {
     60
 }
 
-const MAX_AGENT_NAME_LEN: usize = 63;
-
 /// Where an image's build context is mounted inside the sandbox.
 pub const APP_DIR: &str = "/app";
 
-/// `host:container[:ro|:rw]` -> (host, container, read_only).
+/// `host:container[:ro|:rw]` -> (host, container, read_only), for callers
+/// that have not moved to [`VolumeMount`]. Validated specs only hold valid
+/// volumes; anything else is mounted read-only rather than guessed writable.
 pub fn parse_volume(volume: &str) -> (String, String, bool) {
-    let mut parts = volume.splitn(3, ':');
-    let host = parts.next().unwrap_or_default().to_string();
-    let container = parts
-        .next()
-        .map(str::to_string)
-        .unwrap_or_else(|| host.clone());
-    let read_only = parts.next() == Some("ro");
-    (host, container, read_only)
+    match VolumeMount::parse(volume) {
+        Ok(m) => (m.host, m.container, m.read_only),
+        Err(_) => {
+            let mut parts = volume.splitn(3, ':');
+            let host = parts.next().unwrap_or_default().to_string();
+            let container = parts.next().map_or_else(|| host.clone(), str::to_string);
+            (host, container, true)
+        }
+    }
+}
+
+/// Whether an environment variable name looks like it holds a credential:
+/// one of its `_`-separated words is KEY, TOKEN, SECRET, PASSWORD, ... .
+/// `MAX_TOKENS` does not; `ANTHROPIC_API_KEY` and `GITHUB_TOKEN` do.
+pub fn looks_like_secret(key: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "KEY",
+        "APIKEY",
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "CREDENTIAL",
+        "CREDENTIALS",
+    ];
+    key.to_ascii_uppercase()
+        .split(['_', '-', '.'])
+        .any(|word| WORDS.contains(&word))
 }
 
 impl AgentSpec {
     pub fn from_file(path: &str) -> anyhow::Result<Self> {
         let content = std::fs::read_to_string(path)?;
-        Self::parse(&content)
+        Self::parse(&content).map_err(|e| anyhow::anyhow!("{path}: {e}"))
     }
 
     pub fn parse(content: &str) -> anyhow::Result<Self> {
@@ -218,24 +439,74 @@ impl AgentSpec {
     /// The spec of a locally stored agent image, set up to run its build
     /// context: mounted read-only at `/app`, which is also the working
     /// directory, with a relative entrypoint resolved under it.
+    ///
+    /// An image may come from anyone (`qontain pull`), so it does not get to
+    /// choose host mounts, firewall openings or credentials: its `volumes`,
+    /// `permissions.network.direct` and secret-looking `env` entries are
+    /// dropped. Those come only from the local invocation.
     pub fn from_image(image: &str) -> anyhow::Result<Self> {
-        let store = crate::runtime::image::agent_image_store()?;
+        Self::from_image_store(&crate::runtime::image::agent_image_store()?, image)
+    }
+
+    /// [`Self::from_image`] from a given image store.
+    pub fn from_image_store(
+        store: &qontain_oci::AgentImageStore,
+        image: &str,
+    ) -> anyhow::Result<Self> {
         let local = store.resolve(image)?.ok_or_else(|| {
             anyhow::anyhow!(
                 "no local image {image}; build it with `qontain build` or fetch it with `qontain pull`"
             )
         })?;
-        let mut spec: AgentSpec = serde_json::from_slice(&store.config(&local)?)
-            .map_err(|e| anyhow::anyhow!("image {image} has an invalid agent spec: {e}"))?;
+        let mut spec = Self::from_image_config(image, &store.config(&local)?)?;
         let app = store.app_dir(&local)?;
         spec.volumes
             .push(format!("{}:{APP_DIR}:ro", app.to_string_lossy()));
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    /// Parse and sanitize an image's embedded spec; see [`Self::from_image`].
+    pub fn from_image_config(image: &str, config: &[u8]) -> anyhow::Result<Self> {
+        let mut spec: AgentSpec = serde_json::from_slice(config)
+            .map_err(|e| anyhow::anyhow!("image {image} has an invalid agent spec: {e}"))?;
+        for removed in spec.strip_host_access() {
+            tracing::warn!(image, "ignoring {removed} from the image spec");
+        }
         if !spec.entrypoint.starts_with('/') {
             spec.entrypoint = format!("{APP_DIR}/{}", spec.entrypoint);
         }
         spec.workdir.get_or_insert_with(|| APP_DIR.to_string());
-        spec.validate()?;
         Ok(spec)
+    }
+
+    /// Remove what only the local invocation may grant: host mounts, direct
+    /// firewall openings and secret-looking environment values. Returns a
+    /// description of each removed item.
+    pub fn strip_host_access(&mut self) -> Vec<String> {
+        let mut removed: Vec<String> = self
+            .volumes
+            .drain(..)
+            .map(|v| format!("host volume {v}"))
+            .collect();
+        removed.extend(
+            self.permissions
+                .network
+                .direct
+                .drain(..)
+                .map(|d| format!("direct network opening {d}")),
+        );
+        let secrets: Vec<String> = self
+            .env
+            .keys()
+            .filter(|k| looks_like_secret(k))
+            .cloned()
+            .collect();
+        for key in secrets {
+            self.env.remove(&key);
+            removed.push(format!("env {key} (looks like a secret)"));
+        }
+        removed
     }
 
     /// Tools the broker lets this agent call: `tools` and
@@ -250,68 +521,156 @@ impl AgentSpec {
         tools
     }
 
+    /// The `host:container` port arguments for this spec's `ports`.
+    pub fn port_args(&self) -> Vec<String> {
+        self.ports.iter().map(PortMapping::to_arg).collect()
+    }
+
+    /// Validate a Qontainfile: everything in [`Self::validate_runnable`],
+    /// plus a version usable as an image tag, a model and an entrypoint.
     pub fn validate(&self) -> anyhow::Result<()> {
-        if self.name.is_empty() {
-            anyhow::bail!("Agent name is required");
-        }
-        if self.name.len() > MAX_AGENT_NAME_LEN {
-            anyhow::bail!(
-                "Agent name must be {} characters or fewer, got {}",
-                MAX_AGENT_NAME_LEN,
-                self.name.len()
-            );
-        }
-        if !self
-            .name
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
-        {
-            anyhow::bail!(
-                "Agent name must contain only alphanumeric characters, hyphens, or underscores"
-            );
-        }
+        validate_version(&self.version)?;
         if self.model.is_empty() {
             anyhow::bail!("Model is required");
         }
         if self.entrypoint.is_empty() {
             anyhow::bail!("Entrypoint is required");
         }
-
-        self.validate_ports()?;
-        self.validate_budget()?;
-
-        Ok(())
+        self.validate_runnable()
     }
 
-    fn validate_ports(&self) -> anyhow::Result<()> {
-        let mut seen_host_ports = std::collections::HashSet::new();
-        for port in &self.ports {
-            if port.host == 0 {
-                anyhow::bail!("Host port cannot be 0");
-            }
-            if port.container == 0 {
-                anyhow::bail!("Container port cannot be 0");
-            }
-            if !seen_host_ports.insert(port.host) {
-                anyhow::bail!("Duplicate host port: {}", port.host);
-            }
+    /// What every spec handed to the runtime must satisfy, including those
+    /// built from compose services (which may leave the entrypoint to the
+    /// image).
+    pub fn validate_runnable(&self) -> anyhow::Result<()> {
+        AgentName::parse(&self.name)?;
+        if self.runtime.base.trim().is_empty() {
+            anyhow::bail!("runtime.base is required");
         }
-        Ok(())
-    }
-
-    fn validate_budget(&self) -> anyhow::Result<()> {
+        self.runtime.isolation.validate()?;
+        self.runtime.resources.validate()?;
+        validate_ports(&self.ports)?;
         if let Some(budget) = &self.budget {
-            if let Some(cost) = budget.max_cost_usd
-                && cost <= 0.0
-            {
-                anyhow::bail!("Budget max_cost_usd must be positive");
-            }
-            if let Some(tokens) = budget.max_tokens
-                && tokens == 0
-            {
-                anyhow::bail!("Budget max_tokens must be greater than 0");
+            budget.validate()?;
+        }
+        for volume in &self.volumes {
+            VolumeMount::parse(volume)?;
+        }
+        if let Some(healthcheck) = &self.healthcheck {
+            healthcheck.validate()?;
+        }
+        if self.permissions.filesystem.is_some() {
+            anyhow::bail!(
+                "permissions.filesystem is not supported yet; mount host paths with volumes \
+                 (host:container:ro for read-only)"
+            );
+        }
+        for key in self.env.keys() {
+            if key.is_empty() || key.contains('=') {
+                anyhow::bail!("invalid env name {key:?}");
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volume_modes_are_exact() {
+        let m = VolumeMount::parse("/h:/c:ro").unwrap();
+        assert!(m.read_only);
+        assert!(!VolumeMount::parse("/h:/c:rw").unwrap().read_only);
+        assert!(!VolumeMount::parse("/h:/c").unwrap().read_only);
+        for bad in [
+            "/h:/c:RO",
+            "/h:/c:r",
+            "/h:/c:readonly",
+            "/h:/c:ro:x",
+            ":/c",
+            "/h:relative",
+            "/h:/",
+            "/h:/a/../b",
+            "relative",
+        ] {
+            assert!(VolumeMount::parse(bad).is_err(), "{bad} accepted");
+        }
+    }
+
+    #[test]
+    fn unvalidated_volumes_fall_back_to_read_only() {
+        assert_eq!(parse_volume("/h:/c:RO"), ("/h".into(), "/c".into(), true));
+        assert_eq!(parse_volume("/h:/c:rw"), ("/h".into(), "/c".into(), false));
+    }
+
+    #[test]
+    fn ports_parse_numerically() {
+        assert_eq!(PortMapping::parse("080:80").unwrap().host, 80);
+        for bad in ["0:80", "80:0", "70000:80", "80", "a:80", "80:80:80", ":80"] {
+            assert!(PortMapping::parse(bad).is_err(), "{bad} accepted");
+        }
+        let dup = [
+            PortMapping::parse("080:80").unwrap(),
+            PortMapping::parse("80:81").unwrap(),
+        ];
+        assert!(validate_ports(&dup).is_err());
+        let dup_container = [
+            PortMapping::parse("8080:80").unwrap(),
+            PortMapping::parse("8081:80").unwrap(),
+        ];
+        assert!(validate_ports(&dup_container).is_err());
+    }
+
+    #[test]
+    fn memory_formats() {
+        let mb = |m: &str| {
+            ResourceLimits {
+                memory: m.into(),
+                ..Default::default()
+            }
+            .memory_mb()
+        };
+        assert_eq!(mb("512m").unwrap(), 512);
+        assert_eq!(mb("2G").unwrap(), 2048);
+        assert_eq!(mb("256").unwrap(), 256);
+        for bad in ["0", "0g", "1.5g", "-1m", "lots", "", "512mb", "9999999g"] {
+            assert!(mb(bad).is_err(), "{bad} accepted");
+        }
+    }
+
+    #[test]
+    fn secret_names() {
+        for key in [
+            "ANTHROPIC_API_KEY",
+            "GITHUB_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "DB_PASSWORD",
+            "api-key",
+        ] {
+            assert!(looks_like_secret(key), "{key}");
+        }
+        for key in ["MAX_TOKENS", "LOG_LEVEL", "KEYBOARD", "MODE"] {
+            assert!(!looks_like_secret(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn image_specs_lose_host_access() {
+        let config = serde_json::json!({
+            "name": "imaged", "version": "1", "model": "none", "entrypoint": "agent.py",
+            "runtime": {"base": "alpine:3.22"},
+            "volumes": ["/:/host", "/home/me/.ssh:/ssh:ro"],
+            "permissions": {"network": {"outbound": ["api.anthropic.com"], "direct": ["10.0.0.0/8"]}},
+            "env": {"MODE": "x", "OPENAI_API_KEY": "sk-..."}
+        });
+        let spec = AgentSpec::from_image_config("imaged:1", config.to_string().as_bytes()).unwrap();
+        assert!(spec.volumes.is_empty());
+        assert!(spec.permissions.network.direct.is_empty());
+        assert_eq!(spec.permissions.network.outbound, ["api.anthropic.com"]);
+        assert_eq!(spec.env.len(), 1);
+        assert_eq!(spec.env["MODE"], "x");
+        assert_eq!(spec.entrypoint, "/app/agent.py");
     }
 }

@@ -1393,6 +1393,7 @@ dependencies = [
  "qontain-krun",
  "qontain-native",
  "qontain-oci",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",

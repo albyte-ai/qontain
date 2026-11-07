@@ -1,5 +1,6 @@
-use clap::Args;
-use qontain::state::events::EventLog;
+use super::text::sanitize;
+use clap::{Args, ValueEnum};
+use qontain::state::events::{self, EventLog};
 
 #[derive(Args)]
 pub struct EventsArgs {
@@ -14,24 +15,59 @@ pub struct EventsArgs {
     #[arg(short, long)]
     pub agent: Option<String>,
 
-    /// Filter by event kind (egress, egress_denied, tool_call, channel_message)
-    #[arg(short, long)]
-    pub kind: Option<String>,
+    /// Filter by event kind
+    #[arg(short, long, value_enum)]
+    pub kind: Option<EventKind>,
 
-    /// Output raw JSONL instead of the table
+    /// Output JSON: one event per line, or an array of runs with --list
     #[arg(long, default_value_t = false)]
     pub json: bool,
+}
+
+/// `--kind` values: the flight recorder's event kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum EventKind {
+    Egress,
+    EgressDenied,
+    ToolCall,
+    ChannelMessage,
+}
+
+impl From<EventKind> for events::EventKind {
+    fn from(kind: EventKind) -> Self {
+        match kind {
+            EventKind::Egress => events::EventKind::Egress,
+            EventKind::EgressDenied => events::EventKind::EgressDenied,
+            EventKind::ToolCall => events::EventKind::ToolCall,
+            EventKind::ChannelMessage => events::EventKind::ChannelMessage,
+        }
+    }
+}
+
+impl EventKind {
+    pub fn as_str(self) -> &'static str {
+        events::EventKind::from(self).as_str()
+    }
 }
 
 pub async fn execute(args: EventsArgs) -> anyhow::Result<()> {
     if args.list {
         let runs = EventLog::list_runs()?;
+        if args.json {
+            let runs: Vec<_> = runs
+                .iter()
+                .map(|r| serde_json::json!({ "run_id": r }))
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&runs)?);
+            return Ok(());
+        }
         if runs.is_empty() {
             println!("(no recorded runs)");
             return Ok(());
         }
         for run in runs {
-            println!("{}", run);
+            println!("{}", sanitize(&run));
         }
         return Ok(());
     }
@@ -48,7 +84,7 @@ pub async fn execute(args: EventsArgs) -> anyhow::Result<()> {
     let filtered: Vec<_> = events
         .into_iter()
         .filter(|e| args.agent.as_ref().is_none_or(|a| &e.agent == a))
-        .filter(|e| args.kind.as_ref().is_none_or(|k| &e.kind == k))
+        .filter(|e| args.kind.is_none_or(|k| e.kind == k.as_str()))
         .collect();
 
     if args.json {
@@ -58,7 +94,7 @@ pub async fn execute(args: EventsArgs) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    println!("Run: {} ({} events)", run_id, filtered.len());
+    println!("Run: {} ({} events)", sanitize(&run_id), filtered.len());
     println!(
         "{:<6} {:<10} {:<16} {:<18} DETAIL",
         "SEQ", "T+", "KIND", "AGENT"
@@ -70,16 +106,16 @@ pub async fn execute(args: EventsArgs) -> anyhow::Result<()> {
             "{:<6} {:<10} {:<16} {:<18} {}",
             event.seq,
             format!("{}.{:03}s", offset / 1000, offset % 1000),
-            event.kind,
-            event.agent,
-            summarize(&event.kind, &event.detail),
+            sanitize(&event.kind),
+            sanitize(&event.agent),
+            sanitize(&summarize(event.kind, &event.detail)),
         );
     }
 
     Ok(())
 }
 
-fn summarize(kind: &str, detail: &serde_json::Value) -> String {
+fn summarize(kind: events::EventKind, detail: &serde_json::Value) -> String {
     let get = |key: &str| {
         detail
             .get(key)
@@ -91,7 +127,7 @@ fn summarize(kind: &str, detail: &serde_json::Value) -> String {
     };
 
     match kind {
-        "egress" => format!(
+        events::EventKind::Egress => format!(
             "{} [{}] tokens={}+{} cost=${}",
             get("host"),
             get("status"),
@@ -99,9 +135,9 @@ fn summarize(kind: &str, detail: &serde_json::Value) -> String {
             get("completion_tokens"),
             get("cost_usd"),
         ),
-        "egress_denied" => format!("{} ({})", get("host"), get("reason")),
-        "tool_call" => format!("{} -> {}", get("tool"), get("outcome")),
-        "channel_message" => match get("outcome").as_str() {
+        events::EventKind::EgressDenied => format!("{} ({})", get("host"), get("reason")),
+        events::EventKind::ToolCall => format!("{} -> {}", get("tool"), get("outcome")),
+        events::EventKind::ChannelMessage => match get("outcome").as_str() {
             "rejected_schema" => format!(
                 "{} -> {} REJECTED by schema: {}",
                 get("channel"),
@@ -121,5 +157,31 @@ fn summarize(kind: &str, detail: &serde_json::Value) -> String {
             ),
         },
         _ => detail.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EventKind;
+    use clap::ValueEnum;
+
+    #[test]
+    fn kind_names_match_the_recorder() {
+        for kind in EventKind::value_variants() {
+            let name = kind.to_possible_value().unwrap();
+            assert_eq!(name.get_name(), kind.as_str());
+        }
+    }
+
+    #[test]
+    fn every_recorded_kind_can_be_filtered() {
+        for recorded in qontain::state::events::EventKind::ALL {
+            assert!(
+                EventKind::value_variants()
+                    .iter()
+                    .any(|k| k.as_str() == recorded.as_str()),
+                "--kind cannot select {recorded}"
+            );
+        }
     }
 }

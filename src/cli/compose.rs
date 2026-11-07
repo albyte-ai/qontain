@@ -1,6 +1,10 @@
+use super::supervisors::{self, Stopped};
 use clap::Args;
 use qontain::runtime::orchestrator::Orchestrator;
 use qontain::spec::ComposeSpec;
+use qontain::spec::agent::PortMapping;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[derive(Args)]
 pub struct ComposeArgs {
@@ -28,6 +32,9 @@ pub enum ComposeAction {
     Status {
         #[arg(short, long, default_value = "qontain-compose.yaml")]
         file: String,
+        /// Output as JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Re-run the topology against a recorded run's responses (no live egress)
     Replay {
@@ -49,98 +56,94 @@ pub enum ComposeAction {
     },
 }
 
-/// Spawn a detached supervisor child (`qontain compose supervise`) that
-/// keeps the broker, flight recorder, and budget monitor alive after this
-/// process exits. Output goes to ~/.qontain/logs/supervisor-<name>.log.
-fn spawn_supervisor(file: &str, replay: Option<&str>) -> anyhow::Result<()> {
-    let exe = std::env::current_exe()?;
-    let file_abs = std::fs::canonicalize(file)?;
+/// How long `compose down` waits for the supervisor to tear down its agents
+/// before SIGKILLing it.
+const SUPERVISOR_STOP_GRACE: Duration = Duration::from_secs(30);
 
-    let log_dir = qontain::runtime::logs::log_dir()?;
+/// Covers first-time image pulls for every agent.
+const SUPERVISOR_START_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Where a compose file's supervisor writes its output: named by a stable
+/// hash of the file's canonical path, so two `qontain-compose.yaml` files
+/// in different directories never share a log.
+fn supervisor_log(file_abs: &Path) -> anyhow::Result<PathBuf> {
     let stem = file_abs
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "compose".to_string());
-    let log_path = log_dir.join(format!("supervisor-{}.log", stem));
-    let log_file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)?;
-
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args(["compose", "supervise", "--file"])
-        .arg(&file_abs)
-        .stdin(std::process::Stdio::null())
-        .stdout(log_file.try_clone()?)
-        .stderr(log_file);
-    if let Some(run_id) = replay {
-        cmd.args(["--replay", run_id]);
-    }
-
-    let child = cmd.spawn()?;
-    println!(
-        "Supervisor started in background (pid {}, log {})",
-        child.id(),
-        log_path.display()
-    );
-    Ok(())
+    let stem: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let hash = super::background::stable_hash(file_abs.as_os_str().as_encoded_bytes());
+    Ok(qontain::runtime::logs::log_dir()?.join(format!("supervisor-{stem}-{hash:016x}.log")))
 }
 
-/// Stop a running supervisor for this compose file, if any.
-fn stop_supervisor(file: &str) -> anyhow::Result<bool> {
-    let file_abs = std::fs::canonicalize(file).unwrap_or_else(|_| std::path::PathBuf::from(file));
-    let Some(state) = qontain::state::supervisor::read(&file_abs)? else {
-        return Ok(false);
-    };
-
-    let Some(pid) = qontain::state::signal_target(state.pid) else {
-        qontain::state::supervisor::remove(&file_abs)?;
-        return Ok(false);
-    };
-    if nix::sys::signal::kill(pid, None).is_ok() {
-        // Alive: ask it to shut down (it stops agents and removes its state)
-        let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
-        println!(
-            "Supervisor (pid {}) signalled to stop, waiting...",
-            state.pid
+/// Start a detached supervisor (`qontain compose supervise`) that keeps the
+/// broker, flight recorder and budget monitor alive after this process
+/// exits, and wait until it reports every agent started.
+async fn spawn_supervisor(file: &str, replay: Option<&str>) -> anyhow::Result<()> {
+    let file_abs = std::fs::canonicalize(file)?;
+    if let Some(existing) = qontain::state::supervisor::read(&file_abs)?
+        && supervisors::is_alive(existing.pid)
+    {
+        anyhow::bail!(
+            "a supervisor for {} is already running (pid {}); run `qontain compose down` first",
+            file_abs.display(),
+            existing.pid
         );
-
-        // Wait (bounded) for the supervisor to actually finish tearing down
-        // its agents and remove its state file, so a subsequent `up` or a
-        // caller inspecting docker sees a clean slate rather than a race.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while std::time::Instant::now() < deadline {
-            if nix::sys::signal::kill(pid, None).is_err() {
-                // Process gone -> teardown complete
-                let _ = qontain::state::supervisor::remove(&file_abs);
-                return Ok(true);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(300));
-        }
-
-        // Supervisor didn't exit in time: escalate to SIGKILL and clean up
-        // its state so we don't leave a wedged run behind.
-        eprintln!("Supervisor did not stop in 30s; sending SIGKILL");
-        let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
-        let _ = qontain::state::supervisor::remove(&file_abs);
-        return Ok(true);
     }
 
-    // Stale state file from a dead supervisor
-    let _ = qontain::state::supervisor::remove(&file_abs);
-    Ok(false)
+    let log_path = supervisor_log(&file_abs)?;
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "compose".into(),
+        "supervise".into(),
+        "--file".into(),
+        file_abs.clone().into(),
+    ];
+    if let Some(run_id) = replay {
+        args.extend(["--replay".into(), run_id.into()]);
+    }
+    let mut child = super::background::spawn(&args, &log_path)?;
+    let pid = child.id();
+    println!(
+        "Supervisor started in background (pid {pid}, log {})",
+        log_path.display()
+    );
+
+    let running_line = format!("Supervisor running (pid {pid})");
+    super::background::wait_until_ready(
+        &mut child,
+        &log_path,
+        SUPERVISOR_START_TIMEOUT,
+        "supervisor",
+        || {
+            let written =
+                qontain::state::supervisor::read(&file_abs)?.is_some_and(|s| s.pid == pid);
+            Ok(written || super::background::log_contains(&log_path, &running_line))
+        },
+    )
+    .await
 }
 
 pub async fn execute(args: ComposeArgs) -> anyhow::Result<()> {
+    let detached_supervisor =
+        || !qontain::mode::mock_runtime() || qontain::mode::force_supervisor();
     match args.action {
         ComposeAction::Up { file, detach } => {
             let compose = ComposeSpec::from_file(&file)?;
             println!("Starting {} agents...", compose.agents.len());
 
-            if detach && (!mock_mode() || force_supervisor()) {
+            if detach && detached_supervisor() {
                 // Governance must outlive this CLI invocation: hand the
                 // whole run to a background supervisor process.
-                spawn_supervisor(&file, None)?;
+                spawn_supervisor(&file, None).await?;
             } else {
                 let orchestrator = Orchestrator::new().await?;
                 orchestrator.up(&compose, detach).await?;
@@ -150,29 +153,21 @@ pub async fn execute(args: ComposeArgs) -> anyhow::Result<()> {
                 println!("All agents started in background");
             }
         }
-        ComposeAction::Down { file } => {
-            let stopped_supervisor = stop_supervisor(&file)?;
-            if !stopped_supervisor {
-                let compose = ComposeSpec::from_file(&file)?;
-                let orchestrator = Orchestrator::new().await?;
-                orchestrator.down(&compose).await?;
-            }
-            println!("All agents stopped");
-        }
-        ComposeAction::Status { file } => {
+        ComposeAction::Down { file } => down(&file).await?,
+        ComposeAction::Status { file, json } => {
             let compose = ComposeSpec::from_file(&file)?;
-            let orchestrator = Orchestrator::new().await?;
-            orchestrator.status(&compose).await?;
+            status(&compose, json).await?;
         }
         ComposeAction::Replay {
             run_id,
             file,
             detach,
         } => {
-            if detach && (!mock_mode() || force_supervisor()) {
-                spawn_supervisor(&file, Some(&run_id))?;
+            let compose = ComposeSpec::from_file(&file)?;
+            qontain::state::events::EventLog::read(&run_id)?;
+            if detach && detached_supervisor() {
+                spawn_supervisor(&file, Some(&run_id)).await?;
             } else {
-                let compose = ComposeSpec::from_file(&file)?;
                 let orchestrator = Orchestrator::new().await?;
                 orchestrator.replay(&compose, &run_id, detach).await?;
             }
@@ -188,12 +183,112 @@ pub async fn execute(args: ComposeArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn mock_mode() -> bool {
-    std::env::var("QONTAIN_MOCK_RUNTIME").is_ok_and(|v| v == "1")
+/// Stop the supervisor, if any; stop the agents directly when there is none
+/// or it had to be SIGKILLed; then check that nothing survived.
+async fn down(file: &str) -> anyhow::Result<()> {
+    let file_abs = std::fs::canonicalize(file).unwrap_or_else(|_| PathBuf::from(file));
+    let stopped = match qontain::state::supervisor::read(&file_abs)? {
+        Some(sup) => {
+            if supervisors::is_alive(sup.pid) {
+                println!("Stopping supervisor (pid {}) ...", sup.pid);
+            }
+            supervisors::stop_all(&[sup.pid], SUPERVISOR_STOP_GRACE).await[0].1
+        }
+        None => Stopped::NotRunning,
+    };
+    match stopped {
+        Stopped::Exited => {}
+        Stopped::NotRunning => {}
+        Stopped::Killed => eprintln!(
+            "Supervisor did not stop within {}s and was killed; stopping its agents directly",
+            SUPERVISOR_STOP_GRACE.as_secs()
+        ),
+        Stopped::Survived => anyhow::bail!(
+            "the supervisor for {} survived SIGKILL; its agents may still be running",
+            file_abs.display()
+        ),
+    }
+    if stopped != Stopped::Survived {
+        let _ = qontain::state::supervisor::remove(&file_abs);
+    }
+
+    let compose = match ComposeSpec::from_file(file) {
+        Ok(compose) => compose,
+        Err(_) if stopped == Stopped::Exited => {
+            println!("All agents stopped");
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    if stopped != Stopped::Exited {
+        Orchestrator::new().await?.down(&compose).await?;
+    }
+
+    let running = super::runtime().await?.list_agents(false).await?;
+    let survivors: Vec<&str> = running
+        .iter()
+        .filter(|a| a.status == "running" && compose.agents.contains_key(&a.name))
+        .map(|a| a.name.as_str())
+        .collect();
+    if !survivors.is_empty() {
+        anyhow::bail!(
+            "these agents are still running: {}; try `qontain stop --force <agent>` or `qontain kill-all`",
+            survivors.join(", ")
+        );
+    }
+    println!("All agents stopped");
+    Ok(())
 }
 
-/// Test hook: force the supervisor spawn path even in mock mode so the
-/// detach lifecycle can be exercised end-to-end without real containers.
-fn force_supervisor() -> bool {
-    std::env::var("QONTAIN_FORCE_SUPERVISOR").is_ok_and(|v| v == "1")
+#[derive(serde::Serialize)]
+struct StatusRow<'a> {
+    agent: &'a str,
+    status: &'static str,
+    ports: Vec<String>,
+    image: &'a str,
+}
+
+async fn status(compose: &ComposeSpec, json: bool) -> anyhow::Result<()> {
+    let running = super::runtime().await?.list_agents(false).await?;
+    let rows: Vec<StatusRow> = compose
+        .agents
+        .iter()
+        .map(|(name, service)| StatusRow {
+            agent: name,
+            status: if running
+                .iter()
+                .any(|a| a.name == *name && a.status == "running")
+            {
+                "running"
+            } else {
+                "stopped"
+            },
+            ports: service
+                .ports
+                .iter()
+                .filter_map(|p| PortMapping::parse(p).ok())
+                .map(|p| p.to_arg())
+                .collect(),
+            image: service.image.as_deref().unwrap_or_default(),
+        })
+        .collect();
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(());
+    }
+    println!(
+        "{:<20} {:<10} {:<15} {:<20}",
+        "AGENT", "STATUS", "PORTS", "IMAGE"
+    );
+    for row in rows {
+        println!(
+            "{:<20} {:<10} {:<15} {:<20}",
+            row.agent,
+            row.status,
+            row.ports.join(", "),
+            row.image
+        );
+    }
+    Ok(())
 }
