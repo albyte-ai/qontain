@@ -1,5 +1,17 @@
-use anyhow::Result;
+//! Agent networking: a veth pair per sandbox and a firewall that lets the
+//! agent reach only the egress broker and its `direct` destinations.
+//!
+//! Each agent's filter rules live in its own chains, entered from the top
+//! of INPUT and FORWARD by matching the agent's host-side interface, so a
+//! spoofed source address cannot dodge them and rules added later by other
+//! software cannot land in front of the final REJECT. IPv6 is switched off
+//! inside the sandbox and on the host veth, and ip6tables drops anything
+//! from or to the veth regardless.
+
+use anyhow::{Result, anyhow, bail};
 use std::collections::HashSet;
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::AsRawFd;
 use std::process::Command;
 
@@ -9,9 +21,32 @@ use std::process::Command;
 pub const BROKER_HOST_IP: &str = "10.200.0.1";
 const BROKER_INTERFACE: &str = "qontain0";
 
+/// Fixed virtual address agents use to reach the qontain egress broker.
+/// Link-local (RFC 3927) so it can never collide with a real destination;
+/// same pattern as cloud metadata services. Per-container DNAT rewrites it
+/// to the host-side broker, so it is knowable before the container starts.
+pub const BROKER_VIRTUAL_IP: &str = "169.254.169.253";
+
+/// Agent subnets are 10.200.<slot>.0/24 for slot 1..=254; 10.200.0.0/24
+/// holds the broker address.
+const SUBNET_PREFIX: [u8; 2] = [10, 200];
+const SUBNET_PREFIX_LEN: u8 = 24;
+/// Destinations no agent traffic is forwarded to: every agent subnet, and
+/// link-local addresses (instance metadata at 169.254.169.254).
+const NEVER_FORWARDED: [&str; 2] = ["10.200.0.0/16", "169.254.0.0/16"];
+const HOST_OCTET: u8 = 1;
+const CONTAINER_OCTET: u8 = 2;
+
+/// Host-wide lock serialising subnet allocation across qontain processes.
+const SUBNET_LOCK_PATH: &str = "/run/qontain-network.lock";
+const VETH_HOST_PREFIX: &str = "qvh-";
+const VETH_CONTAINER_PREFIX: &str = "qvc-";
+const INPUT_CHAIN_PREFIX: &str = "QONTAIN-IN-";
+const FORWARD_CHAIN_PREFIX: &str = "QONTAIN-FWD-";
+
 /// Create `qontain0` with BROKER_HOST_IP if it does not exist yet.
-pub fn ensure_broker_address() -> Result<std::net::Ipv4Addr> {
-    let ip: std::net::Ipv4Addr = BROKER_HOST_IP.parse()?;
+pub fn ensure_broker_address() -> Result<Ipv4Addr> {
+    let ip: Ipv4Addr = BROKER_HOST_IP.parse()?;
     let exists = Command::new("ip")
         .args(["-4", "-o", "addr", "show", "dev", BROKER_INTERFACE])
         .output()
@@ -34,35 +69,339 @@ pub fn ensure_broker_address() -> Result<std::net::Ipv4Addr> {
     Ok(ip)
 }
 
-/// Host-wide lock serialising subnet allocation across qontain processes.
-const SUBNET_LOCK_PATH: &str = "/run/qontain-network.lock";
+/// An IPv4 address or CIDR block an agent may reach directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ipv4Cidr {
+    network: Ipv4Addr,
+    prefix: u8,
+}
 
-/// Fixed virtual address agents use to reach the qontain egress broker.
-/// Link-local (RFC 3927) so it can never collide with a real destination;
-/// same pattern as cloud metadata services. Per-container DNAT rewrites it
-/// to the host-side broker, so it is knowable before the container starts.
-pub const BROKER_VIRTUAL_IP: &str = "169.254.169.253";
+impl Ipv4Cidr {
+    pub fn parse(text: &str) -> Result<Self> {
+        let (addr, prefix) = match text.split_once('/') {
+            Some((addr, prefix)) => (addr, prefix.parse::<u8>().ok().filter(|p| *p <= 32)),
+            None => (text, Some(32)),
+        };
+        let addr: Ipv4Addr = match (addr.parse::<IpAddr>(), prefix) {
+            (Ok(IpAddr::V4(addr)), Some(_)) => addr,
+            (Ok(IpAddr::V6(_)), _) => {
+                bail!("direct destination {text:?} is IPv6, which the sandbox does not route")
+            }
+            _ => bail!(
+                "direct destination {text:?} is not an IPv4 address or CIDR; hostnames \
+                 belong in the egress broker's allowlist, not the firewall"
+            ),
+        };
+        let prefix = prefix.unwrap_or(32);
+        let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+        Ok(Self {
+            network: Ipv4Addr::from(u32::from(addr) & mask),
+            prefix,
+        })
+    }
+
+    fn network(&self) -> Ipv4Addr {
+        self.network
+    }
+}
+
+impl fmt::Display for Ipv4Cidr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.network, self.prefix)
+    }
+}
+
+/// Validate a spec's `direct` entries: IPv4 addresses and CIDRs only.
+pub fn parse_direct_destinations(entries: &[String]) -> Result<Vec<Ipv4Cidr>> {
+    entries.iter().map(|e| Ipv4Cidr::parse(e.trim())).collect()
+}
+
+/// One agent's /24.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Subnet {
+    slot: u8,
+}
+
+impl Subnet {
+    fn address(&self, host: u8) -> Ipv4Addr {
+        Ipv4Addr::new(SUBNET_PREFIX[0], SUBNET_PREFIX[1], self.slot, host)
+    }
+
+    fn host_ip(&self) -> Ipv4Addr {
+        self.address(HOST_OCTET)
+    }
+
+    fn container_ip(&self) -> Ipv4Addr {
+        self.address(CONTAINER_OCTET)
+    }
+
+    fn cidr(&self) -> String {
+        format!("{}/{SUBNET_PREFIX_LEN}", self.address(0))
+    }
+}
 
 pub struct NetworkConfig {
     pub container_name: String,
-    pub deny_all_outbound: bool,
+    /// IPv4 addresses or CIDRs the agent may reach directly.
     pub allowed_outbound: Vec<String>,
     /// When set, traffic from this container to BROKER_VIRTUAL_IP is
     /// DNAT'd to the host-side egress broker at this port.
     pub broker_port: Option<u16>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Family {
+    V4,
+    V6,
+}
+
+impl Family {
+    fn tool(self) -> &'static str {
+        match self {
+            Family::V4 => "iptables",
+            Family::V6 => "ip6tables",
+        }
+    }
+}
+
+/// A chain or rule the firewall adds, and knows how to take away.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Item {
+    Chain {
+        family: Family,
+        table: &'static str,
+        name: String,
+    },
+    Rule {
+        family: Family,
+        table: &'static str,
+        chain: String,
+        /// Insert at the top of the chain rather than append.
+        first: bool,
+        args: Vec<String>,
+    },
+}
+
+impl Item {
+    fn family(&self) -> Family {
+        match self {
+            Item::Chain { family, .. } | Item::Rule { family, .. } => *family,
+        }
+    }
+
+    fn install_args(&self) -> Vec<String> {
+        match self {
+            Item::Chain { table, name, .. } => strings(&["-t", table, "-N", name]),
+            Item::Rule {
+                table,
+                chain,
+                first,
+                args,
+                ..
+            } => {
+                let mut cmd = strings(&["-t", table]);
+                cmd.extend(if *first {
+                    strings(&["-I", chain, "1"])
+                } else {
+                    strings(&["-A", chain])
+                });
+                cmd.extend(args.iter().cloned());
+                cmd
+            }
+        }
+    }
+
+    fn remove_args(&self) -> Vec<Vec<String>> {
+        match self {
+            Item::Chain { table, name, .. } => vec![
+                strings(&["-t", table, "-F", name]),
+                strings(&["-t", table, "-X", name]),
+            ],
+            Item::Rule {
+                table, chain, args, ..
+            } => {
+                let mut cmd = strings(&["-t", table, "-D", chain]);
+                cmd.extend(args.iter().cloned());
+                vec![cmd]
+            }
+        }
+    }
+}
+
+fn strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| s.to_string()).collect()
+}
+
+/// What one agent's firewall is built from.
+struct AgentFirewall<'a> {
+    veth: &'a str,
+    subnet: Subnet,
+    broker_port: Option<u16>,
+    direct: &'a [Ipv4Cidr],
+}
+
+/// An agent's whole firewall, in installation order: chains are filled
+/// before anything jumps to them.
+struct RuleSet {
+    items: Vec<Item>,
+}
+
+impl RuleSet {
+    fn for_agent(fw: &AgentFirewall) -> Self {
+        let id = fw.veth.trim_start_matches(VETH_HOST_PREFIX);
+        let (input, forward) = (
+            format!("{INPUT_CHAIN_PREFIX}{id}"),
+            format!("{FORWARD_CHAIN_PREFIX}{id}"),
+        );
+        let container = format!("{}/32", fw.subnet.container_ip());
+        let subnet = fw.subnet.cidr();
+        let established = strings(&[
+            "-m",
+            "conntrack",
+            "--ctstate",
+            "ESTABLISHED,RELATED",
+            "-j",
+            "ACCEPT",
+        ]);
+        let chain = |name: &str| Item::Chain {
+            family: Family::V4,
+            table: "filter",
+            name: name.to_string(),
+        };
+        let rule = |family, table, chain: &str, first, args: Vec<String>| Item::Rule {
+            family,
+            table,
+            chain: chain.to_string(),
+            first,
+            args,
+        };
+
+        let mut items = vec![chain(&input), chain(&forward)];
+        // The host itself: replies on connections it opened (port
+        // forwarding) and the broker. REJECT rather than DROP: a microVM's
+        // connect() is made by the VMM, and a dropped SYN stalls it.
+        items.push(rule(
+            Family::V4,
+            "filter",
+            &input,
+            false,
+            established.clone(),
+        ));
+        if let Some(port) = fw.broker_port {
+            let mut args = strings(&["-s", &container, "-d", &format!("{BROKER_HOST_IP}/32")]);
+            args.extend(strings(&[
+                "-p",
+                "tcp",
+                "--dport",
+                &port.to_string(),
+                "-j",
+                "ACCEPT",
+            ]));
+            items.push(rule(Family::V4, "filter", &input, false, args));
+        }
+        items.push(rule(
+            Family::V4,
+            "filter",
+            &input,
+            false,
+            strings(&["-j", "REJECT"]),
+        ));
+
+        // Forwarded traffic both ways: replies, the direct destinations,
+        // then nothing. FORWARD's policy is DROP on Docker hosts, so the
+        // replies need accepting explicitly.
+        items.push(rule(Family::V4, "filter", &forward, false, established));
+        // Even a `direct` entry as broad as 0.0.0.0/0 must not reach other
+        // agents or link-local services such as cloud instance metadata;
+        // the jumps of whichever agent started last are evaluated first.
+        for blocked in NEVER_FORWARDED {
+            let args = strings(&["-d", blocked, "-j", "REJECT"]);
+            items.push(rule(Family::V4, "filter", &forward, false, args));
+        }
+        for dest in fw.direct {
+            let args = strings(&[
+                "-i",
+                fw.veth,
+                "-s",
+                &container,
+                "-d",
+                &dest.to_string(),
+                "-j",
+                "ACCEPT",
+            ]);
+            items.push(rule(Family::V4, "filter", &forward, false, args));
+        }
+        items.push(rule(
+            Family::V4,
+            "filter",
+            &forward,
+            false,
+            strings(&["-j", "REJECT"]),
+        ));
+
+        // DNAT preserves the source address, so the broker can attribute
+        // requests to this container by its IP.
+        if let Some(port) = fw.broker_port {
+            let mut args = strings(&[
+                "-i",
+                fw.veth,
+                "-s",
+                &subnet,
+                "-d",
+                &format!("{BROKER_VIRTUAL_IP}/32"),
+            ]);
+            args.extend(strings(&["-p", "tcp", "-j", "DNAT", "--to-destination"]));
+            args.push(format!("{BROKER_HOST_IP}:{port}"));
+            items.push(rule(Family::V4, "nat", "PREROUTING", true, args));
+        }
+        if !fw.direct.is_empty() {
+            items.push(rule(
+                Family::V4,
+                "nat",
+                "POSTROUTING",
+                false,
+                strings(&["-s", &subnet, "!", "-o", fw.veth, "-j", "MASQUERADE"]),
+            ));
+        }
+
+        items.push(rule(
+            Family::V4,
+            "filter",
+            "INPUT",
+            true,
+            strings(&["-i", fw.veth, "-j", &input]),
+        ));
+        for direction in ["-i", "-o"] {
+            items.push(rule(
+                Family::V4,
+                "filter",
+                "FORWARD",
+                true,
+                strings(&[direction, fw.veth, "-j", &forward]),
+            ));
+        }
+        for (chain, direction) in [("INPUT", "-i"), ("FORWARD", "-i"), ("FORWARD", "-o")] {
+            items.push(rule(
+                Family::V6,
+                "filter",
+                chain,
+                true,
+                strings(&[direction, fw.veth, "-j", "DROP"]),
+            ));
+        }
+        Self { items }
+    }
+}
+
 /// All the state needed to cleanly tear down networking on drop.
 pub struct ContainerNetwork {
-    /// Name of the host-side veth interface.
     veth_host: String,
-    /// IP address of the container (e.g. "10.200.3.2").
-    container_ip: String,
-    /// The /24 subnet string (e.g. "10.200.3.0/24") used in iptables rules.
-    subnet: String,
-    /// Every iptables rule we added, stored as (table, chain, rule_args) so
-    /// we can delete them with `-D` on cleanup.
-    iptables_rules: Vec<(String, String, Vec<String>)>,
+    veth_container: String,
+    subnet: Subnet,
+    /// Installed firewall items, removed in reverse on drop.
+    installed: Vec<Item>,
+    /// IPv6 state of the host veth.
+    host_ipv6: Ipv6,
 }
 
 impl ContainerNetwork {
@@ -70,32 +409,27 @@ impl ContainerNetwork {
     /// The kernel's address table is the source of truth, so a crashed run
     /// never leaves a stale reservation behind. Call with `SubnetLock` held
     /// until the host address is assigned.
-    fn allocate_subnet() -> Result<(String, String, String)> {
+    fn allocate_subnet() -> Result<Subnet> {
         let output = Command::new("ip")
             .args(["-4", "-o", "addr", "show"])
             .output()
-            .map_err(|e| anyhow::anyhow!("Failed to run 'ip addr show': {}", e))?;
+            .map_err(|e| anyhow!("Failed to run 'ip addr show': {e}"))?;
         let used = used_subnet_ids(&String::from_utf8_lossy(&output.stdout));
-        let id = pick_free_subnet_id(&used)
-            .ok_or_else(|| anyhow::anyhow!("No free 10.200.x.0/24 subnet left on this host"))?;
-        Ok((
-            format!("10.200.{}.1", id),
-            format!("10.200.{}.2", id),
-            format!("10.200.{}.0/24", id),
-        ))
+        let slot = pick_free_subnet_id(&used)
+            .ok_or_else(|| anyhow!("No free 10.200.x.0/24 subnet left on this host"))?;
+        Ok(Subnet { slot })
     }
 
-    /// Set up the host side of the network: create veth pair, assign host IP,
-    /// configure iptables.  The container-side veth is NOT yet moved into any
-    /// namespace -- call `move_veth_to_netns` after fork.
+    /// Create the veth pair, address the host end and install the
+    /// firewall. The container end moves into the sandbox in `attach`.
     pub fn setup_host_side(config: &NetworkConfig) -> Result<Self> {
+        let direct = parse_direct_destinations(&config.allowed_outbound)?;
         let veth_host = veth_host_name(&config.container_name);
         let veth_container = veth_container_name(&config.container_name);
         let subnet_lock = SubnetLock::acquire()?;
-        let (host_ip, container_ip, subnet) = Self::allocate_subnet()?;
-        purge_stale_rules(&subnet);
+        let subnet = Self::allocate_subnet()?;
+        purge_stale_rules(Some(subnet));
 
-        // Create veth pair (both ends start in the host namespace)
         run_cmd(
             "ip",
             &[
@@ -110,288 +444,139 @@ impl ContainerNetwork {
             ],
         )?;
         // From here on, an early return drops `net`, whose Drop removes the
-        // veth pair and every iptables rule added so far.
+        // veth pair and every firewall item installed so far.
         let mut net = Self {
             veth_host: veth_host.clone(),
-            container_ip: container_ip.clone(),
-            subnet: subnet.clone(),
-            iptables_rules: Vec::new(),
+            veth_container,
+            subnet,
+            installed: Vec::new(),
+            host_ipv6: Ipv6::Unsupported,
         };
-
-        // Configure host side
         run_cmd(
             "ip",
-            &["addr", "add", &format!("{}/24", host_ip), "dev", &veth_host],
+            &[
+                "addr",
+                "add",
+                &format!("{}/{SUBNET_PREFIX_LEN}", subnet.host_ip()),
+                "dev",
+                &veth_host,
+            ],
         )?;
         drop(subnet_lock);
+        net.host_ipv6 = disable_ipv6(&[&veth_host])?;
         run_cmd("ip", &["link", "set", &veth_host, "up"])?;
-
-        // Enable IP forwarding (idempotent)
-        std::fs::write("/proc/sys/net/ipv4/ip_forward", "1")
-            .map_err(|e| anyhow::anyhow!("Failed to enable IP forwarding: {}", e))?;
-
-        // Build iptables rules, tracking each one for cleanup
-
-        // Broker redirect: container -> 169.254.169.253:any  ==>  BROKER_HOST_IP:broker_port.
-        // DNAT preserves the source address, so the broker can attribute
-        // requests to this container by its IP.
-        if let Some(broker_port) = config.broker_port {
-            let dnat_args = vec![
-                "-s".into(),
-                subnet.clone(),
-                "-d".into(),
-                format!("{}/32", BROKER_VIRTUAL_IP),
-                "-p".into(),
-                "tcp".into(),
-                "-j".into(),
-                "DNAT".into(),
-                "--to-destination".into(),
-                format!("{}:{}", BROKER_HOST_IP, broker_port),
-            ];
-            run_iptables_rule("-A", "nat", "PREROUTING", &dnat_args)?;
-            net.iptables_rules
-                .push(("nat".into(), "PREROUTING".into(), dnat_args));
+        if !direct.is_empty() {
+            enable_forwarding(&veth_host, &direct)?;
         }
 
-        // The agent reaches the host itself only for the broker and for
-        // replies on connections the host opened (port forwarding). -I puts
-        // each rule first, so add them in reverse: replies, broker, reject.
-        // REJECT rather than DROP: a microVM's connect() is made by the VMM
-        // on the host, and a dropped SYN stalls it for minutes.
-        let mut input_rules = vec![vec![
-            "-s".to_string(),
-            subnet.clone(),
-            "-j".into(),
-            "REJECT".into(),
-        ]];
-        if let Some(broker_port) = config.broker_port {
-            input_rules.push(vec![
-                "-s".into(),
-                subnet.clone(),
-                "-d".into(),
-                BROKER_HOST_IP.into(),
-                "-p".into(),
-                "tcp".into(),
-                "--dport".into(),
-                broker_port.to_string(),
-                "-j".into(),
-                "ACCEPT".into(),
-            ]);
+        let rules = RuleSet::for_agent(&AgentFirewall {
+            veth: &veth_host,
+            subnet,
+            broker_port: config.broker_port,
+            direct: &direct,
+        });
+        for item in rules.items {
+            net.install(item)?;
         }
-        input_rules.push(vec![
-            "-s".into(),
-            subnet.clone(),
-            "-m".into(),
-            "conntrack".into(),
-            "--ctstate".into(),
-            "ESTABLISHED,RELATED".into(),
-            "-j".into(),
-            "ACCEPT".into(),
-        ]);
-        for args in input_rules {
-            run_iptables_rule("-I", "filter", "INPUT", &args)?;
-            net.iptables_rules
-                .push(("filter".into(), "INPUT".into(), args));
-        }
-
-        // Outbound policy
-        if config.deny_all_outbound {
-            // Replies to allowed connections. FORWARD's policy is DROP on
-            // hosts running Docker, which would otherwise drop them.
-            if !config.allowed_outbound.is_empty() {
-                let reply_args = vec![
-                    "-d".into(),
-                    subnet.clone(),
-                    "-m".into(),
-                    "conntrack".into(),
-                    "--ctstate".into(),
-                    "ESTABLISHED,RELATED".into(),
-                    "-j".into(),
-                    "ACCEPT".into(),
-                ];
-                run_iptables_rule("-I", "filter", "FORWARD", &reply_args)?;
-                net.iptables_rules
-                    .push(("filter".into(), "FORWARD".into(), reply_args));
-            }
-            // Allow specific destinations first (inserted at top of FORWARD)
-            for dest in &config.allowed_outbound {
-                let allow_args = vec![
-                    "-s".into(),
-                    subnet.clone(),
-                    "-d".into(),
-                    dest.clone(),
-                    "-j".into(),
-                    "ACCEPT".into(),
-                ];
-                run_iptables_rule("-I", "filter", "FORWARD", &allow_args)?;
-                net.iptables_rules
-                    .push(("filter".into(), "FORWARD".into(), allow_args));
-            }
-
-            // Reject everything else from this subnet
-            let drop_args = vec!["-s".into(), subnet.clone(), "-j".into(), "REJECT".into()];
-            run_iptables_rule("-A", "filter", "FORWARD", &drop_args)?;
-            net.iptables_rules
-                .push(("filter".into(), "FORWARD".into(), drop_args));
-        }
-
-        // Masquerade outbound
-        let masq_args = vec![
-            "-s".into(),
-            subnet.clone(),
-            "-j".into(),
-            "MASQUERADE".into(),
-        ];
-        run_iptables_rule("-A", "nat", "POSTROUTING", &masq_args)?;
-        net.iptables_rules
-            .push(("nat".into(), "POSTROUTING".into(), masq_args));
 
         tracing::info!(
             veth_host = %veth_host,
-            container_ip = %container_ip,
-            host_ip = %host_ip,
+            container_ip = %subnet.container_ip(),
             "Host-side network configured"
         );
-
         Ok(net)
     }
 
-    /// Move the container-side veth into the child's network namespace and
-    /// configure it with the container IP.  Called from the parent after the
-    /// child has called `unshare(CLONE_NEWNET)`.
-    pub fn move_veth_to_netns(&self, child_pid: u32, container_name: &str) -> Result<()> {
-        let veth_container = veth_container_name(container_name);
+    fn install(&mut self, item: Item) -> Result<()> {
+        let v6 = item.family() == Family::V6;
+        if v6 && self.host_ipv6 == Ipv6::Unsupported {
+            // No IPv6 in this kernel: nothing for ip6tables to filter.
+            return Ok(());
+        }
+        match run_cmd(item.family().tool(), &item.install_args()) {
+            Ok(()) => {
+                self.installed.push(item);
+                Ok(())
+            }
+            // IPv6 is already off on the veth, and attach() turns it off in
+            // the sandbox or fails, so the ip6tables rules are a second line.
+            Err(e) if v6 => {
+                let reason = if tool_missing(Family::V6) {
+                    "ip6tables is not installed".to_string()
+                } else {
+                    e.to_string()
+                };
+                tracing::warn!(
+                    veth = %self.veth_host,
+                    reason = %reason,
+                    "No ip6tables rules for this agent; relying on IPv6 being disabled on the veth and in the sandbox"
+                );
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
 
-        // Move the container end into the child's net namespace
+    /// Move the container end of the veth into the sandbox's network
+    /// namespace (that of `child_pid`), address it, route through the host
+    /// end, and disable IPv6 in the namespace.
+    pub fn attach(&self, child_pid: u32) -> Result<()> {
+        let veth = &self.veth_container;
         run_cmd(
             "ip",
-            &[
-                "link",
-                "set",
-                &veth_container,
-                "netns",
-                &child_pid.to_string(),
-            ],
+            &["link", "set", veth, "netns", &child_pid.to_string()],
         )?;
-
-        // Configure the interface inside the child's namespace via nsenter
-        run_cmd(
-            "nsenter",
-            &[
-                &format!("--net=/proc/{}/ns/net", child_pid),
-                "--",
-                "ip",
-                "addr",
-                "add",
-                &format!("{}/24", self.container_ip),
-                "dev",
-                &veth_container,
-            ],
-        )?;
-        run_cmd(
-            "nsenter",
-            &[
-                &format!("--net=/proc/{}/ns/net", child_pid),
-                "--",
-                "ip",
-                "link",
-                "set",
-                &veth_container,
-                "up",
-            ],
-        )?;
-        run_cmd(
-            "nsenter",
-            &[
-                &format!("--net=/proc/{}/ns/net", child_pid),
-                "--",
-                "ip",
-                "link",
-                "set",
-                "lo",
-                "up",
-            ],
-        )?;
-        // Default route pointing at the host side of the veth
-        let host_ip = self.host_ip();
-        run_cmd(
-            "nsenter",
-            &[
-                &format!("--net=/proc/{}/ns/net", child_pid),
-                "--",
-                "ip",
-                "route",
-                "add",
-                "default",
-                "via",
-                &host_ip,
-            ],
-        )?;
-
-        tracing::info!(
-            child_pid,
-            veth = %veth_container,
-            ip = %self.container_ip,
-            "Veth moved into container namespace and configured"
-        );
-
+        let netns = format!("--net=/proc/{child_pid}/ns/net");
+        let address = format!("{}/{SUBNET_PREFIX_LEN}", self.subnet.container_ip());
+        let gateway = self.subnet.host_ip().to_string();
+        for ip_args in [
+            vec!["addr", "add", &address, "dev", veth],
+            vec!["link", "set", veth, "up"],
+            vec!["link", "set", "lo", "up"],
+            vec!["route", "add", "default", "via", &gateway],
+        ] {
+            let mut args = vec![netns.as_str(), "--", "ip"];
+            args.extend(ip_args);
+            run_cmd("nsenter", &args)?;
+        }
+        disable_ipv6_in_netns(child_pid)?;
+        tracing::info!(child_pid, veth = %veth, ip = %self.subnet.container_ip(), "Veth attached to the sandbox");
         Ok(())
     }
 
-    /// Return the container IP address (e.g. "10.200.3.2").
-    pub fn container_ip(&self) -> &str {
-        &self.container_ip
+    /// The container's IP address (e.g. "10.200.3.2").
+    pub fn container_ip(&self) -> String {
+        self.subnet.container_ip().to_string()
     }
 
-    /// Derive the host-side IP from the container IP (replace .2 with .1).
-    fn host_ip(&self) -> String {
-        // container_ip is "10.200.X.2", host is "10.200.X.1"
-        let parts: Vec<&str> = self.container_ip.rsplitn(2, '.').collect();
-        format!("{}.1", parts[1])
+    /// The sandbox's slot (its subnet's third octet), unique among live
+    /// sandboxes on this host.
+    pub fn slot(&self) -> u8 {
+        self.subnet.slot
     }
 }
 
 impl Drop for ContainerNetwork {
     fn drop(&mut self) {
-        // Delete every iptables rule we added (in reverse order)
-        for (table, chain, args) in self.iptables_rules.iter().rev() {
-            let args_str: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-            if let Err(e) = run_iptables_rule("-D", table, chain, &args_str) {
-                tracing::warn!(
-                    table,
-                    chain,
-                    subnet = %self.subnet,
-                    error = %e,
-                    "Failed to delete iptables rule during cleanup"
-                );
+        for item in self.installed.iter().rev() {
+            for args in item.remove_args() {
+                if let Err(e) = run_cmd(item.family().tool(), &args) {
+                    tracing::warn!(rule = %args.join(" "), error = %e, "Failed to remove firewall rule");
+                }
             }
         }
-
-        // Delete the veth pair (deleting one end removes both)
         if let Err(e) = run_cmd("ip", &["link", "del", &self.veth_host]) {
-            tracing::warn!(
-                veth = %self.veth_host,
-                error = %e,
-                "Failed to delete veth pair during cleanup"
-            );
+            tracing::warn!(veth = %self.veth_host, error = %e, "Failed to delete veth pair during cleanup");
         }
-
-        tracing::info!(
-            veth = %self.veth_host,
-            subnet = %self.subnet,
-            "Network cleaned up"
-        );
+        tracing::info!(veth = %self.veth_host, subnet = %self.subnet.cidr(), "Network cleaned up");
     }
 }
 
-/// Best-effort teardown of a container's host-side veth by name, for
-/// reconciling leaks left by a crashed/SIGKILL'd run (where `Drop` never
-/// ran). Deleting the host veth removes both ends of the pair. iptables
-/// rules for the subnet are the caller's concern (see `flush_subnet_rules`).
-/// Returns true if a veth was actually removed.
+/// Best-effort teardown of a container's host-side veth and firewall
+/// chains by name, for reconciling leaks left by a crashed or SIGKILL'd run
+/// (where `Drop` never ran). Returns true if a veth was actually removed.
 pub fn cleanup_orphaned_veth(container_name: &str) -> bool {
     let veth = veth_host_name(container_name);
-    // Only attempt deletion if the link exists, so a clean host stays quiet.
     let exists = Command::new("ip")
         .args(["link", "show", &veth])
         .output()
@@ -400,13 +585,109 @@ pub fn cleanup_orphaned_veth(container_name: &str) -> bool {
     if exists {
         let _ = run_cmd("ip", &["link", "del", &veth]);
         tracing::info!(veth = %veth, "Removed orphaned veth during reconcile");
-        true
-    } else {
-        false
+        if let Ok(_lock) = SubnetLock::acquire() {
+            purge_stale_rules(None);
+        }
     }
+    exists
 }
 
-/// Generate a deterministic, IFNAMSIZ-safe (<=15 chars) host-side veth name.
+#[derive(Debug, PartialEq, Eq)]
+enum Ipv6 {
+    Disabled,
+    /// The kernel has no IPv6 (built without it, or `ipv6.disable=1`).
+    Unsupported,
+}
+
+/// Set disable_ipv6 for each interface (or "all"/"default") of the calling
+/// thread's network namespace, and check it took.
+fn disable_ipv6(interfaces: &[&str]) -> Result<Ipv6> {
+    let conf = std::path::Path::new("/proc/sys/net/ipv6/conf");
+    if !conf.exists() {
+        return Ok(Ipv6::Unsupported);
+    }
+    for interface in interfaces {
+        let path = conf.join(interface).join("disable_ipv6");
+        std::fs::write(&path, "1")
+            .map_err(|e| anyhow!("Failed to disable IPv6 via {}: {e}", path.display()))?;
+        let value = std::fs::read_to_string(&path)?;
+        if value.trim() != "1" {
+            bail!("IPv6 is still enabled: {} reads {value:?}", path.display());
+        }
+    }
+    Ok(Ipv6::Disabled)
+}
+
+/// Disable IPv6 for every interface in `pid`'s network namespace, from a
+/// short-lived thread that joins it (setns on one thread leaves the rest of
+/// this process where it was).
+fn disable_ipv6_in_netns(pid: u32) -> Result<()> {
+    let netns = std::fs::File::open(format!("/proc/{pid}/ns/net"))
+        .map_err(|e| anyhow!("Failed to open the sandbox network namespace: {e}"))?;
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                if unsafe { libc::setns(netns.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+                    bail!(
+                        "Failed to enter the sandbox network namespace: {}",
+                        std::io::Error::last_os_error()
+                    );
+                }
+                disable_ipv6(&["all", "default"]).map(|_| ())
+            })
+            .join()
+            .map_err(|_| anyhow!("IPv6 setup thread panicked"))?
+    })
+}
+
+/// Enable IPv4 forwarding on just the interfaces direct traffic crosses:
+/// the agent's veth, and each host interface that routes to a direct
+/// destination (replies arrive there). The host-wide ip_forward switch is
+/// left alone; any egress interface this turns on is logged, and stays on.
+fn enable_forwarding(veth: &str, direct: &[Ipv4Cidr]) -> Result<()> {
+    let mut interfaces = vec![veth.to_string()];
+    for dest in direct {
+        let output = Command::new("ip")
+            .args(["-4", "route", "get", &dest.network().to_string()])
+            .output()
+            .map_err(|e| anyhow!("Failed to run 'ip route get': {e}"))?;
+        let route = String::from_utf8_lossy(&output.stdout);
+        let device = route_device(&route)
+            .ok_or_else(|| anyhow!("no route to direct destination {dest}: {}", route.trim()))?;
+        if !interfaces.contains(&device) {
+            interfaces.push(device);
+        }
+    }
+    for interface in interfaces {
+        let path = format!("/proc/sys/net/ipv4/conf/{interface}/forwarding");
+        let current =
+            std::fs::read_to_string(&path).map_err(|e| anyhow!("Failed to read {path}: {e}"))?;
+        if current.trim() == "1" {
+            continue;
+        }
+        std::fs::write(&path, "1")
+            .map_err(|e| anyhow!("Failed to enable forwarding via {path}: {e}"))?;
+        if interface != veth {
+            tracing::warn!(interface = %interface, "Enabled IPv4 forwarding on this host interface for an agent's direct destinations");
+        }
+    }
+    Ok(())
+}
+
+/// The `dev` of an `ip route get` answer.
+fn route_device(route: &str) -> Option<String> {
+    let mut tokens = route.split_whitespace();
+    tokens.find(|t| *t == "dev")?;
+    tokens.next().map(String::from)
+}
+
+fn tool_missing(family: Family) -> bool {
+    matches!(
+        Command::new(family.tool()).arg("--version").output(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
 /// Exclusive flock on SUBNET_LOCK_PATH; released when dropped.
 struct SubnetLock {
     _file: std::fs::File,
@@ -419,11 +700,10 @@ impl SubnetLock {
             .truncate(false)
             .write(true)
             .open(SUBNET_LOCK_PATH)
-            .map_err(|e| anyhow::anyhow!("Failed to open {}: {}", SUBNET_LOCK_PATH, e))?;
+            .map_err(|e| anyhow!("Failed to open {SUBNET_LOCK_PATH}: {e}"))?;
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            anyhow::bail!(
-                "Failed to lock {}: {}",
-                SUBNET_LOCK_PATH,
+            bail!(
+                "Failed to lock {SUBNET_LOCK_PATH}: {}",
                 std::io::Error::last_os_error()
             );
         }
@@ -433,34 +713,77 @@ impl SubnetLock {
 
 /// Third octets of every 10.200.x.y address in `ip -4 -o addr show` output.
 fn used_subnet_ids(ip_addr_output: &str) -> HashSet<u8> {
+    let prefix = format!("{}.{}.", SUBNET_PREFIX[0], SUBNET_PREFIX[1]);
     ip_addr_output
         .split_whitespace()
-        .filter_map(|token| token.strip_prefix("10.200."))
+        .filter_map(|token| token.strip_prefix(prefix.as_str()))
         .filter_map(|rest| rest.split('.').next()?.parse().ok())
         .collect()
 }
 
-/// A free subnet has no interface, so any iptables rule still naming it was
-/// left by a qontain process that died without cleaning up (SIGKILL, OOM),
-/// and would misroute the next agent given this subnet. Remove them.
-fn purge_stale_rules(subnet: &str) {
-    for table in ["filter", "nat"] {
-        let Ok(output) = Command::new("iptables").args(["-t", table, "-S"]).output() else {
+fn pick_free_subnet_id(used: &HashSet<u8>) -> Option<u8> {
+    (1..=254).find(|id| !used.contains(id))
+}
+
+/// Interface names in `ip -o link show` output (`7: qvh-x@if6: <...>`).
+fn live_interfaces(ip_link_output: &str) -> HashSet<String> {
+    ip_link_output
+        .lines()
+        .filter_map(|line| line.split_once(": ")?.1.split(':').next())
+        .map(|name| name.split('@').next().unwrap_or(name).to_string())
+        .collect()
+}
+
+/// Remove firewall state a qontain process that died without cleaning up
+/// (SIGKILL, OOM) left behind: rules naming `subnet` (free, so any rule
+/// naming it would misroute the next agent given it), rules on qontain
+/// veths that no longer exist, and the chains of those veths.
+fn purge_stale_rules(subnet: Option<Subnet>) {
+    let live = Command::new("ip")
+        .args(["-o", "link", "show"])
+        .output()
+        .map(|o| live_interfaces(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default();
+    if live.is_empty() {
+        return;
+    }
+    let subnet = subnet.map(|s| s.cidr());
+    for (family, table) in [
+        (Family::V4, "filter"),
+        (Family::V4, "nat"),
+        (Family::V6, "filter"),
+    ] {
+        let Ok(output) = Command::new(family.tool())
+            .args(["-t", table, "-S"])
+            .output()
+        else {
             continue;
         };
-        for rule in stale_rules(&String::from_utf8_lossy(&output.stdout), subnet) {
+        let listing = String::from_utf8_lossy(&output.stdout);
+        let subnet = if family == Family::V4 {
+            subnet.as_deref()
+        } else {
+            None
+        };
+        for rule in stale_rules(&listing, subnet, &live) {
             let mut args = vec!["-t", table, "-D"];
             args.extend(rule.iter().map(String::as_str));
-            if run_cmd("iptables", &args).is_ok() {
+            if run_cmd(family.tool(), &args).is_ok() {
                 tracing::warn!(table, rule = %rule.join(" "), "Removed a stale rule left by a crashed run");
+            }
+        }
+        for chain in stale_chains(&listing, &live) {
+            let _ = run_cmd(family.tool(), &["-t", table, "-F", &chain]);
+            if run_cmd(family.tool(), &["-t", table, "-X", &chain]).is_ok() {
+                tracing::warn!(table, chain = %chain, "Removed a stale chain left by a crashed run");
             }
         }
     }
 }
 
-/// The chain and arguments of each `iptables -S` rule whose source or
-/// destination is `subnet`.
-fn stale_rules(listing: &str, subnet: &str) -> Vec<Vec<String>> {
+/// The chain and arguments of each `iptables -S` rule that names `subnet`
+/// as source or destination, or a qontain veth that does not exist.
+fn stale_rules(listing: &str, subnet: Option<&str>, live: &HashSet<String>) -> Vec<Vec<String>> {
     listing
         .lines()
         .filter_map(|line| line.strip_prefix("-A "))
@@ -470,23 +793,42 @@ fn stale_rules(listing: &str, subnet: &str) -> Vec<Vec<String>> {
                 .collect::<Vec<_>>()
         })
         .filter(|args| {
-            args.windows(2)
-                .any(|w| (w[0] == "-s" || w[0] == "-d") && w[1] == subnet)
+            args.windows(2).any(|w| {
+                let names_subnet = (w[0] == "-s" || w[0] == "-d") && Some(w[1].as_str()) == subnet;
+                let dead_veth = (w[0] == "-i" || w[0] == "-o")
+                    && w[1].starts_with(VETH_HOST_PREFIX)
+                    && !live.contains(&w[1]);
+                names_subnet || dead_veth
+            })
         })
         .collect()
 }
 
-fn pick_free_subnet_id(used: &HashSet<u8>) -> Option<u8> {
-    (1..=254).find(|id| !used.contains(id))
+/// qontain chains in an `iptables -S` listing whose veth does not exist.
+fn stale_chains(listing: &str, live: &HashSet<String>) -> Vec<String> {
+    listing
+        .lines()
+        .filter_map(|line| line.strip_prefix("-N "))
+        .map(str::trim)
+        .filter(|chain| {
+            [INPUT_CHAIN_PREFIX, FORWARD_CHAIN_PREFIX]
+                .iter()
+                .any(|prefix| {
+                    chain
+                        .strip_prefix(prefix)
+                        .is_some_and(|id| !live.contains(&format!("{VETH_HOST_PREFIX}{id}")))
+                })
+        })
+        .map(String::from)
+        .collect()
 }
 
 fn veth_host_name(container_name: &str) -> String {
-    format!("qvh-{}", veth_suffix(container_name))
+    format!("{VETH_HOST_PREFIX}{}", veth_suffix(container_name))
 }
 
-/// Generate a deterministic, IFNAMSIZ-safe container-side veth name.
 fn veth_container_name(container_name: &str) -> String {
-    format!("qvc-{}", veth_suffix(container_name))
+    format!("{VETH_CONTAINER_PREFIX}{}", veth_suffix(container_name))
 }
 
 /// 11 hex chars of an FNV-1a hash of the full name: agent names share long
@@ -499,50 +841,200 @@ fn veth_suffix(container_name: &str) -> String {
     format!("{:011x}", hash & 0xfff_ffff_ffff)
 }
 
-fn run_cmd(cmd: &str, args: &[&str]) -> Result<()> {
+fn run_cmd<S: AsRef<str>>(cmd: &str, args: &[S]) -> Result<()> {
     let output = Command::new(cmd)
-        .args(args)
+        .args(args.iter().map(AsRef::as_ref))
         .output()
-        .map_err(|e| anyhow::anyhow!("Failed to run '{}': {}", cmd, e))?;
-
+        .map_err(|e| anyhow!("Failed to run '{cmd}': {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("'{}' failed: {}", cmd, stderr.trim());
+        bail!("'{cmd}' failed: {}", stderr.trim());
     }
-
     Ok(())
 }
 
-/// Helper to run a single iptables rule with the given action (-A, -I, -D).
-fn run_iptables_rule<S: AsRef<str>>(
-    action: &str,
-    table: &str,
-    chain: &str,
-    rule_args: &[S],
-) -> Result<()> {
-    let mut args = vec!["-t", table, action, chain];
-    let owned: Vec<&str> = rule_args.iter().map(|s| s.as_ref()).collect();
-    args.extend_from_slice(&owned);
-    run_cmd("iptables", &args)
-}
-
 #[cfg(test)]
-mod veth_name_tests {
+mod tests {
     use super::*;
 
+    fn agent_rules(broker: Option<u16>, direct: &[Ipv4Cidr]) -> Vec<Vec<String>> {
+        RuleSet::for_agent(&AgentFirewall {
+            veth: "qvh-0123456789a",
+            subnet: Subnet { slot: 7 },
+            broker_port: broker,
+            direct,
+        })
+        .items
+        .iter()
+        .map(|item| {
+            let mut cmd = vec![item.family().tool().to_string()];
+            cmd.extend(item.install_args());
+            cmd
+        })
+        .collect()
+    }
+
+    fn joined(rules: &[Vec<String>]) -> Vec<String> {
+        rules.iter().map(|r| r.join(" ")).collect()
+    }
+
     #[test]
-    fn stale_rules_are_the_ones_sourced_from_the_subnet() {
+    fn agent_chains_are_jumped_to_by_interface_from_the_top() {
+        let direct = [Ipv4Cidr::parse("1.2.3.0/24").unwrap()];
+        let rules = joined(&agent_rules(Some(4000), &direct));
+        let index = |needle: &str| {
+            rules
+                .iter()
+                .position(|r| r == needle)
+                .unwrap_or_else(|| panic!("missing {needle:?} in {rules:#?}"))
+        };
+        let jump_in =
+            index("iptables -t filter -I INPUT 1 -i qvh-0123456789a -j QONTAIN-IN-0123456789a");
+        index("iptables -t filter -I FORWARD 1 -i qvh-0123456789a -j QONTAIN-FWD-0123456789a");
+        index("iptables -t filter -I FORWARD 1 -o qvh-0123456789a -j QONTAIN-FWD-0123456789a");
+        let reject_in = index("iptables -t filter -A QONTAIN-IN-0123456789a -j REJECT");
+        let broker = index(
+            "iptables -t filter -A QONTAIN-IN-0123456789a -s 10.200.7.2/32 -d 10.200.0.1/32 -p tcp --dport 4000 -j ACCEPT",
+        );
+        let allow = index(
+            "iptables -t filter -A QONTAIN-FWD-0123456789a -i qvh-0123456789a -s 10.200.7.2/32 -d 1.2.3.0/24 -j ACCEPT",
+        );
+        let reject_fwd = index("iptables -t filter -A QONTAIN-FWD-0123456789a -j REJECT");
+        assert!(broker < reject_in && allow < reject_fwd && reject_in < jump_in);
+        for blocked in ["10.200.0.0/16", "169.254.0.0/16"] {
+            let reject = index(&format!(
+                "iptables -t filter -A QONTAIN-FWD-0123456789a -d {blocked} -j REJECT"
+            ));
+            assert!(
+                reject < allow,
+                "{blocked} must be rejected before any direct allow"
+            );
+        }
+        index(
+            "iptables -t nat -I PREROUTING 1 -i qvh-0123456789a -s 10.200.7.0/24 -d 169.254.169.253/32 -p tcp -j DNAT --to-destination 10.200.0.1:4000",
+        );
+        // Nothing is appended to a shared chain, where another rule could
+        // sit in front of it.
+        assert!(
+            !rules
+                .iter()
+                .any(|r| r.contains("-A INPUT") || r.contains("-A FORWARD"))
+        );
+        for chain in ["INPUT", "FORWARD"] {
+            assert!(rules.iter().any(|r| r.starts_with(&format!(
+                "ip6tables -t filter -I {chain} 1 -i qvh-0123456789a -j DROP"
+            ))));
+        }
+    }
+
+    #[test]
+    fn without_direct_destinations_nothing_is_forwarded_or_masqueraded() {
+        let rules = joined(&agent_rules(None, &[]));
+        assert!(
+            !rules
+                .iter()
+                .any(|r| r.contains("MASQUERADE") || r.contains("DNAT") || r.contains("--dport"))
+        );
+        assert!(
+            rules
+                .iter()
+                .any(|r| r == "iptables -t filter -A QONTAIN-FWD-0123456789a -j REJECT")
+        );
+    }
+
+    #[test]
+    fn teardown_reverses_every_item() {
+        let item = Item::Chain {
+            family: Family::V4,
+            table: "filter",
+            name: "QONTAIN-IN-x".into(),
+        };
+        assert_eq!(
+            item.remove_args(),
+            vec![
+                strings(&["-t", "filter", "-F", "QONTAIN-IN-x"]),
+                strings(&["-t", "filter", "-X", "QONTAIN-IN-x"])
+            ]
+        );
+        let rule = Item::Rule {
+            family: Family::V4,
+            table: "filter",
+            chain: "INPUT".into(),
+            first: true,
+            args: strings(&["-i", "v", "-j", "C"]),
+        };
+        assert_eq!(
+            rule.remove_args(),
+            vec![strings(&[
+                "-t", "filter", "-D", "INPUT", "-i", "v", "-j", "C"
+            ])]
+        );
+    }
+
+    #[test]
+    fn direct_destinations_are_ips_or_cidrs_only() {
+        assert_eq!(
+            Ipv4Cidr::parse("1.2.3.4").unwrap().to_string(),
+            "1.2.3.4/32"
+        );
+        assert_eq!(
+            Ipv4Cidr::parse("10.1.2.3/8").unwrap().to_string(),
+            "10.0.0.0/8"
+        );
+        assert_eq!(
+            Ipv4Cidr::parse("0.0.0.0/0").unwrap().to_string(),
+            "0.0.0.0/0"
+        );
+        for bad in [
+            "api.anthropic.com",
+            "1.2.3.4/33",
+            "1.2.3/24",
+            "::1",
+            "2001:db8::/32",
+            "",
+        ] {
+            assert!(Ipv4Cidr::parse(bad).is_err(), "{bad:?}");
+        }
+        let err = parse_direct_destinations(&["api.openai.com".into()])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("broker"), "{err}");
+    }
+
+    #[test]
+    fn stale_rules_are_the_subnets_and_dead_veths() {
         let listing = "-P INPUT ACCEPT\n\
+            -N QONTAIN-IN-dead0000000\n\
+            -N QONTAIN-IN-live0000000\n\
             -A INPUT -s 10.200.1.0/24 -j REJECT --reject-with icmp-port-unreachable\n\
             -A INPUT -s 10.200.11.0/24 -j REJECT --reject-with icmp-port-unreachable\n\
+            -A INPUT -i qvh-dead0000000 -j QONTAIN-IN-dead0000000\n\
+            -A INPUT -i qvh-live0000000 -j QONTAIN-IN-live0000000\n\
             -A PREROUTING -s 10.200.1.0/24 -d 169.254.169.253/32 -p tcp -j DNAT --to-destination 10.200.0.1:44763\n\
             -A FORWARD -d 10.200.1.0/24 -j ACCEPT\n";
-        let rules = stale_rules(listing, "10.200.1.0/24");
-        assert_eq!(rules.len(), 3);
+        let live = HashSet::from(["qvh-live0000000".to_string(), "lo".to_string()]);
+        let rules = stale_rules(listing, Some("10.200.1.0/24"), &live);
+        assert_eq!(rules.len(), 4);
         assert_eq!(rules[0][..3], ["INPUT", "-s", "10.200.1.0/24"]);
-        assert_eq!(rules[1][0], "PREROUTING");
-        assert_eq!(rules[2][..3], ["FORWARD", "-d", "10.200.1.0/24"]);
-        assert!(stale_rules(listing, "10.200.2.0/24").is_empty());
+        assert_eq!(rules[1][..3], ["INPUT", "-i", "qvh-dead0000000"]);
+        assert_eq!(rules[2][0], "PREROUTING");
+        assert_eq!(rules[3][..3], ["FORWARD", "-d", "10.200.1.0/24"]);
+        assert_eq!(stale_chains(listing, &live), ["QONTAIN-IN-dead0000000"]);
+        assert_eq!(stale_rules(listing, None, &live).len(), 1);
+    }
+
+    #[test]
+    fn interface_names_come_from_ip_link() {
+        let output = "1: lo: <LOOPBACK,UP> mtu 65536\n\
+                      7: qvh-0a1b2c3d4e5@if6: <BROADCAST> mtu 1500\n";
+        assert_eq!(
+            live_interfaces(output),
+            HashSet::from(["lo".to_string(), "qvh-0a1b2c3d4e5".to_string()])
+        );
+        assert_eq!(
+            route_device("1.2.3.4 via 10.0.0.1 dev ens5 src 10.0.0.9 uid 0").as_deref(),
+            Some("ens5")
+        );
     }
 
     #[test]
@@ -556,6 +1048,15 @@ mod veth_name_tests {
         assert_eq!(pick_free_subnet_id(&used), Some(2));
         assert_eq!(pick_free_subnet_id(&HashSet::new()), Some(1));
         assert_eq!(pick_free_subnet_id(&(1..=254).collect()), None);
+        let subnet = Subnet { slot: 3 };
+        assert_eq!(
+            (
+                subnet.host_ip().to_string(),
+                subnet.container_ip().to_string()
+            ),
+            ("10.200.3.1".into(), "10.200.3.2".into())
+        );
+        assert_eq!(subnet.cidr(), "10.200.3.0/24");
     }
 
     #[test]
@@ -565,5 +1066,10 @@ mod veth_name_tests {
         assert_ne!(a, b);
         assert_eq!(a, veth_host_name("probe-microvm-198d3f7e"));
         assert!(a.len() <= 15 && veth_container_name("probe-microvm-198d3f7e").len() <= 15);
+        let chain = format!("{FORWARD_CHAIN_PREFIX}{}", veth_suffix("x"));
+        assert!(
+            chain.len() <= 28,
+            "iptables chain names are limited to 28 chars"
+        );
     }
 }

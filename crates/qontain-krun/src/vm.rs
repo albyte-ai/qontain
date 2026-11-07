@@ -1,7 +1,27 @@
 use crate::ffi;
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use std::ffi::{CString, c_char};
 use std::ptr;
+
+/// Convert argv, envp or path-list entries, refusing interior NULs: agent
+/// supplied strings must fail loudly, not panic or vanish.
+fn cstrings(items: &[String], what: &str) -> Result<Vec<CString>> {
+    items
+        .iter()
+        .map(|item| {
+            CString::new(item.as_str()).map_err(|_| anyhow!("{what} contains a NUL byte: {item:?}"))
+        })
+        .collect()
+}
+
+/// A NULL-terminated array of pointers into `items`, which must outlive it.
+fn pointer_array(items: &[CString]) -> Vec<*const c_char> {
+    items
+        .iter()
+        .map(|s| s.as_ptr())
+        .chain(std::iter::once(ptr::null()))
+        .collect()
+}
 
 #[derive(Debug, Clone)]
 pub struct MicroVMConfig {
@@ -20,12 +40,13 @@ pub struct MicroVMConfig {
     pub shares: Vec<(String, String)>,
 }
 
-/// How the guest reaches anything outside itself.
-#[derive(Debug, Clone, Default)]
+/// How the guest reaches anything outside itself. There is deliberately no
+/// default: TSI hands the guest the VMM's own network access, so a caller
+/// has to ask for it.
+#[derive(Debug, Clone)]
 pub enum Network {
-    /// libkrun's default: guest sockets are made by the VMM on the host
-    /// (TSI). Only safe inside a sandbox that restricts the VMM.
-    #[default]
+    /// Guest sockets are made by the VMM on the host (TSI). Only safe
+    /// inside a sandbox that restricts the VMM's network.
     Tsi,
     /// No network device and no TSI: the guest has no IP path anywhere.
     /// Only these vsock ports exist.
@@ -54,12 +75,29 @@ impl PortMap {
     }
 }
 
+/// The guest program, converted when the VM is configured.
+struct GuestExec {
+    path: CString,
+    args: Vec<CString>,
+    env: Vec<CString>,
+    port_count: usize,
+}
+
 pub struct MicroVM {
     ctx_id: u32,
+    exec: GuestExec,
 }
 
 impl MicroVM {
     pub fn configure(config: &MicroVMConfig) -> Result<Self> {
+        // Validate agent-supplied strings before creating any context.
+        let exec = GuestExec {
+            path: CString::new(config.exec_path.as_str())
+                .map_err(|_| anyhow!("exec path contains a NUL byte: {:?}", config.exec_path))?,
+            args: cstrings(&config.args, "argument")?,
+            env: cstrings(&config.env, "environment entry")?,
+            port_count: config.port_map.len(),
+        };
         unsafe {
             ffi::krun_set_log_level(0);
         }
@@ -69,9 +107,11 @@ impl MicroVM {
         if ctx_id < 0 {
             bail!("Failed to create krun context (error code: {})", ctx_id);
         }
-        let ctx_id = ctx_id as u32;
-
-        let vm = Self { ctx_id };
+        // Freed by Drop if any step below fails.
+        let vm = Self {
+            ctx_id: ctx_id as u32,
+            exec,
+        };
         vm.set_vm_config(config.vcpus, config.memory_mb)?;
         vm.set_root(&config.root_path)?;
         vm.set_workdir(&config.workdir)?;
@@ -119,23 +159,9 @@ impl MicroVM {
     }
 
     fn set_port_map(&self, ports: &[PortMap]) -> Result<()> {
-        if ports.is_empty() {
-            let empty: [*const c_char; 1] = [ptr::null()];
-            let ret = unsafe { ffi::krun_set_port_map(self.ctx_id, empty.as_ptr()) };
-            if ret < 0 {
-                bail!("Failed to set empty port map (error code: {})", ret);
-            }
-            return Ok(());
-        }
-
-        let mappings: Vec<CString> = ports
-            .iter()
-            .map(|p| CString::new(p.to_mapping_string()).unwrap())
-            .collect();
-
-        let mut ptrs: Vec<*const c_char> = mappings.iter().map(|s| s.as_ptr()).collect();
-        ptrs.push(ptr::null());
-
+        let mappings: Vec<String> = ports.iter().map(PortMap::to_mapping_string).collect();
+        let mappings = cstrings(&mappings, "port mapping")?;
+        let ptrs = pointer_array(&mappings);
         let ret = unsafe { ffi::krun_set_port_map(self.ctx_id, ptrs.as_ptr()) };
         if ret < 0 {
             bail!("Failed to set port map (error code: {})", ret);
@@ -187,15 +213,8 @@ impl MicroVM {
         if volumes.is_empty() {
             return Ok(());
         }
-
-        let c_volumes: Vec<CString> = volumes
-            .iter()
-            .map(|v| CString::new(v.as_str()).unwrap())
-            .collect();
-
-        let mut ptrs: Vec<*const c_char> = c_volumes.iter().map(|s| s.as_ptr()).collect();
-        ptrs.push(ptr::null());
-
+        let c_volumes = cstrings(volumes, "volume")?;
+        let ptrs = pointer_array(&c_volumes);
         let ret = unsafe { ffi::krun_set_mapped_volumes(self.ctx_id, ptrs.as_ptr()) };
         if ret < 0 {
             bail!("Failed to set mapped volumes (error code: {})", ret);
@@ -203,53 +222,35 @@ impl MicroVM {
         Ok(())
     }
 
-    pub fn start(self, config: &MicroVMConfig) -> Result<()> {
-        let exec = CString::new(config.exec_path.as_str())?;
-
-        let c_args: Vec<CString> = config
-            .args
-            .iter()
-            .map(|a| CString::new(a.as_str()).unwrap())
-            .collect();
-        let mut arg_ptrs: Vec<*const c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
-        arg_ptrs.push(ptr::null());
-
-        let c_env: Vec<CString> = config
-            .env
-            .iter()
-            .map(|e| CString::new(e.as_str()).unwrap())
-            .collect();
-        let mut env_ptrs: Vec<*const c_char> = c_env.iter().map(|s| s.as_ptr()).collect();
-        env_ptrs.push(ptr::null());
-
+    /// Boot the guest running the program given to `configure`. Only
+    /// returns on failure; on success libkrun exits the process with the
+    /// guest's status.
+    pub fn run(self) -> Result<()> {
+        let exec = &self.exec;
+        let (argv, envp) = (pointer_array(&exec.args), pointer_array(&exec.env));
         let ret = unsafe {
             ffi::krun_set_exec(
                 self.ctx_id,
-                exec.as_ptr(),
-                arg_ptrs.as_ptr(),
-                env_ptrs.as_ptr(),
+                exec.path.as_ptr(),
+                argv.as_ptr(),
+                envp.as_ptr(),
             )
         };
         if ret < 0 {
-            bail!(
-                "Failed to set exec '{}' (error code: {})",
-                config.exec_path,
-                ret
-            );
+            bail!("Failed to set exec {:?} (error code: {})", exec.path, ret);
         }
-
-        tracing::info!(
-            exec = %config.exec_path,
-            ports = config.port_map.len(),
-            "Starting microVM"
-        );
-
+        tracing::info!(exec = ?exec.path, ports = exec.port_count, "Starting microVM");
         let ret = unsafe { ffi::krun_start_enter(self.ctx_id) };
         if ret < 0 {
             bail!("MicroVM exited with error code: {}", ret);
         }
-
         Ok(())
+    }
+
+    /// Same as [`MicroVM::run`]: the program comes from `configure` and
+    /// `_config` is ignored. Kept only until callers switch to `run()`.
+    pub fn start(self, _config: &MicroVMConfig) -> Result<()> {
+        self.run()
     }
 
     pub fn shutdown_eventfd(&self) -> Result<i32> {
@@ -292,5 +293,19 @@ impl Drop for MicroVM {
         unsafe {
             ffi::krun_free_ctx(self.ctx_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nul_bytes_are_errors() {
+        assert!(cstrings(&["ok".into(), "bad\0".into()], "argument").is_err());
+        let items = cstrings(&["a".into(), "b".into()], "argument").unwrap();
+        let ptrs = pointer_array(&items);
+        assert_eq!(ptrs.len(), 3);
+        assert!(ptrs[2].is_null());
     }
 }

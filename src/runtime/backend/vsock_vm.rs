@@ -194,12 +194,15 @@ impl VmmLimits {
             return None;
         }
         let limits = qontain_native::cgroup::CgroupLimits {
-            memory_bytes: u64::from(memory_mb + super::VMM_MEMORY_OVERHEAD_MB) * 1024 * 1024,
+            memory_bytes: (u64::from(memory_mb) + u64::from(super::VMM_MEMORY_OVERHEAD_MB))
+                * 1024
+                * 1024,
             cpu_quota_us: u64::from(vcpus) * 100_000,
             cpu_period_us: 100_000,
             pids_max: 1024,
             io_max_read_bps: None,
             io_max_write_bps: None,
+            io_devices: Vec::new(),
         };
         match qontain_native::cgroup::Cgroup::create(&format!("vm-{agent}"), &limits) {
             Ok(cgroup) => Some(Self(cgroup)),

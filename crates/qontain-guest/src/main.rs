@@ -2,7 +2,7 @@
 //! network device, so this relays the broker and published ports over vsock:
 //!
 //!   qontain-guest [--broker VSOCK_PORT] [--publish VSOCK_PORT:TCP_PORT]...
-//!                 [--mount TAG:PATH[:ro]]... --exec CMD [ARGS...]
+//!                 [--mount TAG:PATH[:ro]]... [--user UID:GID] --exec CMD [ARGS...]
 //!
 //! libkrun passes these on the guest kernel command line after its own
 //! `--`, where the kernel would swallow a second `--`, hence `--exec`.
@@ -11,10 +11,20 @@
 //! `--publish`: connections the host makes to a vsock port go to
 //! 127.0.0.1:TCP_PORT in the guest.
 //! `--mount`: mount virtio-fs device TAG at PATH (a volume).
+//! `--user`: the uid and gid the agent runs as (default 1000:1000), with no
+//! supplementary groups. The helper mounts as root, but the agent never is,
+//! so it cannot remount a read-only volume writable.
 
 /// Guest-side broker address; the runtime points QONTAIN_BROKER here.
 #[cfg(target_os = "linux")]
 const BROKER_GUEST_PORT: u16 = 9118;
+/// The agent's uid and gid unless `--user` says otherwise.
+#[cfg(target_os = "linux")]
+const DEFAULT_AGENT_ID: u32 = 1000;
+/// Concurrent connections each relay carries; more are refused, so a
+/// connection flood cannot exhaust the guest's threads.
+#[cfg(target_os = "linux")]
+const MAX_RELAY_CONNECTIONS: usize = 64;
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -37,17 +47,20 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::BROKER_GUEST_PORT;
+    use super::{BROKER_GUEST_PORT, DEFAULT_AGENT_ID, MAX_RELAY_CONNECTIONS};
     use std::io;
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
     use std::os::fd::{FromRawFd, OwnedFd};
     use std::os::unix::net::UnixStream;
-    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::os::unix::process::CommandExt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
     pub struct Config {
         broker: Option<u32>,
         publish: Vec<(u32, u16)>,
         mounts: Vec<(String, String, bool)>,
+        user: (u32, u32),
         command: Vec<String>,
     }
 
@@ -57,6 +70,7 @@ mod linux {
                 broker: None,
                 publish: Vec::new(),
                 mounts: Vec::new(),
+                user: (DEFAULT_AGENT_ID, DEFAULT_AGENT_ID),
                 command: Vec::new(),
             };
             let mut i = 0;
@@ -106,6 +120,20 @@ mod linux {
                             .push((tag.to_string(), path.to_string(), read_only));
                         i += 2;
                     }
+                    "--user" => {
+                        let value = args.get(i + 1).ok_or("--user needs UID:GID")?;
+                        let parsed = value
+                            .split_once(':')
+                            .and_then(|(uid, gid)| Some((uid.parse().ok()?, gid.parse().ok()?)));
+                        config.user = match parsed {
+                            Some((0, _)) | Some((_, 0)) => {
+                                return Err("the agent cannot run as root".into());
+                            }
+                            Some(ids) => ids,
+                            None => return Err(format!("bad --user {value:?}")),
+                        };
+                        i += 2;
+                    }
                     other => return Err(format!("unexpected argument {other:?}")),
                 }
             }
@@ -117,6 +145,7 @@ mod linux {
     }
 
     pub fn run(config: Config) -> i32 {
+        prepare_signal_forwarding();
         for (tag, path, read_only) in &config.mounts {
             if let Err(e) = mount_virtiofs(tag, path, *read_only) {
                 eprintln!("qontain-guest: cannot mount volume {tag} at {path}: {e}");
@@ -140,19 +169,59 @@ mod linux {
                 Err(e) => eprintln!("qontain-guest: cannot listen on vsock port {vsock_port}: {e}"),
             }
         }
-        run_command(&config.command)
+        run_command(&config.command, config.user)
+    }
+
+    /// Counts a relay's open connections.
+    #[derive(Clone)]
+    struct ConnectionLimit {
+        open: Arc<AtomicUsize>,
+        max: usize,
+    }
+
+    /// Held while a connection is open.
+    struct ConnectionSlot(Arc<AtomicUsize>);
+
+    impl ConnectionLimit {
+        fn new(max: usize) -> Self {
+            Self {
+                open: Arc::new(AtomicUsize::new(0)),
+                max,
+            }
+        }
+
+        fn try_acquire(&self) -> Option<ConnectionSlot> {
+            // The slot's Drop gives the count back, also when over the cap.
+            let slot = ConnectionSlot(self.open.clone());
+            (self.open.fetch_add(1, Ordering::AcqRel) < self.max).then_some(slot)
+        }
+    }
+
+    impl Drop for ConnectionSlot {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     fn broker_relay(listener: TcpListener, vsock_port: u32) {
+        let limit = ConnectionLimit::new(MAX_RELAY_CONNECTIONS);
         for inbound in listener.incoming().flatten() {
-            std::thread::spawn(move || match vsock_connect(vsock_port) {
-                Ok(outbound) => relay(inbound, outbound),
-                Err(e) => eprintln!("qontain-guest: broker unreachable over vsock: {e}"),
+            // Refused connections are closed by dropping them.
+            let Some(slot) = limit.try_acquire() else {
+                continue;
+            };
+            std::thread::spawn(move || {
+                let _slot = slot;
+                match vsock_connect(vsock_port) {
+                    Ok(outbound) => relay(inbound, outbound),
+                    Err(e) => eprintln!("qontain-guest: broker unreachable over vsock: {e}"),
+                }
             });
         }
     }
 
     fn publish_relay(listener: UnixStream, tcp_port: u16) {
+        let limit = ConnectionLimit::new(MAX_RELAY_CONNECTIONS);
         loop {
             let fd = unsafe {
                 libc::accept4(
@@ -167,14 +236,18 @@ mod linux {
                 continue;
             }
             let inbound = unsafe { UnixStream::from_raw_fd(fd) };
-            std::thread::spawn(
-                move || match TcpStream::connect((Ipv4Addr::LOCALHOST, tcp_port)) {
+            let Some(slot) = limit.try_acquire() else {
+                continue;
+            };
+            std::thread::spawn(move || {
+                let _slot = slot;
+                match TcpStream::connect((Ipv4Addr::LOCALHOST, tcp_port)) {
                     Ok(outbound) => relay(outbound, inbound),
                     Err(e) => {
                         eprintln!("qontain-guest: nothing listening on 127.0.0.1:{tcp_port}: {e}")
                     }
-                },
-            );
+                }
+            });
         }
     }
 
@@ -300,22 +373,72 @@ mod linux {
         }
     }
 
-    /// Run the agent, forwarding stop signals, and return its exit status.
-    fn run_command(command: &[String]) -> i32 {
-        let mut child = match std::process::Command::new(&command[0])
-            .args(&command[1..])
-            .spawn()
-        {
+    const STOP_SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
+
+    fn stop_signal_set() -> libc::sigset_t {
+        unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            for signal in STOP_SIGNALS {
+                libc::sigaddset(&mut set, signal);
+            }
+            set
+        }
+    }
+
+    /// Install the forwarding handlers with the stop signals blocked. Call
+    /// before starting any thread: threads inherit the mask, so once
+    /// `run_command` unblocks them on the main thread, a stop signal can
+    /// only land there, after the agent's pid is known.
+    pub fn prepare_signal_forwarding() {
+        let set = stop_signal_set();
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+            for signal in STOP_SIGNALS {
+                libc::signal(signal, forward as *const () as libc::sighandler_t);
+            }
+        }
+    }
+
+    /// Become `uid`:`gid` with no supplementary groups. Runs in the forked
+    /// child before exec, so only async-signal-safe calls.
+    fn drop_privileges(uid: u32, gid: u32) -> io::Result<()> {
+        unsafe {
+            if libc::setgroups(0, std::ptr::null()) != 0
+                || libc::setresgid(gid, gid, gid) != 0
+                || libc::setresuid(uid, uid, uid) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getuid() != uid || libc::geteuid() != uid {
+                return Err(io::Error::from_raw_os_error(libc::EPERM));
+            }
+        }
+        Ok(())
+    }
+
+    /// Run the agent unprivileged, forwarding stop signals, and return its
+    /// exit status. std resets the child's signal mask before exec.
+    fn run_command(command: &[String], (uid, gid): (u32, u32)) -> i32 {
+        let mut agent = std::process::Command::new(&command[0]);
+        agent.args(&command[1..]);
+        unsafe { agent.pre_exec(move || drop_privileges(uid, gid)) };
+        let spawned = agent.spawn();
+        if let Ok(child) = &spawned {
+            CHILD.store(child.id() as i32, Ordering::Relaxed);
+        }
+        let set = stop_signal_set();
+        unsafe { libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()) };
+        let mut child = match spawned {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("qontain-guest: cannot run {:?}: {e}", command[0]);
+                eprintln!(
+                    "qontain-guest: cannot run {:?} as {uid}:{gid}: {e}",
+                    command[0]
+                );
                 return 127;
             }
         };
-        CHILD.store(child.id() as i32, Ordering::Relaxed);
-        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-            unsafe { libc::signal(signal, forward as *const () as libc::sighandler_t) };
-        }
         match child.wait() {
             Ok(status) => {
                 use std::os::unix::process::ExitStatusExt;
@@ -380,6 +503,47 @@ mod linux {
             assert!(Config::parse(&args(&["--broker", "1"])).is_err());
             assert!(Config::parse(&args(&["--publish", "x:1", "--exec", "a"])).is_err());
             assert!(Config::parse(&args(&["--bogus", "--exec", "a"])).is_err());
+        }
+
+        #[test]
+        fn the_agent_is_unprivileged_by_default_and_never_root() {
+            let c = Config::parse(&args(&["--exec", "a"])).unwrap();
+            assert_eq!(c.user, (1000, 1000));
+            let c = Config::parse(&args(&["--user", "2000:3000", "--exec", "a"])).unwrap();
+            assert_eq!(c.user, (2000, 3000));
+            for bad in ["0:0", "0:1000", "1000:0", "x:1", "1000"] {
+                assert!(
+                    Config::parse(&args(&["--user", bad, "--exec", "a"])).is_err(),
+                    "{bad}"
+                );
+            }
+        }
+
+        #[test]
+        fn relays_refuse_connections_beyond_the_cap() {
+            let limit = super::ConnectionLimit::new(2);
+            let a = limit.try_acquire().unwrap();
+            let _b = limit.try_acquire().unwrap();
+            assert!(limit.try_acquire().is_none());
+            drop(a);
+            assert!(limit.try_acquire().is_some());
+        }
+
+        /// The agent never starts with the guest helper's privileges: if
+        /// they cannot be dropped, it does not run at all.
+        #[test]
+        fn the_agent_runs_without_groups_as_its_uid_or_not_at_all() {
+            let check = args(&[
+                "/bin/sh",
+                "-c",
+                "test \"$(id -u):$(id -g)\" = 1000:1000 && test \"$(id -G)\" = 1000",
+            ]);
+            let code = super::run_command(&check, (1000, 1000));
+            if unsafe { libc::geteuid() } == 0 {
+                assert_eq!(code, 0, "agent kept root's identity or groups");
+            } else {
+                assert_eq!(code, 127, "ran without dropping privileges");
+            }
         }
     }
 }
