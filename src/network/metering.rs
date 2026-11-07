@@ -1,167 +1,213 @@
-use serde::Deserialize;
+//! Token usage from LLM API responses: whole JSON bodies, server-sent event
+//! streams, and bodies too large to buffer, of which only the head and tail
+//! are kept.
 
-/// Token usage extracted from one LLM API response body.
+use crate::network::provider::{self, TokenCounts};
+use serde_json::Value;
+use std::borrow::Cow;
+
+/// Token usage extracted from one LLM API response.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MeteredUsage {
+    /// Every billed input token, including prompt-cache writes and reads.
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    pub cache_creation_tokens: u64,
+    pub cache_read_tokens: u64,
     pub cost_usd: f64,
 }
 
 impl MeteredUsage {
     pub fn total_tokens(&self) -> u64 {
-        self.prompt_tokens + self.completion_tokens
+        self.prompt_tokens.saturating_add(self.completion_tokens)
     }
-}
 
-/// Anthropic Messages API: {"usage":{"input_tokens":N,"output_tokens":N}}
-#[derive(Deserialize)]
-struct AnthropicBody {
-    usage: AnthropicUsage,
-    #[serde(default)]
-    model: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct AnthropicUsage {
-    #[serde(default)]
-    input_tokens: u64,
-    #[serde(default)]
-    output_tokens: u64,
-}
-
-/// OpenAI-style: {"usage":{"prompt_tokens":N,"completion_tokens":N}}
-#[derive(Deserialize)]
-struct OpenAiBody {
-    usage: OpenAiUsage,
-    #[serde(default)]
-    model: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct OpenAiUsage {
-    #[serde(default)]
-    prompt_tokens: u64,
-    #[serde(default)]
-    completion_tokens: u64,
-}
-
-/// Conservative $/1M-token price table used for cost ceilings. Unknown
-/// models fall back to the most expensive known rate so a budget can never
-/// be silently under-counted.
-const PRICE_TABLE: &[(&str, f64, f64)] = &[
-    // (model substring, input $/1M, output $/1M)
-    ("claude-3-5-haiku", 0.80, 4.00),
-    ("claude-haiku", 1.00, 5.00),
-    ("claude-sonnet", 3.00, 15.00),
-    ("claude-opus", 15.00, 75.00),
-    ("gpt-4o-mini", 0.15, 0.60),
-    ("gpt-4o", 2.50, 10.00),
-    ("gpt-4.1", 2.00, 8.00),
-];
-
-const FALLBACK_PRICE: (f64, f64) = (15.00, 75.00);
-
-fn price_for(model: Option<&str>) -> (f64, f64) {
-    if let Some(model) = model {
-        for (substr, input, output) in PRICE_TABLE {
-            if model.contains(substr) {
-                return (*input, *output);
-            }
+    fn from_counts(counts: TokenCounts, model: Option<&str>) -> Option<Self> {
+        if counts.is_empty() {
+            return None;
         }
+        Some(Self {
+            prompt_tokens: counts.prompt_tokens(),
+            completion_tokens: counts.output,
+            cache_creation_tokens: counts.cache_creation,
+            cache_read_tokens: counts.cache_read,
+            cost_usd: provider::cost(&counts, model),
+        })
     }
-    FALLBACK_PRICE
 }
 
-fn cost(prompt_tokens: u64, completion_tokens: u64, model: Option<&str>) -> f64 {
-    let (in_price, out_price) = price_for(model);
-    (prompt_tokens as f64 * in_price + completion_tokens as f64 * out_price) / 1_000_000.0
+/// $/1M (input, output) charged for a model; unknown models get the highest
+/// known rate.
+pub fn price_for(model: Option<&str>) -> (f64, f64) {
+    provider::price_for(model, 0)
 }
 
-/// Extract token usage from an LLM API response body, if it is one.
-/// Non-LLM traffic (or streaming chunks without a usage block) returns None
-/// and is passed through unmetered — it still counts toward byte totals.
+/// Usage from a complete JSON response body. Bodies without a `usage` block,
+/// or with zero tokens, are not LLM responses and return None.
 pub fn extract_usage(body: &[u8]) -> Option<MeteredUsage> {
-    // Anthropic first (input_tokens/output_tokens are distinctive)
-    if let Ok(parsed) = serde_json::from_slice::<AnthropicBody>(body) {
-        let usage = MeteredUsage {
-            prompt_tokens: parsed.usage.input_tokens,
-            completion_tokens: parsed.usage.output_tokens,
-            cost_usd: cost(
-                parsed.usage.input_tokens,
-                parsed.usage.output_tokens,
-                parsed.model.as_deref(),
-            ),
-        };
-        if usage.total_tokens() > 0 {
-            return Some(usage);
-        }
-    }
-
-    if let Ok(parsed) = serde_json::from_slice::<OpenAiBody>(body) {
-        let usage = MeteredUsage {
-            prompt_tokens: parsed.usage.prompt_tokens,
-            completion_tokens: parsed.usage.completion_tokens,
-            cost_usd: cost(
-                parsed.usage.prompt_tokens,
-                parsed.usage.completion_tokens,
-                parsed.model.as_deref(),
-            ),
-        };
-        if usage.total_tokens() > 0 {
-            return Some(usage);
-        }
-    }
-
-    None
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let counts = provider::counts(value.get("usage")?)?;
+    MeteredUsage::from_counts(counts, value.get("model").and_then(Value::as_str))
 }
 
-/// Extract usage from Anthropic SSE streaming responses. The final
-/// `message_delta` event carries cumulative output tokens; `message_start`
-/// carries input tokens.
+/// Usage from a complete server-sent event stream.
 pub fn extract_usage_from_sse(body: &str) -> Option<MeteredUsage> {
-    let mut prompt_tokens = 0u64;
-    let mut completion_tokens = 0u64;
-    let mut model: Option<String> = None;
-    let mut found = false;
+    let mut acc = SseUsage::default();
+    acc.absorb(body);
+    acc.finish()
+}
 
-    for line in body.lines() {
-        let Some(data) = line.strip_prefix("data: ") else {
-            continue;
+/// Usage from a response of which only `head` (the first bytes) and `tail`
+/// (the last bytes) were kept. `complete` means `head` is the whole body.
+pub fn extract_usage_from_parts(
+    head: &[u8],
+    tail: &[u8],
+    complete: bool,
+    event_stream: bool,
+) -> Option<MeteredUsage> {
+    if complete {
+        let body = String::from_utf8_lossy(head);
+        return if event_stream {
+            extract_usage_from_sse(&body)
+        } else {
+            extract_usage(head).or_else(|| extract_usage_from_sse(&body))
         };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(data) else {
-            continue;
-        };
+    }
+    if !event_stream && let Some(usage) = usage_from_json_parts(head, tail) {
+        return Some(usage);
+    }
+    let mut acc = SseUsage::default();
+    acc.absorb(&whole_lines(head, false, true));
+    acc.absorb(&whole_lines(tail, true, false));
+    acc.finish()
+}
 
-        if let Some(message) = value.get("message") {
-            if let Some(m) = message.get("model").and_then(|m| m.as_str()) {
-                model = Some(m.to_string());
+/// A JSON body too large to keep whole: providers put `model` near the start
+/// and `usage` at the end, so read the first `"model"` value of the head and
+/// the last `"usage"` value of the tail.
+fn usage_from_json_parts(head: &[u8], tail: &[u8]) -> Option<MeteredUsage> {
+    let usage = value_after_key(tail, "usage", true)?;
+    let counts = provider::counts(&usage)?;
+    let model = value_after_key(head, "model", false);
+    MeteredUsage::from_counts(counts, model.as_ref().and_then(Value::as_str))
+}
+
+/// The JSON value following `"key":` in `buf`, the first or last such key.
+/// A quote inside a JSON string is escaped, so `"key"` followed by a colon
+/// only occurs as an object key.
+fn value_after_key(buf: &[u8], key: &str, last: bool) -> Option<Value> {
+    let pattern = format!("\"{key}\"");
+    let pattern = pattern.as_bytes();
+    let starts = buf
+        .windows(pattern.len())
+        .enumerate()
+        .filter(|(_, w)| *w == pattern)
+        .map(|(i, _)| i + pattern.len());
+    let parse_at = |mut i: usize| -> Option<Value> {
+        while buf.get(i)?.is_ascii_whitespace() {
+            i += 1;
+        }
+        if *buf.get(i)? != b':' {
+            return None;
+        }
+        serde_json::Deserializer::from_slice(&buf[i + 1..])
+            .into_iter::<Value>()
+            .next()?
+            .ok()
+    };
+    let found: Vec<usize> = starts.collect();
+    if last {
+        found.into_iter().rev().find_map(parse_at)
+    } else {
+        found.into_iter().find_map(parse_at)
+    }
+}
+
+/// `bytes` as text, without a partial first line (`drop_first`) or a partial
+/// last line (`drop_last`), decoding invalid UTF-8 lossily: the cut points
+/// of a head or tail fall anywhere, even inside a character.
+fn whole_lines(bytes: &[u8], drop_first: bool, drop_last: bool) -> Cow<'_, str> {
+    let mut slice = bytes;
+    if drop_first {
+        slice = match slice.iter().position(|b| *b == b'\n') {
+            Some(i) => &slice[i + 1..],
+            None => &[],
+        };
+    }
+    if drop_last {
+        slice = match slice.iter().rposition(|b| *b == b'\n') {
+            Some(i) => &slice[..=i],
+            None => &[],
+        };
+    }
+    String::from_utf8_lossy(slice)
+}
+
+/// Usage accumulated over the events of a stream. Anthropic sends input
+/// tokens in `message_start` (`message.usage`) and cumulative output in
+/// `message_delta` (`usage`); OpenAI sends one final chunk with a top-level
+/// `usage`; the Responses API sends `response.usage` when it completes.
+#[derive(Default)]
+struct SseUsage {
+    counts: Option<TokenCounts>,
+    model: Option<String>,
+}
+
+impl SseUsage {
+    fn absorb(&mut self, text: &str) {
+        for line in text.lines() {
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.strip_prefix(' ').unwrap_or(data).trim_end();
+            if data == "[DONE]" {
+                continue;
             }
-            if let Some(input) = message
-                .pointer("/usage/input_tokens")
-                .and_then(|v| v.as_u64())
-            {
-                prompt_tokens = input;
-                found = true;
+            if let Ok(event) = serde_json::from_str::<Value>(data) {
+                self.event(&event);
             }
         }
+    }
 
-        if let Some(output) = value
-            .pointer("/usage/output_tokens")
-            .and_then(|v| v.as_u64())
+    fn event(&mut self, event: &Value) {
+        for container in [Some(event), event.get("message"), event.get("response")]
+            .into_iter()
+            .flatten()
         {
-            completion_tokens = completion_tokens.max(output);
-            found = true;
+            if let Some(model) = container.get("model").and_then(Value::as_str) {
+                self.model = Some(model.to_string());
+            }
+            if let Some(counts) = container.get("usage").and_then(provider::counts) {
+                self.counts = Some(match self.counts {
+                    Some(seen) => seen.max(counts),
+                    None => counts,
+                });
+            }
         }
     }
 
-    if !found {
-        return None;
+    fn finish(self) -> Option<MeteredUsage> {
+        MeteredUsage::from_counts(self.counts?, self.model.as_deref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_inside_strings_are_not_mistaken_for_usage() {
+        let tail = br#"{"text":"say \"usage\": {\"input_tokens\": 9}","usage":{"input_tokens":3}}"#;
+        let v = value_after_key(tail, "usage", true).unwrap();
+        assert_eq!(v["input_tokens"], 3);
+        assert!(value_after_key(b"\"usage\" 5", "usage", true).is_none());
     }
 
-    Some(MeteredUsage {
-        prompt_tokens,
-        completion_tokens,
-        cost_usd: cost(prompt_tokens, completion_tokens, model.as_deref()),
-    })
+    #[test]
+    fn whole_lines_drops_partial_lines_and_bad_utf8() {
+        let bytes = b"tail of line\ndata: x\n\xe2\x82";
+        assert_eq!(whole_lines(bytes, true, true), "data: x\n");
+        assert_eq!(whole_lines(b"no newline", true, false), "");
+        assert!(whole_lines(b"\xe2\x82 ok", false, false).contains("ok"));
+    }
 }
