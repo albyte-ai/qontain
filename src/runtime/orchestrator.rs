@@ -134,16 +134,29 @@ impl Orchestrator {
         }
         println!("Supervisor running (pid {})", std::process::id());
 
+        let mut failed_checks = 0;
         loop {
             tokio::select! {
-                _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
+                _ = tokio::time::sleep(SUPERVISE_INTERVAL) => {
                     match self.any_agent_alive(compose).await {
-                        Ok(true) => {}
+                        Ok(true) => failed_checks = 0,
                         Ok(false) => {
                             println!("All agents have exited; supervisor exiting");
                             break;
                         }
-                        Err(e) => tracing::warn!(error = %e, "Cannot check agents; still supervising"),
+                        Err(e) if failed_checks + 1 < MAX_FAILED_CHECKS => {
+                            failed_checks += 1;
+                            tracing::warn!(error = %e, "Cannot check agents; still supervising");
+                        }
+                        // E.g. ~/.qontain was removed: nothing can say the
+                        // agents are alive, and staying would run forever.
+                        Err(e) => {
+                            eprintln!(
+                                "error: cannot check agents for {}s ({e:#}); stopping them",
+                                SUPERVISE_INTERVAL.as_secs() * u64::from(MAX_FAILED_CHECKS)
+                            );
+                            break;
+                        }
                     }
                 }
                 signal = signals.recv() => {
@@ -374,5 +387,10 @@ impl Orchestrator {
         Ok(())
     }
 }
+
+/// How often a detached supervisor checks that its agents are alive, and
+/// how many checks in a row may fail before it gives up and tears down.
+const SUPERVISE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+const MAX_FAILED_CHECKS: u32 = 15;
 
 const BUDGET_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
