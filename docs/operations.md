@@ -4,7 +4,9 @@ qontain is a **single-node runtime + governance primitive**, not a
 clustered control plane. Read this before deploying it as anything more.
 
 **State is node-local.** All runtime state lives under `~/.qontain` on the
-host running qontain:
+host running qontain. The directory is created private to the user (0700);
+qontain refuses to start when `HOME` is unset rather than falling back to a
+shared directory such as `/tmp`.
 
 | Path | Contents | Written by |
 |------|----------|------------|
@@ -12,6 +14,9 @@ host running qontain:
 | `~/.qontain/usage.json` | Per-agent token/cost/tool/byte totals for the current run (reset when a live `compose up` starts) | egress broker (atomic write + advisory `flock`) |
 | `~/.qontain/events/<run>.jsonl` | Flight recorder (append-only, newest 100 runs kept) | broker |
 | `~/.qontain/supervisors/*.json` | Detached-supervisor registry | `compose up --detach` |
+| `~/.qontain/run/<agent>/` | One directory per live agent: a vsock microVM's own root (an overlay or copy of the cached image, with the guest helper installed in it), its broker and published-port sockets, and the name claim held while it starts. Removed when the agent stops; leftovers of crashed runs are reconciled on the next start. Native agents' writable layers live under `/run/qontain/layers/<agent>` instead. | runtime |
+| `~/.qontain/logs/` | `run-<agent>.log` for detached agents, `supervisor-*.log` for detached compose runs | `run -d`, `compose up -d` |
+| `~/.qontain/images/`, `~/.qontain/agent-images/` | Cached base images; agent images from `qontain build`/`pull` | `run`, `build`, `pull` |
 
 There is **no shared/replicated store and no cross-node coordination.** Two
 qontain processes on different hosts do not see each other's agents, usage,
@@ -40,16 +45,53 @@ boundary and scope budgets to it.
   closed to them. On Linux each docker-backend agent gets an internal network
   with no route out, and, when qontain runs as root, a firewall on its
   bridge that admits only the broker port; without root it can reach
-  services listening on the host; on macOS they can also open direct outbound
-  connections, and the broker governs only what is sent through it.
+  services listening on the host; on macOS they could also open direct
+  outbound connections, so brokered docker agents are refused there unless
+  `QONTAIN_ALLOW_DOCKER_EGRESS=1`, and then the broker governs only what is
+  sent through it.
 - The broker and `qontain dashboard` listen on loopback and on agent-facing
   internal addresses only.
 
 **Images and registries:** base images are pulled once and cached under
 `~/.qontain/images`. If the registry is unreachable or rate-limits the
 pull (Docker Hub limits anonymous pulls), qontain runs the copy it already
-has and prints a warning. Native agents get the image's own environment
-(`PATH` and the like), with the agent's variables taking precedence.
+has and prints `warning: <reason>; using the cached <image>` on stderr.
+Native agents get the image's own environment (`PATH` and the like), with
+the agent's variables taking precedence. No agent ever writes into the
+cache: each gets its own writable layer or root.
+
+`qontain build` packs the Qontainfile's directory. `.git`, `target`,
+`node_modules`, `__pycache__`, `.venv` and `.env` are never packed unless a
+`.qontainignore` in that directory re-includes them with `!pattern`; list
+anything else to leave out in `.qontainignore` (gitignore-like syntax).
+Images never carry host access: volumes, `direct` openings and
+secret-looking `env` entries are stripped from the stored spec.
+
+**Writable volumes:** native and microVM agents run as an unprivileged host
+uid of their own (a per-sandbox id from `0x40000000` up, which can differ
+between runs), never as you or root. A `rw` volume's host directory must
+be writable by that uid: qontain does not change the ownership of your
+directories, and fails the start with the uid to grant when it cannot
+write. Grant it with an ACL (`setfacl -m u:<uid>:rwx <dir>`, which qontain
+accepts as given), or make the directory world-writable (qontain warns:
+any local user can then write it), or mount it `:ro`.
+
+**Spec rules worth knowing:**
+- `permissions.network.direct` takes IPv4 addresses and CIDRs only.
+  Hostnames are refused: name-based egress belongs in `outbound`, through
+  the broker.
+- A hard budget (`on_exceed: stop` or `pause`) denies a request whose own
+  pre-flight estimate (prompt size plus its `max_tokens`) would exceed
+  what is left, before it reaches the upstream; `warn` lets it through and
+  records the overrun.
+- Agent names are `[a-z0-9][a-z0-9_-]{0,62}`; unknown spec fields, volume
+  modes other than `ro`/`rw`, compose `build:` and `networks:` are errors.
+
+**Upgrading docker agents:** containers qontain creates carry the
+`io.qontain.managed` label, and qontain only ever removes labelled ones.
+Containers left by older qontain versions have no label: a new agent with
+the same name is refused until you remove the old container yourself
+(`docker rm -f <name>`).
 
 **How to scale it:** don't rebuild orchestration — compose qontain into the
 platform you already have.
@@ -70,10 +112,14 @@ platform you already have.
 | `QONTAIN_BROKER_BIND` | Extra address for the compose egress broker (default `127.0.0.1`). It always also listens where agents reach it: `10.200.0.1` on the `qontain0` interface for native and microVM agents, and the `docker0` address for docker agents. A wildcard such as `0.0.0.0` exposes it on every interface and is only for setups that need that. `qontain broker` (sidecar) takes `--bind` instead and defaults to `127.0.0.1:9900`, which every container in the same ECS task or Kubernetes pod can reach. |
 | `QONTAIN_MAX_REQUEST_BYTES` | Max inbound egress request body (default 32 MB). Raise for very large vision/context requests; bounds per-request memory. |
 | `QONTAIN_LOG_FORMAT` | Set to `json` for structured JSON logs (log aggregation on EC2/ECS/k8s); default is human-readable. Levels via `RUST_LOG`. |
-| `QONTAIN_BROKER_TOKEN` | When set, the broker requires `Authorization: Bearer <token>` on egress/channel/tool/control routes (health/metrics stay open). Unset/empty = auth off. |
+| `QONTAIN_BROKER_TOKEN` | When set, the broker requires the token on egress, channel and tool routes, sent as `X-Qontain-Token: <token>` (what the Python, TypeScript and Rust SDKs send) or `Authorization: Bearer <token>`; `/healthz` and `/metrics` stay open. Unset/empty = auth off. |
 | `QONTAIN_CONTROL_TOKEN` | Operator credential for `POST /control/breaker` (trip or reset the circuit breaker). Never give it to agents. Unset: the breaker cannot be changed over HTTP. |
 | `QONTAIN_METRICS_AUTH` | Set to `1` to also require the bearer token on `/metrics` (it exposes fleet spend/token totals). Off by default so Prometheus scraping works; needs `QONTAIN_BROKER_TOKEN`. `/healthz` is always open. |
 | `QONTAIN_TOOL_<NAME>` | Host-side HTTP endpoint backing a broker tool (e.g. `QONTAIN_TOOL_WEB_SEARCH=http://127.0.0.1:9201`). |
+| `QONTAIN_ALLOW_ISOLATION_DOWNGRADE` | Set to `1` to let an `isolation: microvm` agent run in the namespace sandbox when this host or build cannot run microVMs (no `krun` feature or no `/dev/kvm`). qontain warns. Without it such a start fails. |
+| `QONTAIN_ALLOW_DOCKER_EGRESS` | Set to `1` to run brokered docker agents where docker cannot confine their egress (Docker Desktop on macOS). They can then bypass the broker, so its allowlist and budgets do not hold. Refused without it. |
+| `QONTAIN_REGISTRY_HOST` | The only registry `QONTAIN_REGISTRY_USER`/`QONTAIN_REGISTRY_PASSWORD` are sent to (push and pull). Other registries use `~/.docker/config.json`; credential helpers are not run. |
+| `QONTAIN_REGISTRY_USER`, `QONTAIN_REGISTRY_PASSWORD` | Registry credentials for `QONTAIN_REGISTRY_HOST`. |
 | `QONTAIN_MICROVM_NETWORK` | Set to `vsock` on Linux to run microVMs without a network device, as on macOS. |
 | `QONTAIN_GUEST` | Path to the `qontain-guest` helper for vsock-only microVMs (default: next to the qontain binary). |
 | `QONTAIN_MACOS_SANDBOX` | Set to `1` on macOS to confine each VMM with a sandbox profile. Opt-in. |

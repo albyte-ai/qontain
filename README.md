@@ -194,7 +194,7 @@ permissions:
   network:
     outbound:                # through the broker: metered and budgeted
       - api.anthropic.com
-    direct: []               # opened in the firewall for non-HTTP needs; not metered
+    direct: []               # IPv4 addresses/CIDRs opened in the firewall for non-HTTP needs; not metered
   tools_allowed: [web-search]
 
 budget:
@@ -289,7 +289,7 @@ qontain kill-all                                   # stop every agent on the hos
 | | Native sandbox (Linux) | microVM (Linux) | microVM (macOS) | Docker backend |
 |---|---|---|---|---|
 | Kernel | Shared with host | Own guest kernel | Own guest kernel | Shared with host |
-| Namespaces, cgroup, seccomp | Yes | Yes, around the VMM | No | Docker defaults |
+| Namespaces, cgroup, seccomp | Yes | Yes, around the VMM | No | Docker seccomp; all capabilities dropped, no-new-privileges, pids limit |
 | Direct egress | Blocked (iptables) | Blocked (iptables) | Impossible: no network device | Blocked on Linux (internal network); **not on macOS** |
 | Brokered egress, tools, wires | Allowlist, budgets, recorder | Same | Same | Same |
 | Host services | Only the broker | Only the broker | Unreachable | Only the broker on Linux as root; otherwise reachable |
@@ -299,8 +299,9 @@ What qontain does not do:
 
 - **The docker backend isolates less.** Agents share the host kernel. On
   Linux, qontain run as root firewalls them from host services; without
-  root they can reach them. On macOS, where Docker runs in a VM, they can
-  also open direct connections that bypass the broker. Use it for
+  root they can reach them. On macOS, where Docker runs in a VM, they could
+  open direct connections that bypass the broker, so brokered docker agents
+  are refused there unless `QONTAIN_ALLOW_DOCKER_EGRESS=1`. Use it for
   development, or where your platform already isolates containers.
 - **On macOS the VMM process is not sandboxed by default.** A guest escape
   would run as your user. `QONTAIN_MACOS_SANDBOX=1` confines the VMM (no IP
@@ -312,7 +313,9 @@ What qontain does not do:
   process. See [docs/operations.md](docs/operations.md) for running it on
   ECS, Kubernetes or EC2, including `qontain broker` as a sidecar.
 
-The broker can require a bearer token (`QONTAIN_BROKER_TOKEN`), exposes
+The broker can require a token (`QONTAIN_BROKER_TOKEN`, sent by the SDKs
+as `X-Qontain-Token`; changing the circuit breaker needs the separate
+operator `QONTAIN_CONTROL_TOKEN`), exposes
 Prometheus metrics, and has a circuit breaker that halts all egress once the
 agents it serves reach a combined spend ceiling (`max_total_cost_usd` in a
 `qontain broker` config). Report vulnerabilities privately: see
@@ -353,9 +356,13 @@ qontain is pre-1.0. The isolation and broker paths are covered by more than
 370 tests and the end-to-end suites above, but the spec format may still
 change. Known gaps:
 
-- Accepted in specs but not enforced: `permissions.filesystem`,
-  `resources.gpu`, `replicas` above 1 and compose `networks`. Mount what an
-  agent should see with `volumes:` instead.
+- Not supported yet, and refused with an error rather than ignored:
+  `permissions.filesystem`, `resources.gpu`, `replicas` above 1, compose
+  `networks` and compose `build:`. Mount what an agent should see with
+  `volumes:`; build images with `qontain build`.
+- A read-write volume must be writable by the agent's own unprivileged
+  uid; qontain checks this at start and names the uid, but does not grant
+  it for you. See [docs/operations.md](docs/operations.md).
 
 More detail: [features](docs/features.md) ·
 [operations and environment variables](docs/operations.md) ·
