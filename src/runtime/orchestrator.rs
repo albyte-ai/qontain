@@ -395,7 +395,10 @@ impl Orchestrator {
         compose: &ComposeSpec,
         replay: Option<crate::network::broker::ReplayCache>,
     ) -> Result<(std::sync::Arc<EgressBroker>, u16)> {
-        let broker = std::sync::Arc::new(EgressBroker::new(UsageStore::new()?));
+        let broker = std::sync::Arc::new(
+            EgressBroker::new(UsageStore::new()?)
+                .with_control_token(std::env::var("QONTAIN_CONTROL_TOKEN").ok()),
+        );
 
         // Flight recorder: one event log per run.
         let run_id = format!("run-{}", &uuid::Uuid::new_v4().to_string()[..8]);

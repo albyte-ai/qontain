@@ -156,7 +156,8 @@ async fn breaker_control_endpoint_trips_and_resets_at_runtime() {
     let up = upstream().await;
     let broker = EgressBroker::new_insecure_for_tests(
         UsageStore::with_path(dir.path().join("u.json")).unwrap(),
-    );
+    )
+    .with_control_token(Some("operator".into()));
     broker.register(policy(&up)).await;
     let addr = serve(broker).await;
     let c = reqwest::Client::new();
@@ -175,6 +176,7 @@ async fn breaker_control_endpoint_trips_and_resets_at_runtime() {
     // Trip via the control endpoint (no restart).
     let t = c
         .post(&ctl)
+        .header("authorization", "Bearer operator")
         .body(r#"{"tripped":true}"#)
         .send()
         .await
@@ -191,6 +193,7 @@ async fn breaker_control_endpoint_trips_and_resets_at_runtime() {
     // Reset via the endpoint — egress flows again WITHOUT a restart.
     let r = c
         .post(&ctl)
+        .header("authorization", "Bearer operator")
         .body(r#"{"tripped":false}"#)
         .send()
         .await
@@ -209,33 +212,26 @@ async fn breaker_control_requires_auth_when_enabled() {
     let broker = EgressBroker::new_insecure_for_tests(
         UsageStore::with_path(dir.path().join("u.json")).unwrap(),
     )
-    .with_auth_token(Some("s3cret".into()));
+    .with_auth_token(Some("s3cret".into()))
+    .with_control_token(Some("operator".into()));
     broker.register(policy(&up)).await;
     let addr = serve(broker).await;
     let c = reqwest::Client::new();
     let ctl = format!("http://{}/control/breaker", addr);
+    let post = |token: Option<&'static str>| {
+        let mut request = c.post(&ctl).body(r#"{"tripped":true}"#);
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        request.send()
+    };
 
-    // No token -> 401 on both GET and POST (can't read or flip state).
+    // Reading the state needs the broker token.
     assert_eq!(c.get(&ctl).send().await.unwrap().status(), 401);
-    assert_eq!(
-        c.post(&ctl)
-            .body(r#"{"tripped":true}"#)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        401
-    );
-
-    // With token -> works.
-    let t = c
-        .post(&ctl)
-        .header("authorization", "Bearer s3cret")
-        .body(r#"{"tripped":true}"#)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(t.status(), 200);
+    // Changing it needs the control token; the broker token is not enough.
+    assert_eq!(post(None).await.unwrap().status(), 403);
+    assert_eq!(post(Some("s3cret")).await.unwrap().status(), 403);
+    assert_eq!(post(Some("operator")).await.unwrap().status(), 200);
 }
 
 #[tokio::test]
@@ -244,11 +240,13 @@ async fn breaker_control_rejects_malformed_body() {
     let up = upstream().await;
     let broker = EgressBroker::new_insecure_for_tests(
         UsageStore::with_path(dir.path().join("u.json")).unwrap(),
-    );
+    )
+    .with_control_token(Some("operator".into()));
     broker.register(policy(&up)).await;
     let addr = serve(broker).await;
     let r = reqwest::Client::new()
         .post(format!("http://{}/control/breaker", addr))
+        .header("authorization", "Bearer operator")
         .body("not json")
         .send()
         .await
