@@ -320,7 +320,7 @@ pub struct Permissions {
     pub tools_allowed: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkPermissions {
     /// Hosts the agent may reach through the broker, which meters, budgets
@@ -332,24 +332,6 @@ pub struct NetworkPermissions {
     /// non-HTTP needs. Not metered. Never taken from an image.
     #[serde(default)]
     pub direct: Vec<String>,
-    /// Not part of the file format: the sandbox firewall always denies what
-    /// is not allowed. Kept only for `network::firewall`.
-    #[serde(skip, default = "default_true")]
-    pub deny_all_except_ports: bool,
-}
-
-impl Default for NetworkPermissions {
-    fn default() -> Self {
-        Self {
-            outbound: Vec::new(),
-            direct: Vec::new(),
-            deny_all_except_ports: true,
-        }
-    }
-}
-
-fn default_true() -> bool {
-    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

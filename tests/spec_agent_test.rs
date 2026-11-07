@@ -162,10 +162,10 @@ fn unsupported_fields_are_rejected_not_ignored() {
 
 #[test]
 fn deny_all_except_ports_is_not_part_of_the_format() {
+    // The sandbox firewall always denies what is not allowed; the old
+    // switch is an unknown field.
     let err = rejected("permissions:\n  network:\n    deny_all_except_ports: false\n");
     assert!(err.contains("deny_all_except_ports"), "{err}");
-    // The firewall still denies by default.
-    assert!(spec("").unwrap().permissions.network.deny_all_except_ports);
 }
 
 #[test]
