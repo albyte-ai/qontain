@@ -84,7 +84,7 @@ agents:
     image: web:latest
     ports: ["8080:8080"]
   worker:
-    build: ./worker
+    image: worker:latest
 "#,
     )
     .unwrap();
@@ -93,14 +93,14 @@ agents:
 }
 
 #[tokio::test]
-async fn up_with_build_source_agents() {
+async fn up_with_ported_agents() {
     ensure_mock_mode();
     let orchestrator = Orchestrator::new().await.unwrap();
     let compose = ComposeSpec::parse(
         r#"
 agents:
   local-agent:
-    build: ./my-agent
+    image: my-agent:latest
     ports: ["9000:9000"]
 "#,
     )
@@ -216,18 +216,11 @@ agents:
 }
 
 #[test]
-fn build_agent_spec_uses_build_path_when_no_image() {
-    let compose = ComposeSpec::parse(
-        r#"
-agents:
-  local:
-    build: ./my-agent
-"#,
-    )
-    .unwrap();
-
-    let spec = Orchestrator::build_agent_spec("local", &compose.agents["local"]).unwrap();
-    assert_eq!(spec.runtime.base, "./my-agent");
+fn compose_build_never_reaches_the_orchestrator() {
+    let err = ComposeSpec::parse("agents:\n  local:\n    build: ./my-agent\n")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("qontain build"), "{err}");
 }
 
 #[tokio::test]
