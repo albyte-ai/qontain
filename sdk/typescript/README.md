@@ -35,8 +35,25 @@ LLM SDKs need no changes: qontain sets `ANTHROPIC_BASE_URL` and
 Errors: `BrokerAuthError` (401), `PolicyDenied` (403), `ReplayExhausted` (410),
 `SchemaViolation` (422, `detail` has the reason), `BudgetExceeded` (429),
 `ToolUnavailable` (501), `UpstreamError` (502), `BrokerUnavailable` (503). All
-extend `BrokerError`, which is also thrown as-is for errors that did not come
-from broker policy.
+extend `BrokerDenied` (`isDenial` is true) and `BrokerError`, which is also
+thrown as-is for error statuses that did not come from broker policy.
+`BrokerTransportError` (`status` is undefined, the original error is `cause`)
+means the broker could not be reached or did not answer within `timeoutMs`;
+`Broker.fromEnv()` throws `BrokerNotConfigured` when `QONTAIN_BROKER` is unset.
+
+The broker token is sent as `X-Qontain-Token`, so `Authorization` stays free for
+the agent's own API keys. `callTool(name)` with no arguments sends JSON `null`.
+
+`Agent` answers request bodies over 8 MiB with 413. Throw
+`new AgentError(status, message)` from a handler to reply with that status; any
+other error is logged with `console.error` and the caller gets a 500 with a
+generic message.
+
+The Python README has a table of how names map across the Python,
+TypeScript and Rust SDKs. Differences: TypeScript `listen()` binds and serves
+in one call (Python's `server()` and Rust's `bind()` return a bound server
+first), and Rust has one `BrokerError::Denied` variant with a `DenialKind`
+instead of a class per status.
 
 ```
 npm install

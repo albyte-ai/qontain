@@ -44,7 +44,34 @@ LLM SDKs need no changes: qontain sets `ANTHROPIC_BASE_URL` and
 | `UpstreamError` | 502 | Tool backend or receiving agent failed |
 | `BrokerUnavailable` | 503 | Circuit breaker tripped |
 
-All of these subclass `BrokerError`, which is also raised as-is for errors that
-did not come from broker policy.
+All of these subclass `BrokerDenied` (`is_denial` is true) and `BrokerError`,
+which is also raised as-is for error statuses that did not come from broker
+policy. `BrokerTransportError` (`status` is `None`) means the broker could not be
+reached or did not answer within `timeout`; `Broker.from_env()` raises
+`BrokerNotConfigured` (also a `RuntimeError`) when `QONTAIN_BROKER` is unset.
+
+The broker token is sent as `X-Qontain-Token`, so `Authorization` stays free for
+the agent's own API keys. `call_tool(name)` with no arguments sends JSON `null`.
+
+`Agent` routes on the path without its query string, answers request bodies
+over 8 MiB with 413 and a bad `Content-Length` with 400. Raise
+`AgentError(status, message)` from a handler to reply with that status; any
+other exception is logged (logger `qontain.agent`) and the caller gets a 500
+with a generic message.
+
+The three SDKs side by side:
+
+| | Python | TypeScript | Rust (`qontain-sdk`) |
+|---|---|---|---|
+| Request handler | `@agent.route(path)` | `agent.route(path, fn)` | `AgentBuilder::handler(path, fn)` |
+| Wire receiver | `@agent.channel(name)` | `agent.channel(name, fn)` | `AgentBuilder::channel(name, fn)` |
+| Handler failure | `raise AgentError(status, msg)` | `throw new AgentError(status, msg)` | return `Err(AgentError::new(status, msg))` |
+| Bind, then serve | `agent.server(host, port)` | `await agent.listen(port, host)` | `agent.bind().await?` then `.serve()` |
+| Denial check | `isinstance(e, BrokerDenied)` / `e.is_denial` | `e instanceof BrokerDenied` / `e.isDenial` | `BrokerError::Denied` / `e.denial()` |
+| Transport failure | `BrokerTransportError` | `BrokerTransportError` | `BrokerError::Transport` |
+| No broker configured | `BrokerNotConfigured` | `BrokerNotConfigured` | `BrokerError::NotConfigured` |
+
+Python and TypeScript raise one class per denial status; Rust uses
+`BrokerError::Denied { kind: DenialKind, .. }`.
 
 Tests: `PYTHONPATH=src python -m unittest discover -s tests`

@@ -1,519 +1,674 @@
-use anyhow::Result;
-use flate2::read::GzDecoder;
-use std::fs;
+//! Layer extraction into a rootfs directory.
+//!
+//! Extraction runs as root on the host, so it never resolves a path through
+//! the host's filesystem. Every operation goes through a directory fd opened
+//! beneath the root one component at a time with `O_NOFOLLOW`. A symlink met
+//! as a *parent* component resolves as it would inside the guest, the way
+//! Docker and containerd do: an absolute target restarts at the root and
+//! `..` stops at the root, so `var/run -> /run` reaches `<root>/run` and
+//! nothing reaches the host. App layers ([`ExtractOptions::app`]) refuse
+//! such symlinks instead. The final component of an entry is never
+//! followed: an existing entry there is unlinked (or a directory removed
+//! without following anything inside it) and replaced.
+//!
+//! Symlinks are written with the target the image gives them, absolute ones
+//! included, because they are meaningful inside the guest. Host code that
+//! later touches a rootfs must not use plain `std::fs` paths into it; use
+//! [`Rootfs::open_beneath`] and [`Rootfs::write_file_beneath`].
+
+use crate::error::{OciError, invalid};
+use anyhow::{Context, Result, bail};
+use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
+use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, RawMode, Timespec, Timestamps};
+use rustix::io::Errno;
+use std::collections::{BTreeSet, VecDeque};
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io::{self, BufRead, Read};
+use std::ops::Bound;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
-use tar::Archive;
 
-/// Extract an OCI layer (gzipped tar) into `target_dir`, with full path
-/// traversal protection.
-///
-/// # Security
-///
-/// Every path in the tar archive is validated before extraction:
-///  - Absolute paths are rejected.
-///  - Paths containing `..` components are rejected.
-///  - Paths that resolve outside `target_dir` (via symlink or otherwise)
-///    are rejected.
-///  - Symlink targets are validated to not point outside `target_dir`.
-///
-/// This prevents a malicious OCI layer from writing files outside the
-/// intended rootfs directory (e.g. overwriting `/etc/shadow` on the host).
-pub fn extract_rootfs(layer_data: &[u8], target_dir: &Path) -> Result<()> {
-    fs::create_dir_all(target_dir)?;
-    let target_dir = target_dir.canonicalize()?;
+/// Default cap on the bytes extracted for one image, across all its layers.
+pub const MAX_EXTRACTED_BYTES: u64 = 32 << 30;
+/// Default cap on tar entries for one image, across all its layers.
+pub const MAX_ENTRIES: u64 = 1_000_000;
+const MAX_SYMLINK_HOPS: usize = 40;
+/// Permission bits kept from the archive: sticky and rwx, never setuid/setgid.
+const MODE_MASK: u32 = 0o1777;
 
-    let decoder = GzDecoder::new(layer_data);
-    let mut archive = Archive::new(decoder);
-    archive.set_preserve_permissions(true);
-    archive.set_preserve_mtime(true);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compression {
+    None,
+    Gzip,
+    Zstd,
+}
 
-    for entry in archive.entries()? {
-        let mut entry = entry?;
-        let raw_path = entry.path()?.into_owned();
+impl Compression {
+    pub fn from_media_type(media_type: &str) -> Result<Self> {
+        match media_type {
+            "application/vnd.oci.image.layer.v1.tar"
+            | "application/vnd.docker.image.rootfs.diff.tar" => Ok(Self::None),
+            "application/vnd.oci.image.layer.v1.tar+gzip"
+            | "application/vnd.docker.image.rootfs.diff.tar.gzip" => Ok(Self::Gzip),
+            "application/vnd.oci.image.layer.v1.tar+zstd" => Ok(Self::Zstd),
+            other => Err(invalid(format!("unsupported layer media type {other:?}"))),
+        }
+    }
 
-        // --- Path traversal validation ---
-        validate_tar_path(&raw_path)?;
+    fn decoder<'a>(self, reader: impl BufRead + 'a) -> Box<dyn Read + 'a> {
+        match self {
+            Self::None => Box::new(reader),
+            Self::Gzip => Box::new(flate2::bufread::MultiGzDecoder::new(reader)),
+            Self::Zstd => Box::new(ZstdFrames::new(reader)),
+        }
+    }
+}
 
-        let file_name = raw_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+#[derive(Clone, Debug)]
+pub struct ExtractOptions {
+    pub max_bytes: u64,
+    pub max_entries: u64,
+    /// Apply OCI whiteouts; when false a whiteout entry fails the layer.
+    pub whiteouts: bool,
+    /// Allow symlinks whose target is absolute or leaves the root.
+    pub external_symlinks: bool,
+}
 
-        // Handle whiteout files (OCI layer deletion markers)
-        if let Some(deleted_name) = file_name.strip_prefix(".wh.") {
-            // ".wh..wh..opq" is the opaque whiteout -- handled separately below
-            if deleted_name == ".wh..opq" {
-                // Opaque whiteout: delete all children of the parent directory
-                if let Some(parent) = raw_path.parent() {
-                    let opaque_dir = target_dir.join(parent);
-                    if opaque_dir.exists() {
-                        for child in fs::read_dir(&opaque_dir)? {
-                            let child = child?;
-                            let child_path = child.path();
-                            if child_path.is_dir() {
-                                let _ = fs::remove_dir_all(&child_path);
-                            } else {
-                                let _ = fs::remove_file(&child_path);
-                            }
-                        }
-                    }
+impl ExtractOptions {
+    /// Container image layers.
+    pub fn image() -> Self {
+        Self {
+            max_bytes: MAX_EXTRACTED_BYTES,
+            max_entries: MAX_ENTRIES,
+            whiteouts: true,
+            external_symlinks: true,
+        }
+    }
+
+    /// An agent image's app directory, which the host mounts as is: no
+    /// whiteouts and no symlinks pointing out of it.
+    pub fn app() -> Self {
+        Self {
+            whiteouts: false,
+            external_symlinks: false,
+            ..Self::image()
+        }
+    }
+}
+
+/// Applies layers in order to one root, counting bytes and entries
+/// against the limits across all of them.
+pub struct Extractor {
+    root: Rootfs,
+    options: ExtractOptions,
+    bytes: u64,
+    entries: u64,
+}
+
+/// Extract one gzipped layer into `target_dir` with the image limits.
+pub fn extract_rootfs(layer: impl BufRead, target_dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(target_dir)?;
+    Extractor::new(target_dir, ExtractOptions::image())?.apply_layer(layer, Compression::Gzip)
+}
+
+impl Extractor {
+    pub fn new(root: &Path, options: ExtractOptions) -> Result<Self> {
+        Ok(Self {
+            root: Rootfs {
+                confined: !options.external_symlinks,
+                ..Rootfs::open(root)?
+            },
+            options,
+            bytes: 0,
+            entries: 0,
+        })
+    }
+
+    pub fn apply_layer(&mut self, layer: impl BufRead, compression: Compression) -> Result<()> {
+        let mut archive = tar::Archive::new(compression.decoder(layer));
+        let mut written = BTreeSet::new();
+        let mut dirs = Vec::new();
+        for entry in archive.entries()? {
+            let mut entry = entry?;
+            self.entries += 1;
+            if self.entries > self.options.max_entries {
+                return Err(invalid(format!(
+                    "image has more than {} entries",
+                    self.options.max_entries
+                )));
+            }
+            let path = entry.path()?.into_owned();
+            let applied = self
+                .apply_entry(&mut entry, &path, &written)
+                .with_context(|| format!("layer entry {}", path.display()))?;
+            match applied {
+                Applied::Nothing => {}
+                Applied::Entry(rel) => {
+                    written.insert(rel);
+                }
+                Applied::Dir(rel, mode, mtime) => {
+                    written.insert(rel.clone());
+                    dirs.push((rel, mode, mtime));
+                }
+            }
+        }
+        for (rel, mode, mtime) in dirs.into_iter().rev() {
+            let parts: Vec<OsString> = rel.iter().map(OsStr::to_os_string).collect();
+            if let Some(dir) = self.root.dir(&parts, false)? {
+                rustix::fs::fchmod(&dir, mode_of(mode))?;
+                rustix::fs::futimens(&dir, &timestamps(mtime))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_entry<R: Read>(
+        &mut self,
+        entry: &mut tar::Entry<'_, R>,
+        path: &Path,
+        written: &BTreeSet<PathBuf>,
+    ) -> Result<Applied> {
+        let parts = archive_parts(path)?;
+        let Some((name, parent)) = parts.split_last() else {
+            return Ok(Applied::Nothing);
+        };
+        if let Some(hidden) = name.as_bytes().strip_prefix(b".wh.") {
+            if !self.options.whiteouts {
+                return Err(invalid("whiteouts are not allowed in this layer"));
+            }
+            self.whiteout(parent, OsStr::from_bytes(hidden), written)?;
+            return Ok(Applied::Nothing);
+        }
+        let header = entry.header();
+        let kind = header.entry_type();
+        use tar::EntryType::{Continuous, Directory, GNUSparse, Link, Regular, Symlink};
+        if !matches!(
+            kind,
+            Directory | Regular | Continuous | GNUSparse | Symlink | Link
+        ) {
+            tracing::debug!(path = %path.display(), ?kind, "skipping layer entry");
+            return Ok(Applied::Nothing);
+        }
+        let mode = header.mode()? & MODE_MASK;
+        let mtime = header.mtime().unwrap_or(0);
+        let rel: PathBuf = parts.iter().collect();
+        let dir = self
+            .root
+            .dir(parent, true)?
+            .context("parent directory vanished")?;
+        match kind {
+            tar::EntryType::Directory => {
+                if !replace(dir.as_fd(), name, true)? {
+                    rustix::fs::mkdirat(&dir, name.as_os_str(), Mode::from_raw_mode(0o700))?;
+                }
+                return Ok(Applied::Dir(rel, mode, mtime));
+            }
+            tar::EntryType::Regular | tar::EntryType::Continuous | tar::EntryType::GNUSparse => {
+                let remaining = self.options.max_bytes - self.bytes;
+                if entry.size() > remaining {
+                    return Err(self.too_big());
+                }
+                replace(dir.as_fd(), name, false)?;
+                let mut file = create_file(dir.as_fd(), name)?;
+                let copied = io::copy(&mut entry.take(remaining + 1), &mut file)?;
+                if copied > remaining {
+                    return Err(self.too_big());
+                }
+                self.bytes += copied;
+                rustix::fs::fchmod(&file, mode_of(mode))?;
+                rustix::fs::futimens(&file, &timestamps(mtime))?;
+            }
+            tar::EntryType::Symlink => {
+                let target = entry.link_name()?.context("symlink has no target")?;
+                if !self.options.external_symlinks && escapes(parent.len(), &target) {
+                    return Err(invalid(format!(
+                        "symlink to {} leaves the root",
+                        target.display()
+                    )));
+                }
+                replace(dir.as_fd(), name, false)?;
+                rustix::fs::symlinkat(target.as_os_str(), &dir, name.as_os_str())?;
+                rustix::fs::utimensat(
+                    &dir,
+                    name.as_os_str(),
+                    &timestamps(mtime),
+                    AtFlags::SYMLINK_NOFOLLOW,
+                )?;
+            }
+            tar::EntryType::Link => {
+                let target = entry.link_name()?.context("hard link has no target")?;
+                let target_parts = archive_parts(&target)?;
+                let (target_name, target_parent) =
+                    target_parts.split_last().context("hard link to the root")?;
+                let source = self
+                    .root
+                    .dir(target_parent, false)?
+                    .with_context(|| format!("hard link target {} missing", target.display()))?;
+                if kind_at(source.as_fd(), target_name)? == Some(FileType::Directory) {
+                    return Err(invalid("hard link to a directory"));
+                }
+                replace(dir.as_fd(), name, false)?;
+                rustix::fs::linkat(
+                    &source,
+                    target_name.as_os_str(),
+                    &dir,
+                    name.as_os_str(),
+                    AtFlags::empty(),
+                )
+                .with_context(|| format!("hard link to {}", target.display()))?;
+            }
+            _ => return Ok(Applied::Nothing),
+        }
+        Ok(Applied::Entry(rel))
+    }
+
+    /// A whiteout hides lower-layer entries only, so anything this layer
+    /// already wrote survives it.
+    fn whiteout(
+        &self,
+        parent: &[OsString],
+        hidden: &OsStr,
+        written: &BTreeSet<PathBuf>,
+    ) -> Result<()> {
+        let opaque = hidden == ".wh..opq";
+        if !opaque && hidden.as_bytes().starts_with(b".wh.") {
+            return Ok(());
+        }
+        if !opaque
+            && (hidden.is_empty()
+                || hidden == "."
+                || hidden == ".."
+                || hidden.as_bytes().contains(&b'/'))
+        {
+            return Err(invalid(format!("invalid whiteout name {hidden:?}")));
+        }
+        let Some(dir) = self.root.dir(parent, false)? else {
+            return Ok(());
+        };
+        let rel: PathBuf = parent.iter().collect();
+        if opaque {
+            return prune(dir.as_fd(), &rel, written);
+        }
+        if written.contains(&rel.join(hidden)) {
+            return Ok(());
+        }
+        remove_entry(dir.as_fd(), hidden)
+    }
+
+    fn too_big(&self) -> anyhow::Error {
+        invalid(format!(
+            "image expands to more than {} bytes",
+            self.options.max_bytes
+        ))
+    }
+}
+
+enum Applied {
+    Nothing,
+    Entry(PathBuf),
+    Dir(PathBuf, u32, u64),
+}
+
+/// A directory host code can write into without following the image's
+/// symlinks out of it.
+pub struct Rootfs {
+    fd: OwnedFd,
+    /// Refuse parent symlinks that are absolute or climb above the root,
+    /// instead of resolving them inside it.
+    confined: bool,
+}
+
+impl Rootfs {
+    pub fn open(path: &Path) -> Result<Self> {
+        let fd = rustix::fs::openat(
+            CWD,
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .with_context(|| format!("cannot open {}", path.display()))?;
+        Ok(Self {
+            fd,
+            confined: false,
+        })
+    }
+
+    /// Open `path` (relative to the root; a leading `/` means the root) for
+    /// reading. Parent symlinks resolve inside the root; a symlink as the
+    /// final component is refused.
+    pub fn open_beneath(&self, path: impl AsRef<Path>) -> Result<File> {
+        let path = path.as_ref();
+        let parts = rooted_parts(path)?;
+        let (name, parent) = parts.split_last().context("cannot open the root itself")?;
+        let dir = self
+            .dir(parent, false)?
+            .with_context(|| format!("{} does not exist", path.display()))?;
+        let fd = rustix::fs::openat(
+            &dir,
+            name.as_os_str(),
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .with_context(|| format!("cannot open {}", path.display()))?;
+        Ok(File::from(fd))
+    }
+
+    /// Create or replace the file at `path` (relative to the root; a leading
+    /// `/` means the root), creating missing parents. Whatever was at `path`
+    /// is replaced, never written through; setuid/setgid bits are dropped.
+    pub fn write_file_beneath(
+        &self,
+        path: impl AsRef<Path>,
+        contents: &mut impl Read,
+        mode: u32,
+    ) -> Result<()> {
+        let path = path.as_ref();
+        let parts = rooted_parts(path)?;
+        let (name, parent) = parts
+            .split_last()
+            .context("cannot replace the root itself")?;
+        let dir = self
+            .dir(parent, true)?
+            .context("parent directory vanished")?;
+        replace(dir.as_fd(), name, false)?;
+        let mut file = create_file(dir.as_fd(), name)?;
+        io::copy(contents, &mut file)?;
+        rustix::fs::fchmod(&file, mode_of(mode & MODE_MASK))?;
+        Ok(())
+    }
+
+    /// The directory at `parts` beneath the root, creating missing ones
+    /// (0755) when `create`; `None` when one is missing and not `create`.
+    /// Symlinks resolve as they would with this root as `/`: absolute
+    /// targets restart at the root and `..` stops there (unless confined,
+    /// where both are errors).
+    fn dir(&self, parts: &[OsString], create: bool) -> Result<Option<OwnedFd>> {
+        let mut stack = vec![rustix::fs::openat(
+            &self.fd,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?];
+        let mut pending: VecDeque<OsString> = parts.iter().cloned().collect();
+        let mut hops = 0;
+        while let Some(name) = pending.pop_front() {
+            if name.is_empty() || name == "." {
+                continue;
+            }
+            if name == ".." {
+                if stack.len() > 1 {
+                    stack.pop();
+                } else if self.confined {
+                    bail!(OciError::Invalid("a symlink leads out of the root".into()));
                 }
                 continue;
             }
-
-            // Regular whiteout: delete the named entry
-            let deleted_path = if let Some(parent) = raw_path.parent() {
-                target_dir.join(parent).join(deleted_name)
-            } else {
-                target_dir.join(deleted_name)
-            };
-
-            if deleted_path.is_dir() {
-                let _ = fs::remove_dir_all(&deleted_path);
-            } else {
-                let _ = fs::remove_file(&deleted_path);
+            let top = stack.last().expect("root stays on the stack");
+            match kind_at(top.as_fd(), &name)? {
+                None if create => {
+                    match rustix::fs::mkdirat(top, name.as_os_str(), Mode::from_raw_mode(0o755)) {
+                        Ok(()) | Err(Errno::EXIST) => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                None => return Ok(None),
+                Some(FileType::Directory) => {}
+                Some(FileType::Symlink) => {
+                    hops += 1;
+                    if hops > MAX_SYMLINK_HOPS {
+                        bail!(OciError::Invalid("too many levels of symlinks".into()));
+                    }
+                    let target = rustix::fs::readlinkat(top, name.as_os_str(), Vec::new())?;
+                    let target = Path::new(OsStr::from_bytes(target.as_bytes()));
+                    if target.is_absolute() {
+                        if self.confined {
+                            bail!(OciError::Invalid(format!(
+                                "{name:?} is a symlink to the absolute path {}",
+                                target.display()
+                            )));
+                        }
+                        stack.truncate(1);
+                    }
+                    for component in target.components().rev() {
+                        match component {
+                            Component::Normal(part) => pending.push_front(part.to_os_string()),
+                            Component::ParentDir => pending.push_front("..".into()),
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
+                Some(_) => bail!(OciError::Invalid(format!("{name:?} is not a directory"))),
             }
-            continue;
+            let next = rustix::fs::openat(
+                top,
+                name.as_os_str(),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            stack.push(next);
         }
-
-        // Skip opaque whiteout marker (also matched by the .wh. prefix check,
-        // but be explicit)
-        if file_name == ".wh..wh..opq" {
-            continue;
-        }
-
-        let full_path = target_dir.join(&raw_path);
-
-        // Validate that the resolved path is still inside target_dir.
-        // We check the parent directory (which must exist or be created)
-        // because the file itself doesn't exist yet.
-        if let Some(parent) = full_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        validate_resolved_path(&full_path, &target_dir)?;
-
-        // A hard link names another archive member, relative to the archive
-        // root. Entry::unpack would resolve it against the process's working
-        // directory, so link it inside target_dir explicitly.
-        if entry.header().entry_type().is_hard_link() {
-            let link = entry
-                .link_name()?
-                .ok_or_else(|| anyhow::anyhow!("hard link {:?} has no target", raw_path))?
-                .into_owned();
-            validate_tar_path(&link)?;
-            let source = target_dir.join(&link);
-            validate_resolved_path(&source, &target_dir)?;
-            if fs::symlink_metadata(&full_path).is_ok() {
-                fs::remove_file(&full_path)?;
-            }
-            fs::hard_link(&source, &full_path).map_err(|e| {
-                anyhow::anyhow!("Failed to hard link {:?} to {:?}: {}", raw_path, link, e)
-            })?;
-            continue;
-        }
-
-        // If the entry is a symlink, validate its target
-        if let Some(link_target) = entry.link_name()? {
-            validate_symlink_target(&full_path, link_target.as_ref(), &target_dir)?;
-        }
-
-        entry
-            .unpack(&full_path)
-            .map_err(|e| anyhow::anyhow!("Failed to extract {:?}: {}", raw_path, e))?;
+        Ok(stack.pop())
     }
+}
 
-    tracing::info!(target = %target_dir.display(), "Layer extracted");
+fn kind_at(dir: BorrowedFd<'_>, name: &OsStr) -> Result<Option<FileType>> {
+    match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => Ok(Some(FileType::from_raw_mode(stat.st_mode as RawMode))),
+        Err(Errno::NOENT) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Clear `name` for a new entry. Returns true, leaving it, when it is a
+/// directory and `keep_dir`.
+fn replace(dir: BorrowedFd<'_>, name: &OsStr, keep_dir: bool) -> Result<bool> {
+    match kind_at(dir, name)? {
+        None => Ok(false),
+        Some(FileType::Directory) if keep_dir => Ok(true),
+        Some(_) => {
+            remove_entry(dir, name)?;
+            Ok(false)
+        }
+    }
+}
+
+fn create_file(dir: BorrowedFd<'_>, name: &OsStr) -> Result<File> {
+    let fd = rustix::fs::openat(
+        dir,
+        name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )?;
+    Ok(File::from(fd))
+}
+
+/// Remove `name` from `dir`; a directory is emptied through fds opened with
+/// `O_NOFOLLOW`, so nothing outside it is touched.
+fn remove_entry(dir: BorrowedFd<'_>, name: &OsStr) -> Result<()> {
+    match kind_at(dir, name)? {
+        None => Ok(()),
+        Some(FileType::Directory) => {
+            let child = rustix::fs::openat(
+                dir,
+                name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            let _ = rustix::fs::fchmod(&child, Mode::from_raw_mode(0o700));
+            for grandchild in list(child.as_fd())? {
+                remove_entry(child.as_fd(), &grandchild)?;
+            }
+            rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR)?;
+            Ok(())
+        }
+        Some(_) => match rustix::fs::unlinkat(dir, name, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Err(e) => Err(e.into()),
+        },
+    }
+}
+
+/// Opaque whiteout: remove everything under `dir` this layer did not write.
+fn prune(dir: BorrowedFd<'_>, rel: &Path, written: &BTreeSet<PathBuf>) -> Result<()> {
+    for name in list(dir)? {
+        let child = rel.join(&name);
+        let has_written_below = written
+            .range((Bound::Excluded(child.clone()), Bound::Unbounded))
+            .next()
+            .is_some_and(|p| p.starts_with(&child));
+        if !written.contains(&child) && !has_written_below {
+            remove_entry(dir, &name)?;
+        } else if kind_at(dir, &name)? == Some(FileType::Directory) {
+            let sub = rustix::fs::openat(
+                dir,
+                name.as_os_str(),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            prune(sub.as_fd(), &child, written)?;
+        }
+    }
     Ok(())
 }
 
-/// Reject paths that contain `..` or are absolute.
-fn validate_tar_path(path: &Path) -> Result<()> {
-    // Reject absolute paths
-    if path.is_absolute() {
-        anyhow::bail!(
-            "Refusing to extract absolute path from tar archive: {}",
-            path.display()
-        );
+fn list(dir: BorrowedFd<'_>) -> Result<Vec<OsString>> {
+    let mut names = Vec::new();
+    for entry in Dir::read_from(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_bytes();
+        if name != b"." && name != b".." {
+            names.push(OsStr::from_bytes(name).to_os_string());
+        }
     }
+    Ok(names)
+}
 
-    // Reject any component that is `..`
+/// Components of an archive path, refusing absolute paths and `..`.
+fn archive_parts(path: &Path) -> Result<Vec<OsString>> {
+    let mut parts = Vec::new();
     for component in path.components() {
         match component {
+            Component::Normal(name) => parts.push(name.to_os_string()),
+            Component::CurDir => {}
             Component::ParentDir => {
-                anyhow::bail!(
-                    "Refusing to extract path with '..' from tar archive: {}",
+                return Err(invalid(format!(
+                    "refusing path with '..': {}",
                     path.display()
-                );
+                )));
             }
-            Component::RootDir => {
-                anyhow::bail!(
-                    "Refusing to extract path with root component from tar archive: {}",
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(invalid(format!(
+                    "refusing absolute path: {}",
                     path.display()
-                );
+                )));
             }
+        }
+    }
+    Ok(parts)
+}
+
+fn rooted_parts(path: &Path) -> Result<Vec<OsString>> {
+    archive_parts(path.strip_prefix("/").unwrap_or(path))
+}
+
+/// Whether a symlink at `link` (relative to the root) pointing at `target`
+/// resolves outside the root, judged lexically.
+pub(crate) fn symlink_escapes(link: &Path, target: &Path) -> bool {
+    escapes(link.parent().map_or(0, |p| p.components().count()), target)
+}
+
+fn escapes(mut depth: usize, target: &Path) -> bool {
+    if target.is_absolute() {
+        return true;
+    }
+    for component in target.components() {
+        match component {
+            Component::ParentDir if depth == 0 => return true,
+            Component::ParentDir => depth -= 1,
+            Component::Normal(_) => depth += 1,
             _ => {}
         }
     }
-
-    Ok(())
+    false
 }
 
-/// After constructing the full path, verify that it (or its parent) resolves
-/// to somewhere inside `target_dir`.  This catches symlink-based escapes.
-fn validate_resolved_path(path: &Path, target_dir: &Path) -> Result<()> {
-    // Try to canonicalize the path.  If the file doesn't exist yet,
-    // canonicalize the parent instead.
-    let resolved = if path.exists() {
-        path.canonicalize()?
-    } else if let Some(parent) = path.parent() {
-        if parent.exists() {
-            parent.canonicalize()?.join(
-                path.file_name()
-                    .ok_or_else(|| anyhow::anyhow!("Path has no filename: {}", path.display()))?,
-            )
-        } else {
-            // Parent doesn't exist either; the path was just created by
-            // create_dir_all above, so re-canonicalize
-            parent.canonicalize()?.join(
-                path.file_name()
-                    .ok_or_else(|| anyhow::anyhow!("Path has no filename: {}", path.display()))?,
-            )
-        }
-    } else {
-        path.to_path_buf()
+fn mode_of(mode: u32) -> Mode {
+    Mode::from_raw_mode(mode as RawMode)
+}
+
+fn timestamps(mtime: u64) -> Timestamps {
+    let time = Timespec {
+        tv_sec: i64::try_from(mtime).unwrap_or(0),
+        tv_nsec: 0,
     };
-
-    if !resolved.starts_with(target_dir) {
-        anyhow::bail!(
-            "Path traversal detected: {} resolves to {} which is outside {}",
-            path.display(),
-            resolved.display(),
-            target_dir.display()
-        );
+    Timestamps {
+        last_access: time,
+        last_modification: time,
     }
-
-    Ok(())
-}
-
-/// Validate that a symlink target does not point outside the rootfs.
-fn validate_symlink_target(link_path: &Path, target: &Path, root: &Path) -> Result<()> {
-    // Resolve the symlink target relative to the link's parent directory
-    let resolved = if target.is_absolute() {
-        // Absolute symlink: resolve relative to the rootfs root
-        root.join(target.strip_prefix("/").unwrap_or(target))
-    } else {
-        // Relative symlink: resolve relative to the link's parent
-        let parent = link_path.parent().unwrap_or(root);
-        parent.join(target)
-    };
-
-    // Normalize the path by resolving `.` and `..` components lexically
-    let normalized = normalize_path(&resolved);
-
-    if !normalized.starts_with(root) {
-        anyhow::bail!(
-            "Symlink escape detected: {:?} -> {:?} resolves to {:?} which is outside {:?}",
-            link_path,
-            target,
-            normalized,
-            root
-        );
-    }
-
-    Ok(())
-}
-
-/// Lexically normalize a path by resolving `.` and `..` without touching the
-/// filesystem (so it works on paths that don't exist yet).
-fn normalize_path(path: &Path) -> PathBuf {
-    let mut components = Vec::new();
-    for component in path.components() {
-        match component {
-            Component::ParentDir => {
-                // Pop the last component if possible (but never go above root)
-                if !components.is_empty() {
-                    components.pop();
-                }
-            }
-            Component::CurDir => {
-                // Skip `.`
-            }
-            other => {
-                components.push(other);
-            }
-        }
-    }
-    components.iter().collect()
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use flate2::Compression;
-    use flate2::write::GzEncoder;
-    use std::io::Write;
+mod tests;
 
-    fn create_test_layer(files: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-        {
-            let mut builder = tar::Builder::new(&mut encoder);
-            for (path, content) in files {
-                let mut header = tar::Header::new_gnu();
-                header.set_path(path).unwrap();
-                header.set_size(content.len() as u64);
-                header.set_mode(0o644);
-                header.set_cksum();
-                builder.append(&header, *content).unwrap();
-            }
-            builder.finish().unwrap();
+/// All frames of a zstd stream, skipping skippable frames.
+struct ZstdFrames<R> {
+    source: R,
+    decoder: ruzstd::decoding::FrameDecoder,
+    in_frame: bool,
+}
+
+impl<R: BufRead> ZstdFrames<R> {
+    fn new(source: R) -> Self {
+        Self {
+            source,
+            decoder: ruzstd::decoding::FrameDecoder::new(),
+            in_frame: false,
         }
-        encoder.finish().unwrap()
     }
+}
 
-    /// Build a tar.gz with arbitrary paths by writing the tar header bytes
-    /// directly, bypassing the `tar` crate's own safety checks.  This lets
-    /// us craft malicious archives for testing our extraction validator.
-    fn create_malicious_layer(files: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-        {
-            // We write raw 512-byte tar blocks.
-            for (path, content) in files {
-                let path_bytes = path.as_bytes();
-                assert!(
-                    path_bytes.len() < 100,
-                    "path too long for simple tar header"
-                );
-
-                // 512-byte header block
-                let mut header = [0u8; 512];
-                // name field: bytes 0..100
-                header[..path_bytes.len()].copy_from_slice(path_bytes);
-                // mode: bytes 100..108  ("0000644\0")
-                header[100..108].copy_from_slice(b"0000644\0");
-                // uid: bytes 108..116
-                header[108..116].copy_from_slice(b"0001000\0");
-                // gid: bytes 116..124
-                header[116..124].copy_from_slice(b"0001000\0");
-                // size: bytes 124..136 (octal, 11 digits + null)
-                let size_str = format!("{:011o}\0", content.len());
-                header[124..136].copy_from_slice(size_str.as_bytes());
-                // mtime: bytes 136..148
-                header[136..148].copy_from_slice(b"00000000000\0");
-                // typeflag: byte 156, '0' = regular file
-                header[156] = b'0';
-                // magic: bytes 257..263 "ustar\0"
-                header[257..263].copy_from_slice(b"ustar\0");
-                // version: bytes 263..265 "00"
-                header[263..265].copy_from_slice(b"00");
-
-                // Compute checksum (bytes 148..156 are treated as spaces)
-                header[148..156].copy_from_slice(b"        ");
-                let cksum: u32 = header.iter().map(|&b| b as u32).sum();
-                let cksum_str = format!("{:06o}\0 ", cksum);
-                header[148..156].copy_from_slice(cksum_str.as_bytes());
-
-                encoder.write_all(&header).unwrap();
-
-                // Data blocks (padded to 512 bytes)
-                encoder.write_all(content).unwrap();
-                let padding = (512 - (content.len() % 512)) % 512;
-                if padding > 0 {
-                    encoder.write_all(&vec![0u8; padding]).unwrap();
+impl<R: BufRead> Read for ZstdFrames<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if !self.in_frame {
+                if self.source.fill_buf()?.is_empty() {
+                    return Ok(0);
+                }
+                match self.decoder.init(&mut self.source) {
+                    Ok(()) => self.in_frame = true,
+                    Err(FrameDecoderError::ReadFrameHeaderError(
+                        ReadFrameHeaderError::SkipFrame { length, .. },
+                    )) => {
+                        io::copy(
+                            &mut (&mut self.source).take(u64::from(length)),
+                            &mut io::sink(),
+                        )?;
+                        continue;
+                    }
+                    Err(e) => return Err(io::Error::other(e)),
                 }
             }
-            // Two 512-byte zero blocks mark end of archive
-            encoder.write_all(&[0u8; 1024]).unwrap();
-        }
-        encoder.finish().unwrap()
-    }
-
-    fn create_layer_with_symlink(files: &[(&str, &[u8])], links: &[(&str, &str)]) -> Vec<u8> {
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-        {
-            let mut builder = tar::Builder::new(&mut encoder);
-            for (path, content) in files {
-                let mut header = tar::Header::new_gnu();
-                header.set_path(path).unwrap();
-                header.set_size(content.len() as u64);
-                header.set_mode(0o644);
-                header.set_cksum();
-                builder.append(&header, *content).unwrap();
+            let decoder = &mut self.decoder;
+            while decoder.can_collect() < buf.len() && !decoder.is_finished() {
+                let wanted = buf.len() - decoder.can_collect();
+                decoder
+                    .decode_blocks(
+                        &mut self.source,
+                        ruzstd::decoding::BlockDecodingStrategy::UptoBytes(wanted),
+                    )
+                    .map_err(io::Error::other)?;
             }
-            for (link_path, target) in links {
-                let mut header = tar::Header::new_gnu();
-                header.set_path(link_path).unwrap();
-                header.set_entry_type(tar::EntryType::Symlink);
-                header.set_size(0);
-                header.set_mode(0o777);
-                header.set_cksum();
-                builder.append_link(&mut header, link_path, target).unwrap();
+            let n = decoder.read(buf)?;
+            if n > 0 {
+                return Ok(n);
             }
-            builder.finish().unwrap();
+            self.in_frame = false;
         }
-        encoder.finish().unwrap()
-    }
-
-    fn layer_with_hard_link(link: &str, target: &str) -> Vec<u8> {
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-        {
-            let mut builder = tar::Builder::new(&mut encoder);
-            let mut file = tar::Header::new_gnu();
-            file.set_path("usr/bin/perl5.40.1").unwrap();
-            file.set_size(4);
-            file.set_mode(0o755);
-            file.set_cksum();
-            builder.append(&file, &b"perl"[..]).unwrap();
-            let mut hard = tar::Header::new_gnu();
-            hard.set_entry_type(tar::EntryType::Link);
-            hard.set_size(0);
-            hard.set_mode(0o755);
-            builder.append_link(&mut hard, link, target).unwrap();
-            builder.finish().unwrap();
-        }
-        encoder.finish().unwrap()
-    }
-
-    #[test]
-    fn hard_links_resolve_inside_the_rootfs() {
-        let dir = tempfile::tempdir().unwrap();
-        extract_rootfs(
-            &layer_with_hard_link("usr/bin/perl", "usr/bin/perl5.40.1"),
-            dir.path(),
-        )
-        .unwrap();
-        let linked = dir.path().join("usr/bin/perl");
-        assert_eq!(fs::read(&linked).unwrap(), b"perl");
-        use std::os::unix::fs::MetadataExt;
-        assert_eq!(
-            fs::metadata(&linked).unwrap().ino(),
-            fs::metadata(dir.path().join("usr/bin/perl5.40.1"))
-                .unwrap()
-                .ino()
-        );
-    }
-
-    #[test]
-    fn reject_hard_link_escape() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-        {
-            // Raw header: tar::Builder refuses '..' in link names itself.
-            let mut header = [0u8; 512];
-            header[..4].copy_from_slice(b"evil");
-            header[100..108].copy_from_slice(b"0000644\0");
-            header[124..136].copy_from_slice(b"00000000000\0");
-            header[136..148].copy_from_slice(b"00000000000\0");
-            header[156] = b'1';
-            let target = b"../../etc/shadow";
-            header[157..157 + target.len()].copy_from_slice(target);
-            header[257..263].copy_from_slice(b"ustar\0");
-            header[263..265].copy_from_slice(b"00");
-            header[148..156].copy_from_slice(b"        ");
-            let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
-            header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-            encoder.write_all(&header).unwrap();
-            encoder.write_all(&[0u8; 1024]).unwrap();
-        }
-        let err = extract_rootfs(&encoder.finish().unwrap(), dir.path()).unwrap_err();
-        assert!(err.to_string().contains(".."), "{err}");
-    }
-
-    #[test]
-    fn extract_simple_layer() {
-        let dir = tempfile::tempdir().unwrap();
-        let layer = create_test_layer(&[
-            ("hello.txt", b"Hello, world!"),
-            ("dir/nested.txt", b"nested content"),
-        ]);
-
-        extract_rootfs(&layer, dir.path()).unwrap();
-
-        assert_eq!(
-            fs::read_to_string(dir.path().join("hello.txt")).unwrap(),
-            "Hello, world!"
-        );
-        assert_eq!(
-            fs::read_to_string(dir.path().join("dir/nested.txt")).unwrap(),
-            "nested content"
-        );
-    }
-
-    #[test]
-    fn extract_empty_layer() {
-        let dir = tempfile::tempdir().unwrap();
-        let layer = create_test_layer(&[]);
-        extract_rootfs(&layer, dir.path()).unwrap();
-        assert!(dir.path().exists());
-    }
-
-    #[test]
-    fn extract_overwrites_existing() {
-        let dir = tempfile::tempdir().unwrap();
-
-        let layer1 = create_test_layer(&[("file.txt", b"version 1")]);
-        extract_rootfs(&layer1, dir.path()).unwrap();
-        assert_eq!(
-            fs::read_to_string(dir.path().join("file.txt")).unwrap(),
-            "version 1"
-        );
-
-        let layer2 = create_test_layer(&[("file.txt", b"version 2")]);
-        extract_rootfs(&layer2, dir.path()).unwrap();
-        assert_eq!(
-            fs::read_to_string(dir.path().join("file.txt")).unwrap(),
-            "version 2"
-        );
-    }
-
-    #[test]
-    fn reject_path_traversal_dotdot() {
-        let dir = tempfile::tempdir().unwrap();
-        // Use raw tar creation to bypass the tar crate's own path checks
-        let layer = create_malicious_layer(&[("../etc/shadow", b"pwned")]);
-
-        let result = extract_rootfs(&layer, dir.path());
-        assert!(result.is_err());
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains(".."), "Error should mention '..': {}", err);
-    }
-
-    #[test]
-    fn reject_absolute_path() {
-        let dir = tempfile::tempdir().unwrap();
-        // Use raw tar creation to bypass the tar crate's own path checks
-        let layer = create_malicious_layer(&[("/etc/shadow", b"pwned")]);
-
-        let result = extract_rootfs(&layer, dir.path());
-        assert!(result.is_err());
-        let err = result.unwrap_err().to_string();
-        assert!(
-            err.contains("absolute"),
-            "Error should mention 'absolute': {}",
-            err
-        );
-    }
-
-    #[test]
-    fn reject_symlink_escape() {
-        let dir = tempfile::tempdir().unwrap();
-        let layer = create_layer_with_symlink(&[], &[("escape", "../../etc/shadow")]);
-
-        let result = extract_rootfs(&layer, dir.path());
-        assert!(result.is_err());
-        let err = result.unwrap_err().to_string();
-        assert!(
-            err.contains("escape") || err.contains("outside"),
-            "Error should mention escape: {}",
-            err
-        );
-    }
-
-    #[test]
-    fn allow_safe_relative_symlink() {
-        let dir = tempfile::tempdir().unwrap();
-        let layer = create_layer_with_symlink(
-            &[("lib/libfoo.so.1.0", b"library")],
-            &[("lib/libfoo.so", "libfoo.so.1.0")],
-        );
-
-        // Should succeed -- the symlink stays inside the rootfs
-        extract_rootfs(&layer, dir.path()).unwrap();
     }
 }

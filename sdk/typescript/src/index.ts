@@ -1,8 +1,11 @@
-export { Agent, type ChannelHandler, type Handler } from "./agent.ts";
+export { Agent, AgentError, type ChannelHandler, type Handler } from "./agent.ts";
 export { Broker, type BrokerOptions } from "./broker.ts";
 export {
   BrokerAuthError,
+  BrokerDenied,
   BrokerError,
+  BrokerNotConfigured,
+  BrokerTransportError,
   BrokerUnavailable,
   BudgetExceeded,
   PolicyDenied,

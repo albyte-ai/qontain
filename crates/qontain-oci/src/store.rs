@@ -1,237 +1,296 @@
-use crate::registry::{self, ImageReference, Manifest};
-use crate::rootfs;
+//! Container image store under `<base>`:
+//!
+//! - `blobs/sha256/<hex>`: verified layers and configs
+//! - `rootfs/<id>/`: extracted rootfs, `<id>` hashing the layer digests
+//! - `images/<config hex>.json`: per-config data such as `Env`
+//! - `index/`: what each image reference last resolved to
+
+use crate::ImageReference;
+use crate::blobs::BlobStore;
+use crate::digest::{sha256_hex, validate_digest};
+use crate::distribution::{MAX_MANIFEST_BYTES, RegistryClient};
+use crate::error::{OciError, invalid};
+use crate::install::install_dir;
+use crate::manifest::{
+    self, DOCKER_MANIFEST, DOCKER_MANIFEST_LIST, Descriptor, Fetched, ImageManifest,
+    MAX_CONFIG_BYTES, OCI_INDEX, OCI_MANIFEST, Platform,
+};
+use crate::refs::{RefIndex, write_atomic};
+use crate::rootfs::{Compression, ExtractOptions, Extractor};
 use anyhow::Result;
-use sha2::{Digest, Sha256};
+use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::BufReader;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PullOutcome {
+    Fresh,
+    /// The registry was unreachable or failing (transport error, timeout,
+    /// 429, 5xx), so the copy this reference last resolved to is used.
+    CachedFallback {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct PulledImage {
+    pub rootfs: PathBuf,
+    /// The image config's `Env`.
+    pub env: Vec<String>,
+    pub config_digest: String,
+    pub outcome: PullOutcome,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RefEntry {
+    config: String,
+    rootfs: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ConfigEntry {
+    env: Vec<String>,
+}
 
 pub struct ImageStore {
     base_dir: PathBuf,
+    blobs: BlobStore,
+    refs: RefIndex,
+    extract: ExtractOptions,
 }
 
 impl ImageStore {
     pub fn new(base_dir: &Path) -> Result<Self> {
-        fs::create_dir_all(base_dir)?;
-        fs::create_dir_all(base_dir.join("layers"))?;
+        if let Some(parent) = base_dir.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match fs::DirBuilder::new().mode(0o700).create(base_dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Stores made by older versions were 0755; a store owned by
+                // another user (root, via sudo) cannot be changed and is
+                // still usable if readable.
+                let _ = fs::set_permissions(base_dir, fs::Permissions::from_mode(0o700));
+            }
+            Err(e) => return Err(e.into()),
+        }
         fs::create_dir_all(base_dir.join("rootfs"))?;
+        fs::create_dir_all(base_dir.join("images"))?;
         Ok(Self {
             base_dir: base_dir.to_path_buf(),
+            blobs: BlobStore::new(&base_dir.join("blobs"))?,
+            refs: RefIndex::new(&base_dir.join("index"))?,
+            extract: ExtractOptions::image(),
         })
+    }
+
+    pub fn with_extract_options(mut self, options: ExtractOptions) -> Self {
+        self.extract = options;
+        self
     }
 
     pub fn base_dir(&self) -> &Path {
         &self.base_dir
     }
 
-    pub async fn pull(&self, image_str: &str) -> Result<PathBuf> {
-        let image = ImageReference::parse(image_str)?;
-
-        tracing::info!(
-            image = %image_str,
-            registry = %image.registry,
-            "Pulling image"
-        );
-
-        let resolved = async {
-            let token = registry::get_auth_token(&image).await?;
-            let manifest = registry::get_manifest(&image, &token).await?;
-            anyhow::Ok((token, manifest))
+    /// Pull `image` for this host, or fall back to the cached copy when the
+    /// registry is unreachable; the outcome says which.
+    pub async fn pull_image(&self, image: &str) -> Result<PulledImage> {
+        let reference = ImageReference::parse(image)?;
+        tracing::info!(image = %reference.canonical(), "Pulling image");
+        let client = RegistryClient::for_reference(reference.clone(), false);
+        match self.fetch(&client).await {
+            Ok(pulled) => Ok(pulled),
+            Err(e) if OciError::is_transport(&e) => match self.cached_for(&reference) {
+                Some(cached) => Ok(PulledImage {
+                    outcome: PullOutcome::CachedFallback {
+                        reason: format!("{e:#}"),
+                    },
+                    ..cached
+                }),
+                None => Err(e),
+            },
+            Err(e) => Err(e),
         }
-        .await;
-        let (token, manifest) = match resolved {
-            Ok(found) => found,
-            Err(e) => {
-                // Rate limits and lost connectivity should not stop an agent
-                // whose image is already here.
-                if let Some(cached) = self.cached_rootfs(image_str) {
-                    tracing::warn!(image = %image_str, error = %e, "Registry unavailable; using the cached image");
-                    eprintln!("warning: {e:#}; using the cached {image_str}");
-                    return Ok(cached);
-                }
-                return Err(e);
-            }
-        };
-
-        let rootfs_id = self.rootfs_id(&manifest);
-        let rootfs_path = self.base_dir.join("rootfs").join(&rootfs_id);
-
-        let env_path = env_file(&rootfs_path);
-        if !env_path.exists() {
-            let config = self
-                .get_or_download_layer(&image, &token, &manifest.config.digest)
-                .await?;
-            fs::create_dir_all(self.base_dir.join("rootfs"))?;
-            fs::write(&env_path, serde_json::to_vec(&config_env(&config))?)?;
-        }
-
-        if rootfs_path.exists() {
-            tracing::info!(id = %rootfs_id, "Image already cached");
-            self.remember(image_str, &rootfs_id)?;
-            return Ok(rootfs_path);
-        }
-
-        fs::create_dir_all(&rootfs_path)?;
-
-        for (i, layer) in manifest.layers.iter().enumerate() {
-            tracing::info!(
-                layer = i + 1,
-                total = manifest.layers.len(),
-                digest = %layer.digest,
-                size = layer.size,
-                "Downloading layer"
-            );
-
-            let layer_data = self
-                .get_or_download_layer(&image, &token, &layer.digest)
-                .await?;
-            rootfs::extract_rootfs(&layer_data, &rootfs_path)?;
-        }
-
-        tracing::info!(
-            image = %image_str,
-            rootfs = %rootfs_path.display(),
-            "Image pulled successfully"
-        );
-
-        self.remember(image_str, &rootfs_id)?;
-        Ok(rootfs_path)
     }
 
-    fn ref_file(&self, image_str: &str) -> PathBuf {
-        let name: String = image_str
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        self.base_dir.join("refs").join(name)
-    }
-
-    /// Record which rootfs an image reference last resolved to.
-    fn remember(&self, image_str: &str, rootfs_id: &str) -> Result<()> {
-        let path = self.ref_file(image_str);
-        fs::create_dir_all(path.parent().expect("refs dir"))?;
-        fs::write(path, rootfs_id)?;
-        Ok(())
-    }
-
-    /// The rootfs an image reference last resolved to, if it is still here.
-    pub fn cached_rootfs(&self, image_str: &str) -> Option<PathBuf> {
-        let id = fs::read_to_string(self.ref_file(image_str)).ok()?;
-        let id = id.trim();
-        if id.is_empty() || !id.chars().all(|c| c.is_ascii_hexdigit()) {
-            return None;
+    /// The rootfs of [`pull_image`](Self::pull_image), recording its env
+    /// for [`image_env`](Self::image_env). That record is per rootfs, so
+    /// images sharing layers share it; prefer `pull_image`.
+    pub async fn pull(&self, image: &str) -> Result<PathBuf> {
+        let pulled = self.pull_image(image).await?;
+        if let PullOutcome::CachedFallback { reason } = &pulled.outcome {
+            tracing::warn!(%image, %reason, "Registry unavailable; using the cached image");
         }
-        let path = self.base_dir.join("rootfs").join(id);
-        path.is_dir().then_some(path)
+        write_atomic(
+            &legacy_env_file(&pulled.rootfs),
+            &serde_json::to_vec(&pulled.env)?,
+        )?;
+        Ok(pulled.rootfs)
     }
 
-    /// The image's configured environment (`PATH` and the like) for a
-    /// rootfs returned by `pull`.
+    /// The env recorded by [`pull`](Self::pull) for `rootfs`.
     pub fn image_env(rootfs: &Path) -> Vec<String> {
-        fs::read(env_file(rootfs))
+        fs::read(legacy_env_file(rootfs))
             .ok()
             .and_then(|raw| serde_json::from_slice(&raw).ok())
             .unwrap_or_default()
     }
 
-    pub fn get_rootfs(&self, image_str: &str) -> Option<PathBuf> {
-        let image = ImageReference::parse(image_str).ok()?;
-        let pattern = format!("{}-{}", image.repository.replace('/', "-"), image.tag);
-        let rootfs_dir = self.base_dir.join("rootfs");
+    /// What `image` last resolved to, if its rootfs is still here.
+    pub fn cached(&self, image: &str) -> Result<Option<PulledImage>> {
+        Ok(self.cached_for(&ImageReference::parse(image)?))
+    }
 
-        if let Ok(entries) = fs::read_dir(&rootfs_dir) {
-            for entry in entries.flatten() {
-                if entry.file_name().to_string_lossy().starts_with(&pattern) {
-                    return Some(entry.path());
-                }
+    fn cached_for(&self, reference: &ImageReference) -> Option<PulledImage> {
+        let entry: RefEntry = self.refs.get(reference)?;
+        if entry.rootfs.is_empty() || !entry.rootfs.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let rootfs = self.base_dir.join("rootfs").join(&entry.rootfs);
+        if !rootfs.is_dir() {
+            return None;
+        }
+        let env = self.config_entry(&entry.config).ok()?.env;
+        Some(PulledImage {
+            rootfs,
+            env,
+            config_digest: entry.config,
+            outcome: PullOutcome::Fresh,
+        })
+    }
+
+    async fn fetch(&self, client: &RegistryClient) -> Result<PulledImage> {
+        let host = Platform::host();
+        let manifest = resolve_manifest(client, &host).await?;
+
+        self.ensure_blob(client, &manifest.config).await?;
+        let config = self.blobs.read(&manifest.config.digest, MAX_CONFIG_BYTES)?;
+        let config: serde_json::Value = serde_json::from_slice(&config)
+            .map_err(|e| invalid(format!("image config is not JSON: {e}")))?;
+        manifest::check_config_platform(&config, &host)?;
+        let env = manifest::config_env(&config);
+
+        let rootfs_id = rootfs_id(&manifest.layers);
+        let rootfs = self.base_dir.join("rootfs").join(&rootfs_id);
+        if !rootfs.is_dir() {
+            let mut layers = Vec::new();
+            for (i, layer) in manifest.layers.iter().enumerate() {
+                tracing::info!(
+                    layer = i + 1,
+                    total = manifest.layers.len(),
+                    digest = %layer.digest,
+                    size = layer.size,
+                    "Fetching layer"
+                );
+                let path = self.ensure_blob(client, layer).await?;
+                layers.push((path, Compression::from_media_type(&layer.media_type)?));
+            }
+            let target = rootfs.clone();
+            let options = self.extract.clone();
+            tokio::task::spawn_blocking(move || {
+                install_dir(&target, |staging| {
+                    let mut extractor = Extractor::new(staging, options)?;
+                    for (path, compression) in &layers {
+                        extractor
+                            .apply_layer(BufReader::new(fs::File::open(path)?), *compression)?;
+                    }
+                    Ok(())
+                })
+            })
+            .await??;
+        }
+
+        let config_digest = manifest.config.digest.clone();
+        write_atomic(
+            &self.config_path(&config_digest)?,
+            &serde_json::to_vec(&ConfigEntry { env: env.clone() })?,
+        )?;
+        self.refs.set(
+            client.reference(),
+            RefEntry {
+                config: config_digest.clone(),
+                rootfs: rootfs_id,
+            },
+        )?;
+        tracing::info!(image = %client.reference().canonical(), rootfs = %rootfs.display(), "Image ready");
+        Ok(PulledImage {
+            rootfs,
+            env,
+            config_digest,
+            outcome: PullOutcome::Fresh,
+        })
+    }
+
+    async fn ensure_blob(&self, client: &RegistryClient, blob: &Descriptor) -> Result<PathBuf> {
+        match self.blobs.verified(&blob.digest)? {
+            Some(path) => Ok(path),
+            None => {
+                client
+                    .download_blob(&self.blobs, &blob.digest, blob.size)
+                    .await
             }
         }
-        None
     }
 
-    async fn get_or_download_layer(
-        &self,
-        image: &ImageReference,
-        token: &str,
-        digest: &str,
-    ) -> Result<Vec<u8>> {
-        let layer_path = self.layer_cache_path(digest);
-
-        if layer_path.exists() {
-            tracing::info!(digest = %digest, "Layer cache hit");
-            let data = fs::read(&layer_path)?;
-            self.verify_digest(&data, digest)?;
-            return Ok(data);
-        }
-
-        // Stream download to a temp file, then verify and rename
-        let tmp_path = layer_path.with_extension("tmp");
-        registry::download_blob_to_file(image, token, digest, &tmp_path).await?;
-
-        let data = fs::read(&tmp_path)?;
-        self.verify_digest(&data, digest)?;
-
-        fs::rename(&tmp_path, &layer_path)?;
-        tracing::info!(digest = %digest, "Layer cached");
-
-        Ok(data)
+    fn config_path(&self, digest: &str) -> Result<PathBuf> {
+        validate_digest(digest)?;
+        Ok(self
+            .base_dir
+            .join("images")
+            .join(format!("{}.json", &digest["sha256:".len()..])))
     }
 
-    fn verify_digest(&self, data: &[u8], expected_digest: &str) -> Result<()> {
-        let expected = expected_digest
-            .strip_prefix("sha256:")
-            .unwrap_or(expected_digest);
-
-        let mut hasher = Sha256::new();
-        hasher.update(data);
-        let actual = format!("{:x}", hasher.finalize());
-
-        if actual != expected {
-            anyhow::bail!("Digest mismatch: expected {}, got {}", expected, actual);
-        }
-        Ok(())
-    }
-
-    fn layer_cache_path(&self, digest: &str) -> PathBuf {
-        // Defense-in-depth: digests are validated at the manifest boundary
-        // (registry::validate_digest), but sanitize path separators here too
-        // so a bad digest can never escape the layers dir. Keep only the
-        // filename component and neutralize any traversal characters.
-        let safe_name: String = digest
-            .replace(':', "-")
-            .replace(['/', '\\'], "_")
-            .replace("..", "__");
-        self.base_dir.join("layers").join(safe_name)
-    }
-
-    fn rootfs_id(&self, manifest: &Manifest) -> String {
-        let mut hasher = Sha256::new();
-        for layer in &manifest.layers {
-            hasher.update(layer.digest.as_bytes());
-        }
-        let hash = format!("{:x}", hasher.finalize());
-        hash[..16].to_string()
+    fn config_entry(&self, digest: &str) -> Result<ConfigEntry> {
+        Ok(serde_json::from_slice(&fs::read(
+            self.config_path(digest)?,
+        )?)?)
     }
 }
 
-fn env_file(rootfs: &Path) -> PathBuf {
+async fn resolve_manifest(client: &RegistryClient, host: &Platform) -> Result<ImageManifest> {
+    let accept = [
+        OCI_MANIFEST,
+        DOCKER_MANIFEST,
+        OCI_INDEX,
+        DOCKER_MANIFEST_LIST,
+    ]
+    .join(", ");
+    let reference = client.reference();
+    let raw = client
+        .fetch_manifest(reference.reference(), &accept)
+        .await?;
+    let index = match manifest::parse(&raw)? {
+        Fetched::Manifest(manifest) => return Ok(manifest),
+        Fetched::Index(index) => index,
+    };
+    let entry = manifest::select_platform(&index, host)
+        .ok_or_else(|| invalid(format!("{} has no {host} image", reference.canonical())))?;
+    validate_digest(&entry.digest)?;
+    if entry.size > MAX_MANIFEST_BYTES {
+        return Err(invalid(format!(
+            "manifest {} is {} bytes",
+            entry.digest, entry.size
+        )));
+    }
+    match manifest::parse(&client.fetch_manifest(&entry.digest, &accept).await?)? {
+        Fetched::Manifest(manifest) => Ok(manifest),
+        Fetched::Index(_) => Err(invalid(format!(
+            "{} is an index inside an index",
+            entry.digest
+        ))),
+    }
+}
+
+fn rootfs_id(layers: &[Descriptor]) -> String {
+    let joined: Vec<&str> = layers.iter().map(|l| l.digest.as_str()).collect();
+    sha256_hex(joined.join("\n").as_bytes())
+}
+
+fn legacy_env_file(rootfs: &Path) -> PathBuf {
     rootfs.with_extension("env.json")
-}
-
-/// `config.Env` of an OCI image config blob.
-fn config_env(config: &[u8]) -> Vec<String> {
-    serde_json::from_slice::<serde_json::Value>(config)
-        .ok()
-        .and_then(|v| v.get("config")?.get("Env")?.as_array().cloned())
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|e| e.as_str().map(String::from))
-        .collect()
 }
 
 #[cfg(test)]
@@ -239,123 +298,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_remembered_reference_resolves_to_its_cached_rootfs() {
+    fn store_root_is_private() {
         let dir = tempfile::tempdir().unwrap();
-        let store = ImageStore::new(dir.path()).unwrap();
-        assert!(store.cached_rootfs("alpine:3.22").is_none());
-        store.remember("alpine:3.22", "0123abcd").unwrap();
-        assert!(
-            store.cached_rootfs("alpine:3.22").is_none(),
-            "rootfs not extracted yet"
-        );
-        std::fs::create_dir_all(dir.path().join("rootfs/0123abcd")).unwrap();
-        assert_eq!(
-            store.cached_rootfs("alpine:3.22").unwrap(),
-            dir.path().join("rootfs/0123abcd")
-        );
-        assert!(store.cached_rootfs("alpine:3.21").is_none());
-        store.remember("evil", "../../etc").unwrap();
-        assert!(store.cached_rootfs("evil").is_none());
+        let base = dir.path().join("images");
+        ImageStore::new(&base).unwrap();
+        let mode = fs::metadata(&base).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[test]
-    fn image_env_comes_from_the_config_blob() {
-        let config = br#"{"config":{"Env":["PATH=/usr/local/bin:/usr/bin","LANG=C.UTF-8"]}}"#;
-        assert_eq!(
-            config_env(config),
-            ["PATH=/usr/local/bin:/usr/bin", "LANG=C.UTF-8"]
-        );
-        assert!(config_env(b"{}").is_empty());
-        assert!(config_env(b"not json").is_empty());
-
-        let dir = tempfile::tempdir().unwrap();
-        let rootfs = dir.path().join("abc123");
-        assert!(ImageStore::image_env(&rootfs).is_empty());
-        std::fs::write(
-            env_file(&rootfs),
-            serde_json::to_vec(&config_env(config)).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(ImageStore::image_env(&rootfs).len(), 2);
-    }
-
-    #[test]
-    fn store_creates_directories() {
+    fn cached_entries_with_hostile_ids_are_ignored() {
         let dir = tempfile::tempdir().unwrap();
         let store = ImageStore::new(dir.path()).unwrap();
-
-        assert!(store.base_dir().join("layers").is_dir());
-        assert!(store.base_dir().join("rootfs").is_dir());
-    }
-
-    #[test]
-    fn layer_cache_path_is_deterministic() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = ImageStore::new(dir.path()).unwrap();
-
-        let path1 = store.layer_cache_path("sha256:abc123");
-        let path2 = store.layer_cache_path("sha256:abc123");
-        assert_eq!(path1, path2);
-
-        let path3 = store.layer_cache_path("sha256:def456");
-        assert_ne!(path1, path3);
-    }
-
-    #[test]
-    fn layer_cache_path_never_escapes_base_dir() {
-        // Defense-in-depth: even a hostile digest that slipped past manifest
-        // validation must not produce a path outside <base>/layers.
-        let dir = tempfile::tempdir().unwrap();
-        let store = ImageStore::new(dir.path()).unwrap();
-        let layers = store.base_dir().join("layers");
-
-        for hostile in [
-            "sha256:../../../../tmp/evil",
-            "sha256:../../etc/shadow",
-            "sha256:/etc/passwd",
-            "sha256:a/b/c",
-        ] {
-            let p = store.layer_cache_path(hostile);
-            assert_eq!(
-                p.parent().unwrap(),
-                layers,
-                "digest {hostile:?} escaped to {p:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn verify_digest_correct() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = ImageStore::new(dir.path()).unwrap();
-
-        let data = b"hello world";
-        let mut hasher = Sha256::new();
-        hasher.update(data);
-        let digest = format!("sha256:{:x}", hasher.finalize());
-
-        assert!(store.verify_digest(data, &digest).is_ok());
-    }
-
-    #[test]
-    fn verify_digest_mismatch() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = ImageStore::new(dir.path()).unwrap();
-
-        let data = b"hello world";
-        let result = store.verify_digest(
-            data,
-            "sha256:0000000000000000000000000000000000000000000000000000000000000000",
-        );
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("Digest mismatch"));
-    }
-
-    #[test]
-    fn get_rootfs_returns_none_when_not_pulled() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = ImageStore::new(dir.path()).unwrap();
-
-        assert!(store.get_rootfs("python:3.12").is_none());
+        let reference = ImageReference::parse("evil").unwrap();
+        store
+            .refs
+            .set(
+                &reference,
+                RefEntry {
+                    config: format!("sha256:{}", "a".repeat(64)),
+                    rootfs: "../../etc".into(),
+                },
+            )
+            .unwrap();
+        assert!(store.cached("evil").unwrap().is_none());
     }
 }

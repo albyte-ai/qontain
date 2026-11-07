@@ -5,7 +5,18 @@ use qontain_sdk::{Broker, BrokerError, DenialKind};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
-type Seen = Arc<Mutex<Vec<(String, Option<String>, Value)>>>;
+/// (path, x-qontain-token, authorization, content-type, raw body)
+type Seen = Arc<
+    Mutex<
+        Vec<(
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Vec<u8>,
+        )>,
+    >,
+>;
 
 fn denial(status: u16, message: &str) -> (u16, Value) {
     (
@@ -26,11 +37,15 @@ async fn fake_broker(replies: Vec<(&'static str, (u16, Value))>) -> (String, See
                 let seen = seen.clone();
                 let body = body.clone();
                 async move {
-                    let auth = headers
-                        .get("authorization")
-                        .map(|v| v.to_str().unwrap().to_string());
-                    let payload = serde_json::from_slice(&payload).unwrap_or(Value::Null);
-                    seen.lock().unwrap().push((path.to_string(), auth, payload));
+                    let header =
+                        |name: &str| headers.get(name).map(|v| v.to_str().unwrap().to_string());
+                    seen.lock().unwrap().push((
+                        path.to_string(),
+                        header("x-qontain-token"),
+                        header("authorization"),
+                        header("content-type"),
+                        payload.to_vec(),
+                    ));
                     (StatusCode::from_u16(status).unwrap(), axum::Json(body))
                 }
             }),
@@ -43,7 +58,7 @@ async fn fake_broker(replies: Vec<(&'static str, (u16, Value))>) -> (String, See
 }
 
 #[tokio::test]
-async fn call_tool_and_send_post_json_with_the_bearer_token() {
+async fn call_tool_and_send_post_json_with_the_broker_token() {
     let (url, seen) = fake_broker(vec![
         ("/tools/web-search", (200, json!({"hits": 3}))),
         ("/channels/findings", (200, json!({"ack": true}))),
@@ -61,12 +76,16 @@ async fn call_tool_and_send_post_json_with_the_bearer_token() {
 
     let seen = seen.lock().unwrap();
     assert_eq!(seen[0].0, "/tools/web-search");
-    assert_eq!(seen[0].1.as_deref(), Some("Bearer secret"));
-    assert_eq!(seen[0].2, json!({"q": "rust"}));
+    assert_eq!(seen[0].1.as_deref(), Some("secret"));
+    assert_eq!(seen[0].2, None, "Authorization stays free for the agent");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&seen[0].4).unwrap(),
+        json!({"q": "rust"})
+    );
 }
 
 #[tokio::test]
-async fn no_token_sends_no_authorization_header() {
+async fn no_token_sends_no_token_header_and_no_args_send_null() {
     let (url, seen) = fake_broker(vec![("/tools/t", (200, Value::Null))]).await;
     assert_eq!(
         Broker::new(&url, Some(String::new()))
@@ -75,7 +94,10 @@ async fn no_token_sends_no_authorization_header() {
             .unwrap(),
         Value::Null
     );
-    assert_eq!(seen.lock().unwrap()[0].1, None);
+    let seen = seen.lock().unwrap();
+    assert_eq!((&seen[0].1, &seen[0].2), (&None, &None));
+    assert_eq!(seen[0].3.as_deref(), Some("application/json"));
+    assert_eq!(seen[0].4, b"null");
 }
 
 #[tokio::test]
@@ -137,6 +159,21 @@ async fn errors_that_are_not_broker_denials_keep_their_status() {
 #[tokio::test]
 async fn unreachable_broker_is_a_transport_error() {
     let err = Broker::new("http://127.0.0.1:1", None)
+        .call_tool("t", &())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, BrokerError::Transport(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn a_broker_that_never_answers_is_a_transport_error() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let _hold = tokio::spawn(async move {
+        let _conn = listener.accept().await;
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    });
+    let err = Broker::with_timeout(&url, None, std::time::Duration::from_millis(200))
         .call_tool("t", &())
         .await
         .unwrap_err();
