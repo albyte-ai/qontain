@@ -1,25 +1,124 @@
 use anyhow::Result;
 use axum::body::Bytes;
-use axum::extract::State;
-use axum::http::StatusCode;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{HeaderMap, StatusCode, header::CONTENT_TYPE};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use serde_json::{Value, json};
 use std::future::Future;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 
-pub type HandlerFn =
-    Arc<dyn Fn(Vec<u8>) -> Pin<Box<dyn Future<Output = Vec<u8>> + Send>> + Send + Sync>;
+pub const HEALTH_PATH: &str = "/health";
+/// Header the broker sets to the sending agent's name on channel messages.
+pub const SOURCE_HEADER: &str = "x-qontain-source-agent";
+/// Larger request bodies are refused with 413.
+pub const MAX_BODY_BYTES: usize = 8 << 20;
+
+/// A handler failure: the status and message the caller receives, as
+/// `{"error": {"type": "agent_error", "message": ...}}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentError {
+    pub status: u16,
+    pub message: String,
+}
+
+impl AgentError {
+    pub fn new(status: u16, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+        }
+    }
+
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(400, message)
+    }
+}
+
+impl std::fmt::Display for AgentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (HTTP {})", self.message, self.status)
+    }
+}
+
+impl std::error::Error for AgentError {}
+
+/// What a handler can return: bytes, text or JSON (`null` and `()` reply
+/// 204), or a `Result` of those with an [`AgentError`].
+pub trait IntoReply {
+    fn into_reply(self) -> Response;
+}
+
+impl IntoReply for Vec<u8> {
+    fn into_reply(self) -> Response {
+        (
+            StatusCode::OK,
+            [(CONTENT_TYPE, "application/octet-stream")],
+            self,
+        )
+            .into_response()
+    }
+}
+
+impl IntoReply for String {
+    fn into_reply(self) -> Response {
+        (
+            StatusCode::OK,
+            [(CONTENT_TYPE, "text/plain; charset=utf-8")],
+            self,
+        )
+            .into_response()
+    }
+}
+
+impl IntoReply for Value {
+    fn into_reply(self) -> Response {
+        match self {
+            Value::Null => StatusCode::NO_CONTENT.into_response(),
+            value => (StatusCode::OK, axum::Json(value)).into_response(),
+        }
+    }
+}
+
+impl IntoReply for () {
+    fn into_reply(self) -> Response {
+        StatusCode::NO_CONTENT.into_response()
+    }
+}
+
+impl IntoReply for AgentError {
+    fn into_reply(self) -> Response {
+        let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let body = json!({"error": {"type": "agent_error", "message": self.message}});
+        (status, axum::Json(body)).into_response()
+    }
+}
+
+impl<T: IntoReply> IntoReply for Result<T, AgentError> {
+    fn into_reply(self) -> Response {
+        match self {
+            Ok(reply) => reply.into_reply(),
+            Err(error) => error.into_reply(),
+        }
+    }
+}
+
+type Route = Arc<
+    dyn Fn(Bytes, Option<String>) -> Pin<Box<dyn Future<Output = Response> + Send>> + Send + Sync,
+>;
 
 pub struct Agent {
     pub name: String,
     pub port: u16,
-    handlers: Vec<(String, HandlerFn)>,
+    routes: Vec<(String, Route)>,
 }
 
 pub struct AgentBuilder {
     name: String,
     port: u16,
-    handlers: Vec<(String, HandlerFn)>,
+    routes: Vec<(String, Route)>,
 }
 
 impl AgentBuilder {
@@ -27,7 +126,7 @@ impl AgentBuilder {
         Self {
             name: name.to_string(),
             port: 8080,
-            handlers: Vec::new(),
+            routes: Vec::new(),
         }
     }
 
@@ -36,13 +135,49 @@ impl AgentBuilder {
         self
     }
 
-    pub fn handler<F, Fut>(mut self, path: &str, f: F) -> Self
+    /// Answer POST `path` with `f(body)`.
+    pub fn handler<F, Fut, R>(mut self, path: &str, f: F) -> Self
     where
         F: Fn(Vec<u8>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Vec<u8>> + Send + 'static,
+        Fut: Future<Output = R> + Send + 'static,
+        R: IntoReply,
     {
-        let handler: HandlerFn = Arc::new(move |input| Box::pin(f(input)));
-        self.handlers.push((path.to_string(), handler));
+        let f = Arc::new(f);
+        let route: Route = Arc::new(move |body, _source| {
+            let f = f.clone();
+            Box::pin(async move { f(body.to_vec()).await.into_reply() })
+        });
+        self.routes.push((path.to_string(), route));
+        self
+    }
+
+    /// Receive messages the broker delivers on wire channel `name`:
+    /// `f(message, source_agent)`. A body that is not JSON is refused with
+    /// 400; an empty one arrives as `null`.
+    pub fn channel<F, Fut, R>(mut self, name: &str, f: F) -> Self
+    where
+        F: Fn(Value, Option<String>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = R> + Send + 'static,
+        R: IntoReply,
+    {
+        let f = Arc::new(f);
+        let route: Route = Arc::new(move |body, source| {
+            let f = f.clone();
+            Box::pin(async move {
+                let message = if body.is_empty() {
+                    Value::Null
+                } else {
+                    match serde_json::from_slice(&body) {
+                        Ok(message) => message,
+                        Err(_) => {
+                            return AgentError::bad_request("message is not JSON").into_reply();
+                        }
+                    }
+                };
+                f(message, source).await.into_reply()
+            })
+        });
+        self.routes.push((format!("/channels/{name}"), route));
         self
     }
 
@@ -50,23 +185,40 @@ impl AgentBuilder {
         Agent {
             name: self.name,
             port: self.port,
-            handlers: self.handlers,
+            routes: self.routes,
         }
     }
 }
 
+/// An agent listening but not yet serving.
+pub struct BoundAgent {
+    listener: tokio::net::TcpListener,
+    router: axum::Router,
+    addr: SocketAddr,
+}
+
+impl BoundAgent {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub async fn serve(self) -> Result<()> {
+        tracing::info!(addr = %self.addr, "Agent listening");
+        axum::serve(self.listener, self.router).await?;
+        Ok(())
+    }
+}
+
 impl Agent {
-    /// Validate handler paths before they reach `axum::Router::route`, which
-    /// PANICS on a path without a leading slash or a duplicate path. Since
-    /// handlers come from user code, we surface these as clean errors rather
-    /// than panicking inside `serve()` after the agent is already built.
+    /// `axum::Router::route` panics on a path without a leading slash or a
+    /// duplicate, so report those as errors first.
     fn validate_routes(&self) -> Result<()> {
         let mut seen = std::collections::HashSet::new();
-        for (path, _) in &self.handlers {
+        for (path, _) in &self.routes {
             if !path.starts_with('/') {
                 anyhow::bail!("Handler path {:?} must start with '/'", path);
             }
-            if path == "/health" {
+            if path == HEALTH_PATH {
                 anyhow::bail!("Handler path '/health' is reserved for the built-in health check");
             }
             if !seen.insert(path.as_str()) {
@@ -76,33 +228,38 @@ impl Agent {
         Ok(())
     }
 
-    pub async fn serve(self) -> Result<()> {
-        tracing::info!(name = %self.name, port = self.port, "Agent starting");
-
-        // Fail cleanly on bad routes instead of letting Router::route panic.
+    /// Listen on `0.0.0.0:{port}` (port 0 picks a free port).
+    pub async fn bind(self) -> Result<BoundAgent> {
         self.validate_routes()?;
-
-        let addr = std::net::SocketAddr::from(([0, 0, 0, 0], self.port));
-
-        let mut router = axum::Router::new().route("/health", get(|| async { "ok" }));
-
-        for (path, handler) in self.handlers {
-            let handler = handler.clone();
+        let mut router = axum::Router::new().route(HEALTH_PATH, get(|| async { "ok" }));
+        for (path, route) in self.routes {
             router = router.route(
                 &path,
-                post(move |State(h): State<HandlerFn>, body: Bytes| async move {
-                    let input = body.to_vec();
-                    let output = h(input).await;
-                    (StatusCode::OK, output)
-                })
-                .with_state(handler),
+                post(
+                    |State(route): State<Route>, headers: HeaderMap, body: Bytes| async move {
+                        let source = headers
+                            .get(SOURCE_HEADER)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        route(body, source).await
+                    },
+                )
+                .with_state(route),
             );
         }
+        let router = router.layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
+        let listener =
+            tokio::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], self.port))).await?;
+        let addr = listener.local_addr()?;
+        tracing::info!(name = %self.name, %addr, "Agent bound");
+        Ok(BoundAgent {
+            listener,
+            router,
+            addr,
+        })
+    }
 
-        let listener = tokio::net::TcpListener::bind(addr).await?;
-        tracing::info!("Listening on {}", addr);
-        axum::serve(listener, router).await?;
-
-        Ok(())
+    pub async fn serve(self) -> Result<()> {
+        self.bind().await?.serve().await
     }
 }
