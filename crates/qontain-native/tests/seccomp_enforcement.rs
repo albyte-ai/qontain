@@ -1,147 +1,21 @@
-//! Dynamic validation: the seccomp filter must actually ENFORCE at runtime,
-//! not merely compile. Round 10 fixed a bug where the filter never built;
-//! this proves that once applied, a denied syscall really is blocked (EPERM)
-//! while an allowed one succeeds.
-//!
-//! The filter is applied in a forked CHILD so it can never kill the test
-//! runner. The child encodes its result in its exit code:
-//!   11 = denied syscall (sysinfo) blocked with EPERM AND allowed one worked
-//!   12 = allowed syscall (getpid) failed unexpectedly
-//!   13 = denied syscall was NOT blocked (filter not enforcing) — the bug
-//!   14 = applying the filter failed
-//!
-//! Seccomp application needs neither root nor cgroups (seccompiler sets
-//! NO_NEW_PRIVS itself), so this runs anywhere Linux does.
+//! The seccomp policies must enforce at runtime, not merely compile. Each
+//! test applies a policy in a forked child (so it can never affect the test
+//! runner) and probes syscalls there; the child's exit code names the first
+//! check that failed, 0 meaning all held. Seccomp needs neither root nor
+//! cgroups (no_new_privs is set first), so these run anywhere Linux does.
 
 #![cfg(target_os = "linux")]
 
-use std::process::exit;
-
-fn child_body() -> ! {
-    // Apply the real container filter.
-    if qontain_native::seccomp::apply_container_seccomp_filter().is_err() {
-        exit(14);
-    }
-
-    // Allowed: getpid() must still work.
-    // SAFETY: getpid is always safe.
-    let pid = unsafe { libc::getpid() };
-    if pid <= 0 {
-        exit(12);
-    }
-
-    // Denied: sysinfo() is NOT in the allowlist, so the filter (configured
-    // with SeccompAction::Errno(EPERM)) must make it fail with EPERM rather
-    // than succeed.
-    let mut info: libc::sysinfo = unsafe { std::mem::zeroed() };
-    // SAFETY: valid out-pointer; the call is either allowed (fills info) or
-    // blocked (returns -1 with errno set).
-    let rc = unsafe { libc::sysinfo(&mut info as *mut libc::sysinfo) };
-    if rc == 0 {
-        // The syscall went through -> filter is NOT enforcing. This is the
-        // exact failure round 10 would have caused (filter never applied).
-        exit(13);
-    }
-    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-    if err == libc::EPERM {
-        exit(11);
-    }
-    // Blocked but with a different errno — treat as not-the-expected-policy.
-    exit(13);
+fn errno() -> i32 {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
-#[test]
-fn filter_blocks_denied_syscall_and_allows_permitted() {
-    // SAFETY: fork in a test; the child only makes the syscalls above and
-    // never returns to harness code.
-    let pid = unsafe { libc::fork() };
-    assert!(pid >= 0, "fork failed");
-
-    if pid == 0 {
-        child_body();
-    }
-
-    let mut status: libc::c_int = 0;
-    let waited = unsafe { libc::waitpid(pid, &mut status as *mut libc::c_int, 0) };
-    assert_eq!(waited, pid, "waitpid failed");
-
-    assert!(
-        libc::WIFEXITED(status),
-        "child did not exit normally (status {status:#x}) — filter may have \
-         killed it instead of returning EPERM"
-    );
-    let code = libc::WEXITSTATUS(status);
-
-    match code {
-        11 => { /* denied syscall blocked with EPERM, allowed one worked */ }
-        13 => panic!("SECCOMP NOT ENFORCING: denied syscall (sysinfo) was allowed"),
-        12 => panic!("allowed syscall (getpid) failed under the filter"),
-        14 => panic!("failed to apply the seccomp filter"),
-        other => panic!("unexpected child exit code {other}"),
-    }
-}
-
-/// Exit codes from the forked VMM-filter probe: 0 = every check held.
-#[test]
-fn vmm_filter_blocks_namespaces_and_mounts_but_keeps_threads_and_files() {
+/// Run `checks` in a forked child after applying a policy; panic with the
+/// failing check's number.
+fn probe(apply: fn() -> anyhow::Result<()>, checks: fn() -> i32) {
     match unsafe { libc::fork() } {
         0 => {
-            let code = (|| {
-                if qontain_native::seccomp::apply_vmm_seccomp_filter().is_err() {
-                    return 10;
-                }
-                let errno = || std::io::Error::last_os_error().raw_os_error();
-                if unsafe { libc::unshare(libc::CLONE_NEWUSER) } == 0
-                    || errno() != Some(libc::EPERM)
-                {
-                    return 11;
-                }
-                let target = c"/tmp";
-                if unsafe {
-                    libc::mount(
-                        c"none".as_ptr(),
-                        target.as_ptr(),
-                        c"tmpfs".as_ptr(),
-                        0,
-                        std::ptr::null(),
-                    )
-                } == 0
-                    || errno() != Some(libc::EPERM)
-                {
-                    return 12;
-                }
-                if unsafe { libc::syscall(libc::SYS_clone3, std::ptr::null::<u8>(), 0) } != -1
-                    || errno() != Some(libc::ENOSYS)
-                {
-                    return 13;
-                }
-                if unsafe {
-                    libc::syscall(
-                        libc::SYS_clone,
-                        (libc::CLONE_NEWNET | libc::SIGCHLD) as libc::c_ulong,
-                        0,
-                        0,
-                        0,
-                        0,
-                    )
-                } != -1
-                    || errno() != Some(libc::EPERM)
-                {
-                    return 14;
-                }
-                // Threads (clone3 -> clone fallback) and plain file I/O still work.
-                if std::thread::spawn(|| 7).join().ok() != Some(7) {
-                    return 15;
-                }
-                let path = std::env::temp_dir().join(format!("vmm-seccomp-{}", std::process::id()));
-                if std::fs::write(&path, b"ok").is_err()
-                    || std::fs::read(&path).ok().as_deref() != Some(b"ok")
-                {
-                    return 16;
-                }
-                let _ = std::fs::remove_file(&path);
-                0
-            })();
+            let code = if apply().is_err() { 100 } else { checks() };
             unsafe { libc::_exit(code) }
         }
         pid if pid > 0 => {
@@ -149,14 +23,339 @@ fn vmm_filter_blocks_namespaces_and_mounts_but_keeps_threads_and_files() {
             unsafe { libc::waitpid(pid, &mut status, 0) };
             assert!(
                 libc::WIFEXITED(status),
-                "probe did not exit normally: {status}"
+                "probe was killed (status {status:#x}) instead of getting an errno"
             );
             assert_eq!(
                 libc::WEXITSTATUS(status),
                 0,
-                "VMM filter check failed (see exit code)"
+                "seccomp check failed (see exit code)"
             );
         }
         _ => panic!("fork failed"),
     }
+}
+
+/// `ret` is -1 with errno `expected`.
+fn fails_with(ret: i64, expected: i32) -> bool {
+    ret == -1 && errno() == expected
+}
+
+fn container() -> anyhow::Result<()> {
+    qontain_native::seccomp::apply_container_seccomp_filter()
+}
+
+fn vmm() -> anyhow::Result<()> {
+    qontain_native::seccomp::apply_vmm_seccomp_filter()
+}
+
+fn raw_clone(flags: libc::c_int) -> i64 {
+    unsafe {
+        libc::syscall(
+            libc::SYS_clone,
+            (flags | libc::SIGCHLD) as libc::c_ulong,
+            0,
+            0,
+            0,
+            0,
+        )
+    }
+}
+
+/// Spawning threads and processes still works: clone3 answers ENOSYS and
+/// libc falls back to clone.
+fn threads_and_processes_work() -> bool {
+    if std::thread::spawn(|| 7).join().ok() != Some(7) {
+        return false;
+    }
+    std::process::Command::new("/bin/true")
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[test]
+fn container_policy_blocks_nested_namespaces() {
+    probe(container, || {
+        for flag in [
+            libc::CLONE_NEWUSER,
+            libc::CLONE_NEWNET,
+            libc::CLONE_NEWNS,
+            libc::CLONE_NEWPID,
+        ] {
+            if !fails_with(raw_clone(flag), libc::EPERM) {
+                return 1;
+            }
+        }
+        if !fails_with(
+            unsafe { libc::unshare(libc::CLONE_NEWUSER) }.into(),
+            libc::EPERM,
+        ) {
+            return 2;
+        }
+        // Flags behind a pointer cannot be checked: ENOSYS so libc falls back.
+        if !fails_with(
+            unsafe { libc::syscall(libc::SYS_clone3, std::ptr::null::<u8>(), 0) },
+            libc::ENOSYS,
+        ) {
+            return 3;
+        }
+        if !threads_and_processes_work() {
+            return 4;
+        }
+        0
+    });
+}
+
+#[test]
+fn container_policy_limits_socket_families() {
+    probe(container, || {
+        let socket =
+            |family, kind, protocol| unsafe { libc::socket(family, kind, protocol) } as i64;
+        // Without the filter most of these succeed unprivileged (netlink
+        // audit and uevent, AF_ALG, AF_VSOCK where loaded).
+        for (family, kind, protocol) in [
+            (
+                libc::AF_PACKET,
+                libc::SOCK_DGRAM,
+                (libc::ETH_P_ALL as u16).to_be() as i32,
+            ),
+            (libc::AF_VSOCK, libc::SOCK_STREAM, 0),
+            (libc::AF_ALG, libc::SOCK_SEQPACKET, 0),
+            (libc::AF_NETLINK, libc::SOCK_RAW, libc::NETLINK_AUDIT),
+            (
+                libc::AF_NETLINK,
+                libc::SOCK_RAW,
+                libc::NETLINK_KOBJECT_UEVENT,
+            ),
+        ] {
+            if !fails_with(socket(family, kind, protocol), libc::EPERM) {
+                return 1;
+            }
+        }
+        // High bits in the int argument must not dodge the check.
+        let packet_high_bits = unsafe {
+            libc::syscall(
+                libc::SYS_socket,
+                (1u64 << 32) | libc::AF_PACKET as u64,
+                libc::SOCK_RAW,
+                0,
+            )
+        };
+        if !fails_with(packet_high_bits, libc::EPERM) {
+            return 2;
+        }
+        // getaddrinfo and getifaddrs need NETLINK_ROUTE.
+        for (family, kind, protocol) in [
+            (libc::AF_INET, libc::SOCK_STREAM, 0),
+            (libc::AF_INET6, libc::SOCK_DGRAM, 0),
+            (libc::AF_UNIX, libc::SOCK_STREAM, 0),
+            (libc::AF_NETLINK, libc::SOCK_RAW, libc::NETLINK_ROUTE),
+        ] {
+            let fd = socket(family, kind, protocol);
+            if fd < 0 {
+                return 3;
+            }
+            unsafe { libc::close(fd as i32) };
+        }
+        let mut pair = [0; 2];
+        if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, pair.as_mut_ptr()) } != 0
+        {
+            return 4;
+        }
+        if !fails_with(
+            unsafe { libc::socketpair(libc::AF_INET, libc::SOCK_STREAM, 0, pair.as_mut_ptr()) }
+                .into(),
+            libc::EPERM,
+        ) {
+            return 5;
+        }
+        0
+    });
+}
+
+#[test]
+fn container_policy_blocks_terminal_injection() {
+    probe(container, || {
+        let byte = b'x';
+        for request in [libc::TIOCSTI, libc::TIOCLINUX, (1 << 32) | libc::TIOCSTI] {
+            let ret = unsafe { libc::syscall(libc::SYS_ioctl, 0, request, &byte as *const u8) };
+            if !fails_with(ret, libc::EPERM) {
+                return 1;
+            }
+        }
+        // Ordinary ioctls still pass the filter (the fd may not be a tty).
+        let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+        let ret = unsafe { libc::ioctl(0, libc::TIOCGWINSZ, &mut size) };
+        if ret != 0 && errno() == libc::EPERM {
+            return 2;
+        }
+        0
+    });
+}
+
+#[test]
+fn container_policy_denies_known_dangers_and_answers_enosys_for_the_unknown() {
+    probe(container, || {
+        let mount = unsafe {
+            libc::mount(
+                c"none".as_ptr(),
+                c"/tmp".as_ptr(),
+                c"tmpfs".as_ptr(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if !fails_with(mount.into(), libc::EPERM) {
+            return 1;
+        }
+        if !fails_with(
+            unsafe { libc::syscall(libc::SYS_bpf, 0, 0, 0) },
+            libc::EPERM,
+        ) {
+            return 2;
+        }
+        if !fails_with(
+            unsafe { libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) },
+            libc::EPERM,
+        ) {
+            return 3;
+        }
+        // Not allowlisted and not known-dangerous: ENOSYS, as if the kernel
+        // lacked it, so libc and runtimes fall back.
+        for unknown in [libc::SYS_openat2, libc::SYS_futex_waitv] {
+            if !fails_with(unsafe { libc::syscall(unknown, 0, 0, 0, 0) }, libc::ENOSYS) {
+                return 4;
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            const X32: i64 = 0x4000_0000;
+            if !fails_with(
+                unsafe { libc::syscall(X32 | libc::SYS_getpid) },
+                libc::EPERM,
+            ) {
+                return 5;
+            }
+        }
+        0
+    });
+}
+
+#[test]
+fn container_policy_allows_what_ordinary_workloads_use() {
+    probe(container, || unsafe {
+        if libc::getpid() <= 0 {
+            return 1;
+        }
+        let mut info: libc::sysinfo = std::mem::zeroed();
+        if libc::sysinfo(&mut info) != 0 {
+            return 2;
+        }
+        let efd = libc::eventfd(0, libc::EFD_CLOEXEC);
+        if efd < 0 {
+            return 3;
+        }
+        libc::close(efd);
+        let tfd = libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_CLOEXEC);
+        if tfd < 0 {
+            return 4;
+        }
+        libc::close(tfd);
+        let ifd = libc::inotify_init1(libc::IN_CLOEXEC);
+        if ifd < 0 {
+            return 5;
+        }
+        libc::close(ifd);
+        libc::umask(0o022);
+        if libc::getpgrp() <= 0
+            || libc::getpriority(libc::PRIO_PROCESS, 0) == -1 && errno() == libc::EPERM
+        {
+            return 6;
+        }
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0
+            || libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) != 0
+        {
+            return 7;
+        }
+        if libc::prctl(libc::PR_SET_NAME, c"probe".as_ptr()) != 0 {
+            return 8;
+        }
+        let path = std::env::temp_dir().join(format!("seccomp-probe-{}", libc::getpid()));
+        if std::fs::write(&path, b"ok").is_err()
+            || std::fs::read(&path).ok().as_deref() != Some(b"ok")
+        {
+            return 9;
+        }
+        let _ = std::fs::remove_file(&path);
+        if !threads_and_processes_work() {
+            return 10;
+        }
+        0
+    });
+}
+
+#[test]
+fn vmm_policy_blocks_namespaces_mounts_and_exec_but_keeps_threads_and_files() {
+    probe(vmm, || {
+        if !fails_with(
+            unsafe { libc::unshare(libc::CLONE_NEWUSER) }.into(),
+            libc::EPERM,
+        ) {
+            return 1;
+        }
+        let mount = unsafe {
+            libc::mount(
+                c"none".as_ptr(),
+                c"/tmp".as_ptr(),
+                c"tmpfs".as_ptr(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if !fails_with(mount.into(), libc::EPERM) {
+            return 2;
+        }
+        if !fails_with(
+            unsafe { libc::syscall(libc::SYS_clone3, std::ptr::null::<u8>(), 0) },
+            libc::ENOSYS,
+        ) {
+            return 3;
+        }
+        if !fails_with(raw_clone(libc::CLONE_NEWNET), libc::EPERM) {
+            return 4;
+        }
+        let argv = [c"/bin/true".as_ptr(), std::ptr::null()];
+        let envp = [std::ptr::null()];
+        if !fails_with(
+            unsafe { libc::execve(argv[0], argv.as_ptr(), envp.as_ptr()) }.into(),
+            libc::EPERM,
+        ) {
+            return 5;
+        }
+        if !fails_with(unsafe { libc::setuid(0) }.into(), libc::EPERM) {
+            return 6;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            const X32: i64 = 0x4000_0000;
+            if !fails_with(
+                unsafe { libc::syscall(X32 | libc::SYS_mount, 0, 0, 0, 0, 0) },
+                libc::EPERM,
+            ) {
+                return 7;
+            }
+        }
+        if std::thread::spawn(|| 7).join().ok() != Some(7) {
+            return 8;
+        }
+        let path = std::env::temp_dir().join(format!("vmm-seccomp-{}", std::process::id()));
+        if std::fs::write(&path, b"ok").is_err()
+            || std::fs::read(&path).ok().as_deref() != Some(b"ok")
+        {
+            return 9;
+        }
+        let _ = std::fs::remove_file(&path);
+        0
+    });
 }
