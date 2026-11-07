@@ -34,8 +34,8 @@ pub(crate) async fn start(
         _ => anyhow::bail!("not a microVM spec"),
     };
     let image_store = qontain_oci::ImageStore::new(&paths.images())?;
-    let image = image_store.pull(&spec.runtime.base).await?;
-    let image_env = qontain_oci::ImageStore::image_env(&image);
+    let pulled = crate::runtime::image::pull_base(&image_store, &spec.runtime.base).await?;
+    let (image, image_env) = (pulled.rootfs, pulled.env);
 
     let run_dir = paths.run_dir(&config.name);
     let root = BlockingDrop::new({
@@ -157,15 +157,16 @@ pub(crate) async fn start(
     Ok((state, sandbox))
 }
 
-/// Write the guest helper into the agent's own root, never the cache.
+/// Write the guest helper into the agent's own root, never the cache,
+/// without following the image's symlinks out of it.
 fn install_guest_helper(root: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let helper = root.join(microvm::GUEST_HELPER_PATH.trim_start_matches('/'));
-    std::fs::create_dir_all(helper.parent().expect("helper path has a parent"))?;
-    std::fs::copy(microvm::guest_helper()?, &helper)
-        .with_context(|| format!("cannot install {}", helper.display()))?;
-    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755))?;
-    Ok(())
+    qontain_oci::Rootfs::open(root)?
+        .write_file_beneath(
+            microvm::GUEST_HELPER_PATH,
+            &mut std::fs::File::open(microvm::guest_helper()?)?,
+            0o755,
+        )
+        .with_context(|| format!("cannot install the guest helper in {}", root.display()))
 }
 
 /// Unlinks the broker socket once its listener is gone.

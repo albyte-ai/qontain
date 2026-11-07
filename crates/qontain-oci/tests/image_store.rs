@@ -53,9 +53,6 @@ async fn pulls_extracts_and_reuses_the_cache() {
         layer_gets,
         "nothing downloaded twice"
     );
-
-    let legacy = store.pull(&image).await.unwrap();
-    assert_eq!(ImageStore::image_env(&legacy), pulled.env);
 }
 
 #[tokio::test]

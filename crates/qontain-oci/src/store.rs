@@ -116,29 +116,6 @@ impl ImageStore {
         }
     }
 
-    /// The rootfs of [`pull_image`](Self::pull_image), recording its env
-    /// for [`image_env`](Self::image_env). That record is per rootfs, so
-    /// images sharing layers share it; prefer `pull_image`.
-    pub async fn pull(&self, image: &str) -> Result<PathBuf> {
-        let pulled = self.pull_image(image).await?;
-        if let PullOutcome::CachedFallback { reason } = &pulled.outcome {
-            tracing::warn!(%image, %reason, "Registry unavailable; using the cached image");
-        }
-        write_atomic(
-            &legacy_env_file(&pulled.rootfs),
-            &serde_json::to_vec(&pulled.env)?,
-        )?;
-        Ok(pulled.rootfs)
-    }
-
-    /// The env recorded by [`pull`](Self::pull) for `rootfs`.
-    pub fn image_env(rootfs: &Path) -> Vec<String> {
-        fs::read(legacy_env_file(rootfs))
-            .ok()
-            .and_then(|raw| serde_json::from_slice(&raw).ok())
-            .unwrap_or_default()
-    }
-
     /// What `image` last resolved to, if its rootfs is still here.
     pub fn cached(&self, image: &str) -> Result<Option<PulledImage>> {
         Ok(self.cached_for(&ImageReference::parse(image)?))
@@ -287,10 +264,6 @@ async fn resolve_manifest(client: &RegistryClient, host: &Platform) -> Result<Im
 fn rootfs_id(layers: &[Descriptor]) -> String {
     let joined: Vec<&str> = layers.iter().map(|l| l.digest.as_str()).collect();
     sha256_hex(joined.join("\n").as_bytes())
-}
-
-fn legacy_env_file(rootfs: &Path) -> PathBuf {
-    rootfs.with_extension("env.json")
 }
 
 #[cfg(test)]
