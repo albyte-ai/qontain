@@ -1,0 +1,178 @@
+//! LLM provider response shapes and prices.
+//!
+//! A [`Provider`] reads token counts out of the `usage` object its API
+//! returns. Prices are looked up by model id across every provider; unknown
+//! models are charged the highest known rate so a budget is never
+//! under-counted.
+
+pub mod anthropic;
+pub mod openai;
+
+use serde_json::Value;
+
+/// Dollars per million tokens for one model id or alias.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModelPrice {
+    pub model: &'static str,
+    pub input: f64,
+    pub output: f64,
+    /// Higher rates once a prompt exceeds this many input tokens.
+    pub long_context: Option<LongContextPrice>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LongContextPrice {
+    pub above_input_tokens: u64,
+    pub input: f64,
+    pub output: f64,
+}
+
+impl ModelPrice {
+    pub const fn flat(model: &'static str, input: f64, output: f64) -> Self {
+        Self {
+            model,
+            input,
+            output,
+            long_context: None,
+        }
+    }
+
+    fn rates(&self, input_tokens: u64) -> (f64, f64) {
+        match self.long_context {
+            Some(long) if input_tokens > long.above_input_tokens => (long.input, long.output),
+            _ => (self.input, self.output),
+        }
+    }
+}
+
+/// Tokens reported in one response.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenCounts {
+    pub input: u64,
+    pub output: u64,
+    /// Input tokens written to the prompt cache (billed above base input).
+    pub cache_creation: u64,
+    /// The part of `cache_creation` written with the one-hour TTL.
+    pub cache_creation_1h: u64,
+    /// Input tokens read from the prompt cache (billed below base input).
+    pub cache_read: u64,
+}
+
+impl TokenCounts {
+    /// Every input token billed, cached or not.
+    pub fn prompt_tokens(&self) -> u64 {
+        self.input
+            .saturating_add(self.cache_creation)
+            .saturating_add(self.cache_read)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.prompt_tokens() == 0 && self.output == 0
+    }
+
+    /// Field-wise maximum. Streamed usage is cumulative, so the largest value
+    /// seen for each field is the final one, even if an event is seen twice.
+    pub fn max(self, other: TokenCounts) -> TokenCounts {
+        TokenCounts {
+            input: self.input.max(other.input),
+            output: self.output.max(other.output),
+            cache_creation: self.cache_creation.max(other.cache_creation),
+            cache_creation_1h: self.cache_creation_1h.max(other.cache_creation_1h),
+            cache_read: self.cache_read.max(other.cache_read),
+        }
+    }
+}
+
+pub trait Provider: Sync {
+    /// Token counts from a `usage` object, if it has this provider's shape.
+    fn counts(&self, usage: &Value) -> Option<TokenCounts>;
+    fn prices(&self) -> &'static [ModelPrice];
+}
+
+pub static PROVIDERS: [&dyn Provider; 2] = [&anthropic::Anthropic, &openai::OpenAi];
+
+/// Prompt-cache writes cost 1.25x base input (2x for the one-hour TTL);
+/// cache reads are charged at 0.1x, the highest read rate of any model.
+const CACHE_WRITE: f64 = 1.25;
+const CACHE_WRITE_1H_EXTRA: f64 = 0.75;
+const CACHE_READ: f64 = 0.1;
+
+/// Token counts from a `usage` object of any known provider.
+pub fn counts(usage: &Value) -> Option<TokenCounts> {
+    PROVIDERS.iter().find_map(|p| p.counts(usage))
+}
+
+pub fn known_prices() -> impl Iterator<Item = &'static ModelPrice> {
+    PROVIDERS.iter().flat_map(|p| p.prices().iter())
+}
+
+/// Highest input and output rates of any known model.
+pub fn fallback_price() -> (f64, f64) {
+    known_prices().fold((0.0, 0.0), |(i, o), p| {
+        let long = p.long_context.map_or((0.0, 0.0), |l| (l.input, l.output));
+        (i.max(p.input).max(long.0), o.max(p.output).max(long.1))
+    })
+}
+
+/// $/1M (input, output) for a model, at a prompt of `input_tokens`.
+pub fn price_for(model: Option<&str>, input_tokens: u64) -> (f64, f64) {
+    model
+        .map(normalize_model)
+        .and_then(|id| known_prices().find(|p| p.model == id))
+        .map_or_else(fallback_price, |p| p.rates(input_tokens))
+}
+
+/// Dollar cost of `counts` on `model`.
+pub fn cost(counts: &TokenCounts, model: Option<&str>) -> f64 {
+    let (input, output) = price_for(model, counts.prompt_tokens());
+    let per_token = |n: u64, rate: f64| n as f64 * rate / 1_000_000.0;
+    per_token(counts.input, input)
+        + per_token(counts.cache_creation, input * CACHE_WRITE)
+        + per_token(counts.cache_creation_1h, input * CACHE_WRITE_1H_EXTRA)
+        + per_token(counts.cache_read, input * CACHE_READ)
+        + per_token(counts.output, output)
+}
+
+/// The price-table id for a model as an API reports it: lowercase, without
+/// a platform prefix (`anthropic.`, `openai/`), a Bedrock version (`-v1:0`),
+/// a Vertex `@` version, a `-latest` alias suffix or a snapshot date.
+pub fn normalize_model(model: &str) -> String {
+    let mut id = model.trim().to_ascii_lowercase();
+    if let Some((_, rest)) = id.rsplit_once('/') {
+        id = rest.to_string();
+    }
+    if let Some(rest) = id.strip_prefix("anthropic.") {
+        id = rest.to_string();
+    }
+    if let Some((name, _)) = id.split_once('@') {
+        id = name.to_string();
+    }
+    if let Some((name, version)) = id.rsplit_once("-v")
+        && !version.is_empty()
+        && version.bytes().all(|b| b.is_ascii_digit() || b == b':')
+    {
+        id = name.to_string();
+    }
+    if let Some(name) = id.strip_suffix("-latest") {
+        id = name.to_string();
+    }
+    let is_digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
+    if let Some((name, date)) = id.rsplit_once('-')
+        && is_digits(date, 8)
+    {
+        id = name.to_string();
+    }
+    let parts: Vec<&str> = id.rsplitn(4, '-').collect();
+    if let [day, month, year, name] = parts[..]
+        && is_digits(year, 4)
+        && is_digits(month, 2)
+        && is_digits(day, 2)
+    {
+        id = name.to_string();
+    }
+    id
+}
+
+pub(crate) fn u64_field(obj: &Value, key: &str) -> Option<u64> {
+    obj.get(key).and_then(Value::as_u64)
+}
