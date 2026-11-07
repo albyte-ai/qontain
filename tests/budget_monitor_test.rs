@@ -1,4 +1,4 @@
-use qontain::runtime::budget_monitor::BudgetMonitor;
+use qontain::runtime::budget_monitor::{BudgetMonitor, MonitoredAgent};
 use qontain::spec::{Budget, BudgetAction};
 use qontain::state::{AgentState, StateStore};
 use std::time::Duration;
@@ -28,8 +28,18 @@ fn register(store: &StateStore, id: &str, pid: u32) {
             isolation: "native".into(),
             cgroup_path: None,
             container_ip: None,
+            ..Default::default()
         })
         .unwrap();
+}
+
+fn agent(id: &str, name: &str, budget: Budget, started_at: u64) -> MonitoredAgent {
+    MonitoredAgent {
+        id: id.into(),
+        name: name.into(),
+        budget,
+        started_at,
+    }
 }
 
 fn duration_budget(action: BudgetAction) -> Budget {
@@ -61,9 +71,9 @@ async fn monitor_kills_agent_on_duration_exceeded() {
     // Budget already exceeded (started 100s ago, limit 1s) -> kill on first tick.
     // Agent is removed from state, so the monitor sees no alive agents and returns.
     monitor
-        .run(vec![(
-            "over-budget".into(),
-            "over-budget-agent".into(),
+        .run(vec![agent(
+            "over-budget",
+            "over-budget-agent",
             duration_budget(BudgetAction::Stop),
             past_start(),
         )])
@@ -94,9 +104,9 @@ async fn monitor_pauses_agent_when_action_is_pause() {
     // timeout here proves the spin-forever bug is gone.
     let run = tokio::time::timeout(
         Duration::from_secs(5),
-        monitor.run(vec![(
-            "pausey".into(),
-            "pausey-agent".into(),
+        monitor.run(vec![agent(
+            "pausey",
+            "pausey-agent",
             duration_budget(BudgetAction::Pause),
             past_start(),
         )]),
@@ -133,9 +143,9 @@ async fn monitor_skips_pid_zero_agents_without_signaling() {
     let monitor = BudgetMonitor::with_interval(store, Duration::from_millis(50));
     let run = tokio::time::timeout(
         Duration::from_secs(3),
-        monitor.run(vec![(
-            "dockerish".into(),
-            "dockerish-agent".into(),
+        monitor.run(vec![agent(
+            "dockerish",
+            "dockerish-agent",
             duration_budget(BudgetAction::Stop),
             past_start(),
         )]),
@@ -155,9 +165,9 @@ async fn monitor_exits_when_no_agents_alive() {
     // Must return promptly instead of looping forever
     let result = tokio::time::timeout(
         Duration::from_secs(2),
-        monitor.run(vec![(
-            "ghost".into(),
-            "ghost-agent".into(),
+        monitor.run(vec![agent(
+            "ghost",
+            "ghost-agent",
             duration_budget(BudgetAction::Stop),
             past_start(),
         )]),
@@ -188,12 +198,7 @@ async fn monitor_leaves_agent_alone_when_under_budget() {
     let monitor = BudgetMonitor::with_interval(store, Duration::from_millis(50));
     let handle = tokio::spawn(async move {
         monitor
-            .run(vec![(
-                "healthy".into(),
-                "healthy-agent".into(),
-                generous,
-                now,
-            )])
+            .run(vec![agent("healthy", "healthy-agent", generous, now)])
             .await;
     });
 
@@ -234,9 +239,9 @@ async fn monitor_enforces_token_budget_from_usage_store() {
 
     let monitor = BudgetMonitor::with_usage(store, usage, Duration::from_millis(100));
     monitor
-        .run(vec![(
-            "tok1".into(),
-            "tok1-agent".into(),
+        .run(vec![agent(
+            "tok1",
+            "tok1-agent",
             budget,
             // started just now, so duration can't be what trips it
             std::time::SystemTime::now()

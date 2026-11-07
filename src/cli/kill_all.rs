@@ -138,6 +138,7 @@ mod tests {
                 isolation: "docker".into(),
                 cgroup_path: None,
                 container_ip: None,
+                ..Default::default()
             })
             .unwrap();
 

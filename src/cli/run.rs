@@ -1,7 +1,9 @@
 use clap::Args;
 use qontain::network::broker::AgentPolicy;
-use qontain::runtime::container::{BrokerHandle, Runtime, StartConfig};
+use qontain::runtime::broker_session::{self, BrokerSession};
+use qontain::runtime::budget_monitor::MonitoredAgent;
 use qontain::runtime::orchestrator::Orchestrator;
+use qontain::runtime::{Runtime, StartConfig};
 use qontain::spec::{AgentSpec, Budget};
 
 #[derive(Args)]
@@ -63,15 +65,15 @@ pub async fn execute(args: RunArgs, runtime: &dyn Runtime) -> anyhow::Result<()>
     println!("  Ports: {:?}", args.port);
 
     let budget = effective_budget(&spec, &args);
-    let mock = std::env::var("QONTAIN_MOCK_RUNTIME").is_ok_and(|v| v == "1");
-    let broker = if mock {
+    let mock = qontain::runtime::testing::mock_mode();
+    let session = if mock {
         None
     } else {
         // Budgets are per run, as in compose.
         qontain::state::usage::UsageStore::new()?.reset(&instance_name)?;
-        let (broker, port) = Orchestrator::start_run_broker().await?;
-        Orchestrator::prepare_agent_broker(&broker, &instance_name, &spec).await?;
-        Some((broker, port))
+        let session = BrokerSession::start_for_run().await?;
+        session.expect_agent();
+        Some(session)
     };
 
     let config = StartConfig {
@@ -79,17 +81,23 @@ pub async fn execute(args: RunArgs, runtime: &dyn Runtime) -> anyhow::Result<()>
         ports: args.port.clone(),
         env: args.env.clone(),
         network: args.network.clone(),
-        detach: args.detach,
-        broker_port: broker.as_ref().map(|(_, port)| *port),
-        broker: broker.as_ref().map(|(b, _)| BrokerHandle(b.clone())),
+        broker: session.as_ref().map(BrokerSession::handle),
     };
 
-    let container_id = runtime.start_agent(&spec, &config).await?;
+    let container_id = match runtime.start_agent(&spec, &config).await {
+        Ok(id) => id,
+        Err(e) => {
+            if let Some(session) = &session {
+                session.broker().registration_done();
+            }
+            return Err(e);
+        }
+    };
 
-    if let Some((broker, _)) = &broker {
+    if let Some(session) = &session {
         let state = qontain::state::StateStore::new()?;
-        Orchestrator::register_agent_policy(
-            broker,
+        broker_session::register_agent_policy(
+            session.broker(),
             state.get_agent(&container_id)?,
             AgentPolicy {
                 agent_name: instance_name.clone(),
@@ -101,17 +109,18 @@ pub async fn execute(args: RunArgs, runtime: &dyn Runtime) -> anyhow::Result<()>
         )
         .await;
         if let Some(budget) = budget {
-            Orchestrator::spawn_budget_monitor(vec![(
-                container_id.clone(),
-                instance_name.clone(),
+            Orchestrator::spawn_budget_monitor(vec![MonitoredAgent {
+                id: container_id.clone(),
+                name: instance_name.clone(),
                 budget,
-                Orchestrator::now_secs(),
-            )])?;
+                started_at: qontain::runtime::now_secs(),
+            }])
+            .await?;
         }
     }
 
     let short_id = &container_id[..container_id.len().min(12)];
-    if config.detach {
+    if args.detach {
         println!("Agent started in background: {}", short_id);
     } else {
         println!("Agent running: {}", short_id);
