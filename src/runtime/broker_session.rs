@@ -1,7 +1,7 @@
 //! The egress broker for one run: started, bound where agents reach it,
 //! and shut down with the session.
 
-use crate::network::broker::{AgentPolicy, EgressBroker, ReplayCache, Wire};
+use crate::network::broker::{AgentPolicy, EgressBroker, RegistrationGuard, ReplayCache, Wire};
 use crate::runtime::{AbortOnDrop, BrokerHandle};
 use crate::spec::ComposeSpec;
 use crate::state::usage::UsageStore;
@@ -101,17 +101,17 @@ impl BrokerSession {
     }
 
     /// Tell the broker an agent's policy is coming, so its first requests
-    /// wait for `register_agent_policy` instead of being refused. Call
-    /// right before starting the agent, and `registration_done` if the
-    /// start fails.
-    pub fn expect_agent(&self) {
-        self.broker.expect_registration();
+    /// wait for `register_agent_policy` instead of being refused. Take it
+    /// right before starting the agent and drop it once the policy is
+    /// registered; dropping it early (a failed start) ends the wait.
+    pub fn expect_agent(&self) -> RegistrationGuard {
+        self.broker.expect_registration()
     }
 }
 
 /// Register an agent's egress policy, keyed by its sandbox address so the
-/// broker can attribute every request to it, and end the wait
-/// `expect_agent` began.
+/// broker can attribute every request to it. The wait `expect_agent` began
+/// ends when its guard is dropped, after this.
 pub async fn register_agent_policy(
     broker: &EgressBroker,
     agent_state: Option<crate::state::AgentState>,
@@ -121,7 +121,6 @@ pub async fn register_agent_policy(
         policy.source_ips = vec![ip];
         broker.register(policy).await;
     }
-    broker.registration_done();
 }
 
 /// The compose wires as broker routes. A wire goes to the first port its

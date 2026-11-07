@@ -357,9 +357,11 @@ async fn agent_policies_register_by_sandbox_address_and_end_the_wait() {
     let client = reqwest::Client::new();
     let url = format!("http://{addr}/egress/example.com/x");
 
-    // No address known: nothing is registered, and the wait still ends.
-    broker.expect_registration();
+    // No address known: nothing is registered, and the wait still ends
+    // with the guard.
+    let guard = broker.expect_registration();
     broker_session::register_agent_policy(&broker, Some(state(None)), policy()).await;
+    drop(guard);
     let started = std::time::Instant::now();
     let body = client
         .post(&url)
@@ -372,8 +374,9 @@ async fn agent_policies_register_by_sandbox_address_and_end_the_wait() {
     assert!(body.contains("unknown source"), "{body}");
     assert!(started.elapsed() < std::time::Duration::from_secs(1));
 
-    broker.expect_registration();
+    let guard = broker.expect_registration();
     broker_session::register_agent_policy(&broker, Some(state(Some("127.0.0.1"))), policy()).await;
+    drop(guard);
     let body = client
         .post(&url)
         .send()

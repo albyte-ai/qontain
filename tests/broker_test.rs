@@ -565,10 +565,8 @@ async fn requests_during_registration_wait_for_the_agent_policy() {
     assert_eq!(resp.status(), 403);
     assert!(resp.text().await.unwrap().contains("allowlist"));
 
-    // Ending a registration more often than one was announced never
-    // underflows into a wait: an unknown source is again refused at once.
-    broker.registration_done();
-    broker.registration_done();
+    // With the guard gone nothing is pending: an unknown source is again
+    // refused at once.
     broker.unregister("late").await;
     let started = std::time::Instant::now();
     let resp = client

@@ -89,9 +89,9 @@ pub async fn execute(args: RunArgs) -> anyhow::Result<()> {
         broker: session.as_ref().map(BrokerSession::handle),
     };
 
-    if let Some(session) = &session {
-        session.expect_agent();
-    }
+    // Held until the policy is registered; a failed start drops it and ends
+    // the broker's wait for this agent.
+    let registration = session.as_ref().map(BrokerSession::expect_agent);
     let started = tokio::select! {
         started = runtime.start_agent(spec, &config) => started,
         signal = signals.recv() => {
@@ -100,15 +100,7 @@ pub async fn execute(args: RunArgs) -> anyhow::Result<()> {
             Err(anyhow::anyhow!("{signal} received during startup"))
         }
     };
-    let container_id = match started {
-        Ok(id) => id,
-        Err(e) => {
-            if let Some(session) = &session {
-                session.broker().registration_done();
-            }
-            return Err(e);
-        }
-    };
+    let container_id = started?;
 
     if let Some(session) = &session {
         let state = qontain::state::StateStore::new()?;
@@ -124,15 +116,16 @@ pub async fn execute(args: RunArgs) -> anyhow::Result<()> {
             },
         )
         .await;
-        if let Some(budget) = spec.budget.clone() {
-            Orchestrator::spawn_budget_monitor(vec![MonitoredAgent {
-                id: container_id.clone(),
-                name: instance_name.to_string(),
-                budget,
-                started_at: qontain::runtime::now_secs(),
-            }])
-            .await?;
-        }
+    }
+    drop(registration);
+    if let (Some(_), Some(budget)) = (&session, spec.budget.clone()) {
+        Orchestrator::spawn_budget_monitor(vec![MonitoredAgent {
+            id: container_id.clone(),
+            name: instance_name.to_string(),
+            budget,
+            started_at: qontain::runtime::now_secs(),
+        }])
+        .await?;
     }
 
     let short_id = &container_id[..container_id.len().min(12)];
