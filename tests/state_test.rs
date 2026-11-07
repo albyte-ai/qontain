@@ -1,14 +1,28 @@
 use qontain::state::{AgentState, StateStore};
 
-fn test_store() -> StateStore {
+fn test_store() -> (StateStore, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.into_path().join("state.json");
-    StateStore::with_path(path).unwrap()
+    let store = StateStore::with_path(dir.path().join("state.json")).unwrap();
+    (store, dir)
+}
+
+fn agent(id: &str, pid: u32) -> AgentState {
+    AgentState {
+        id: id.into(),
+        name: format!("name-{id}"),
+        image: "img".into(),
+        pid,
+        ports: vec![],
+        started_at: "now".into(),
+        isolation: "native".into(),
+        cgroup_path: None,
+        container_ip: None,
+    }
 }
 
 #[test]
 fn state_store_register_and_list() {
-    let store = test_store();
+    let (store, _dir) = test_store();
     let pid = dead_pid();
 
     let agent = AgentState {
@@ -33,7 +47,7 @@ fn state_store_register_and_list() {
 
 #[test]
 fn state_store_get_by_id() {
-    let store = test_store();
+    let (store, _dir) = test_store();
 
     store
         .register_agent(AgentState {
@@ -59,7 +73,7 @@ fn state_store_get_by_id() {
 
 #[test]
 fn state_store_get_by_name() {
-    let store = test_store();
+    let (store, _dir) = test_store();
 
     store
         .register_agent(AgentState {
@@ -82,7 +96,7 @@ fn state_store_get_by_name() {
 
 #[test]
 fn state_store_remove() {
-    let store = test_store();
+    let (store, _dir) = test_store();
 
     store
         .register_agent(AgentState {
@@ -105,27 +119,27 @@ fn state_store_remove() {
 
 #[test]
 fn state_store_is_agent_alive_nonexistent_pid() {
-    let store = test_store();
+    let (store, _dir) = test_store();
     assert!(!store.is_agent_alive(99999999));
 }
 
 #[test]
 fn state_store_is_agent_alive_self() {
-    let store = test_store();
+    let (store, _dir) = test_store();
     let my_pid = std::process::id();
     assert!(store.is_agent_alive(my_pid));
 }
 
 #[test]
 fn state_store_empty_on_fresh_start() {
-    let store = test_store();
+    let (store, _dir) = test_store();
     let agents = store.list_agents().unwrap();
     assert!(agents.is_empty());
 }
 
 #[test]
 fn state_store_multiple_agents() {
-    let store = test_store();
+    let (store, _dir) = test_store();
 
     for i in 0..5 {
         store
@@ -149,7 +163,7 @@ fn state_store_multiple_agents() {
 
 #[test]
 fn state_store_cleanup_removes_dead_pids() {
-    let store = test_store();
+    let (store, _dir) = test_store();
 
     store
         .register_agent(AgentState {
@@ -193,4 +207,63 @@ fn dead_pid() -> u32 {
     let pid = child.id();
     child.wait().unwrap();
     pid
+}
+
+#[test]
+fn concurrent_registrations_and_removals_are_never_lost() {
+    let (_, dir) = test_store();
+    let path = dir.path().join("state.json");
+    let handles: Vec<_> = (0..8)
+        .map(|t| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                // Separate stores, as separate qontain processes would have.
+                let store = StateStore::with_path(path).unwrap();
+                for i in 0..5 {
+                    store.register_agent(agent(&format!("{t}-{i}"), 0)).unwrap();
+                }
+                store.remove_agent(&format!("{t}-0")).unwrap();
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    let agents = StateStore::with_path(path).unwrap().list_agents().unwrap();
+    assert_eq!(agents.len(), 8 * 4);
+}
+
+#[test]
+fn cleanup_running_alongside_registration_keeps_new_agents() {
+    let (_, dir) = test_store();
+    let path = dir.path().join("state.json");
+    let cleaner = {
+        let path = path.clone();
+        std::thread::spawn(move || {
+            let store = StateStore::with_path(path).unwrap();
+            for _ in 0..20 {
+                store.cleanup_dead_agents().unwrap();
+            }
+        })
+    };
+    let store = StateStore::with_path(path).unwrap();
+    for i in 0..20 {
+        store
+            .register_agent(agent(&i.to_string(), std::process::id()))
+            .unwrap();
+    }
+    cleaner.join().unwrap();
+    assert_eq!(store.list_agents().unwrap().len(), 20);
+}
+
+#[test]
+fn a_corrupt_state_file_fails_once_and_is_kept_for_inspection() {
+    let (store, dir) = test_store();
+    std::fs::write(dir.path().join("state.json"), "{ broken").unwrap();
+    let err = store.list_agents().unwrap_err().to_string();
+    assert!(err.contains("Corrupt"), "{err}");
+    assert!(dir.path().join("state.json.corrupt").exists());
+    assert!(store.list_agents().unwrap().is_empty());
+    store.register_agent(agent("fresh", 0)).unwrap();
+    assert_eq!(store.list_agents().unwrap().len(), 1);
 }
