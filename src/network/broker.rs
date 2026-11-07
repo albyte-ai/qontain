@@ -100,10 +100,45 @@ fn estimate_request_cost(body: &[u8]) -> (u64, f64) {
 }
 
 impl AgentPolicy {
+    /// `host` must already be normalised by [`egress_host`].
     fn allows(&self, host: &str) -> bool {
         self.allowed_hosts
             .iter()
-            .any(|allowed| allowed == host || host.ends_with(&format!(".{}", allowed)))
+            .filter_map(|allowed| egress_host(allowed))
+            .any(|allowed| host == allowed || host.ends_with(&format!(".{allowed}")))
+    }
+}
+
+/// The `host[:port]` of an egress request, lowercased and without a trailing
+/// dot, or None if it is anything but DNS-name or IPv4 characters. The value
+/// arrives percent-decoded from the URL path, so without this an encoded
+/// `/`, `#`, `?` or `\` could carry a different host past the allowlist.
+pub fn egress_host(raw: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    let (name, port) = match lower.rsplit_once(':') {
+        Some((name, port)) => (name, Some(port)),
+        None => (lower.as_str(), None),
+    };
+    let name = name.strip_suffix('.').unwrap_or(name);
+    let labels_ok = !name.is_empty()
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    if !labels_ok || name.len() > 253 {
+        return None;
+    }
+    match port {
+        None => Some(name.to_string()),
+        Some(port) => {
+            let port: u16 = port.parse().ok().filter(|p| *p > 0)?;
+            Some(format!("{name}:{port}"))
+        }
     }
 }
 
@@ -129,6 +164,9 @@ pub struct EgressBroker {
     /// require `Authorization: Bearer <token>`; health/metrics stay open.
     /// None = auth disabled (single-tenant / trusted-network default).
     auth_token: Option<Arc<String>>,
+    /// Operator credential for changing the circuit breaker. Never given to
+    /// agents; without it the breaker cannot be changed over HTTP.
+    control_token: Option<Arc<String>>,
     /// Opt-in: also require the bearer token on `/metrics`. Off by default so
     /// Prometheus scraping works unchanged; turn on when the fleet's spend /
     /// token totals shouldn't be readable by anything that reaches the port.
@@ -190,6 +228,9 @@ struct BrokerState {
     replay: Arc<RwLock<Option<ReplayCache>>>,
     metrics: Arc<crate::network::metrics::BrokerMetrics>,
     auth_token: Option<Arc<String>>,
+    /// Operator credential for changing the circuit breaker. Never given to
+    /// agents; without it the breaker cannot be changed over HTTP.
+    control_token: Option<Arc<String>>,
     metrics_auth: bool,
     tripped: Arc<std::sync::atomic::AtomicBool>,
     pending: Arc<std::sync::atomic::AtomicUsize>,
@@ -200,6 +241,17 @@ struct BrokerState {
 const REGISTRATION_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl BrokerState {
+    fn is_control_authorized(&self, headers: &HeaderMap) -> bool {
+        let Some(expected) = &self.control_token else {
+            return false;
+        };
+        headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .is_some_and(|presented| constant_time_eq(presented.as_bytes(), expected.as_bytes()))
+    }
+
     /// The policy for a source address. While an agent is being started, an
     /// unknown address may be that agent, so wait for its registration.
     async fn policy_for(&self, source_ip: &str) -> Option<AgentPolicy> {
@@ -299,12 +351,20 @@ impl EgressBroker {
             policies: Arc::new(RwLock::new(HashMap::new())),
             wires: Arc::new(RwLock::new(Vec::new())),
             usage: Arc::new(usage),
-            client: reqwest::Client::new(),
+            // Redirects are relayed, not followed: following one would send
+            // the request, and the agent's API key, to an unvetted host.
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .read_timeout(std::time::Duration::from_secs(300))
+                .build()
+                .expect("reqwest client with static configuration"),
             upstream_scheme,
             events: Arc::new(RwLock::new(None)),
             replay: Arc::new(RwLock::new(None)),
             metrics: Arc::new(crate::network::metrics::BrokerMetrics::new()),
             auth_token: None,
+            control_token: None,
             metrics_auth: false,
             tripped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -316,6 +376,11 @@ impl EgressBroker {
     /// var doesn't silently create an un-authenticatable broker.
     pub fn with_auth_token(mut self, token: Option<String>) -> Self {
         self.auth_token = token.filter(|t| !t.is_empty()).map(Arc::new);
+        self
+    }
+
+    pub fn with_control_token(mut self, token: Option<String>) -> Self {
+        self.control_token = token.filter(|t| !t.is_empty()).map(Arc::new);
         self
     }
 
@@ -437,6 +502,7 @@ impl EgressBroker {
             replay: self.replay.clone(),
             metrics: self.metrics.clone(),
             auth_token: self.auth_token.clone(),
+            control_token: self.control_token.clone(),
             metrics_auth: self.metrics_auth,
             tripped: self.tripped.clone(),
             pending: self.pending.clone(),
@@ -566,8 +632,11 @@ async fn handle_breaker_post(
     headers: HeaderMap,
     body: Bytes,
 ) -> axum::http::Response<axum::body::Body> {
-    if let Err(resp) = state.check_auth(&headers) {
-        return *resp;
+    if !state.is_control_authorized(&headers) {
+        return deny(
+            StatusCode::FORBIDDEN,
+            "changing the breaker needs the control token (QONTAIN_CONTROL_TOKEN)",
+        );
     }
     let tripped = match serde_json::from_slice::<serde_json::Value>(&body) {
         Ok(v) => v.get("tripped").and_then(|t| t.as_bool()),
@@ -601,6 +670,7 @@ async fn handle_egress_root(
     state: State<BrokerState>,
     peer: ConnectInfo<SocketAddr>,
     Path(host): Path<String>,
+    uri: axum::extract::OriginalUri,
     method: axum::http::Method,
     headers: HeaderMap,
     body: Bytes,
@@ -609,6 +679,7 @@ async fn handle_egress_root(
         state,
         peer,
         Path((host, String::new())),
+        uri,
         method,
         headers,
         body,
@@ -619,7 +690,8 @@ async fn handle_egress_root(
 async fn handle_egress(
     State(state): State<BrokerState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    Path((host, path)): Path<(String, String)>,
+    Path((raw_host, path)): Path<(String, String)>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     method: axum::http::Method,
     headers: HeaderMap,
     body: Bytes,
@@ -641,6 +713,11 @@ async fn handle_egress(
         state.metrics.inc_egress_denied();
         return *resp;
     }
+    let Some(host) = egress_host(&raw_host) else {
+        tracing::warn!(%req_id, %source_ip, host = %raw_host, "Egress denied: invalid host");
+        state.metrics.inc_egress_denied();
+        return deny(StatusCode::FORBIDDEN, "invalid egress host");
+    };
 
     // --- 1. Attribution: which agent is this? ---
     let policy = state.policy_for(&source_ip).await;
@@ -792,8 +869,15 @@ async fn handle_egress(
     }
 
     // --- 4. Forward over TLS from the host side ---
-    let url = format!("{}://{}/{}", state.upstream_scheme, host, path);
-    let mut request = state.client.request(method, &url).body(body.to_vec());
+    let Ok(mut url) = reqwest::Url::parse(&format!("{}://{host}/", state.upstream_scheme)) else {
+        return deny(StatusCode::FORBIDDEN, "invalid egress host");
+    };
+    url.set_path(&path);
+    url.set_query(uri.query());
+    let mut request = state
+        .client
+        .request(method, url.clone())
+        .body(body.to_vec());
 
     // When broker auth is enabled, the inbound `Authorization` header was OUR
     // bearer token (agent -> broker leg) — it must NOT be forwarded upstream,

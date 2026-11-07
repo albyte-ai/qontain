@@ -140,6 +140,7 @@ pub async fn build_broker(
 ) -> anyhow::Result<(SocketAddr, qontain::network::broker::BoundBroker, String)> {
     let broker = EgressBroker::new(UsageStore::new()?)
         .with_auth_token(token)
+        .with_control_token(std::env::var("QONTAIN_CONTROL_TOKEN").ok())
         .with_metrics_auth(metrics_auth);
 
     let run_id = format!("broker-{}", &uuid::Uuid::new_v4().to_string()[..8]);
@@ -208,7 +209,7 @@ pub async fn execute(args: BrokerArgs) -> anyhow::Result<()> {
         }
     );
     println!(
-        "  breaker: POST http://{local}/control/breaker {{\"tripped\":true|false}} (auth-gated)"
+        "  breaker: POST http://{local}/control/breaker {{\"tripped\":true|false}} (needs QONTAIN_CONTROL_TOKEN)"
     );
     println!("Point your agent's ANTHROPIC_BASE_URL at http://{local}/egress/api.anthropic.com");
 

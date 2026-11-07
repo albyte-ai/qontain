@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="572" viewBox="0 0 1200 572" role="img" aria-label="Terminal output of the qontain governance demo: a tool budget, a schema-checked wire, the egress allowlist and a blocked direct connection, then the flight recorder">
+<rect width="1200" height="572" rx="10" fill="#0d1117" stroke="#30363d"/>
+<circle cx="22" cy="18" r="6" fill="#ff5f56"/><circle cx="42" cy="18" r="6" fill="#ffbd2e"/><circle cx="62" cy="18" r="6" fill="#27c93f"/>
+<text x="600" y="22" fill="#7d8590" font-family="ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif" font-size="12" text-anchor="middle">governance demo · two agents in microVMs · no API key</text>
+<g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12.6">
+<text x="22" y="50" fill="#e6edf3" font-weight="600" xml:space="preserve">$ sudo examples/governance-demo/run.sh $(command -v qontain)</text>
+<text x="22" y="70" fill="#7d8590" xml:space="preserve">Starting 2 agents...</text>
+<text x="22" y="90" fill="#7d8590" xml:space="preserve">  Flight recorder: run-24ed04cb</text>
+<text x="22" y="110" fill="#7d8590" xml:space="preserve">  …</text>
+<text x="22" y="130" fill="#e6edf3" xml:space="preserve"></text>
+<text x="22" y="150" fill="#3fb950" xml:space="preserve">[researcher] search &#x27;microvms&#x27;                            ok, 3 hits</text>
+<text x="22" y="170" fill="#3fb950" xml:space="preserve">[researcher] search &#x27;egress control&#x27;                      ok, 3 hits</text>
+<text x="22" y="190" fill="#ff7b72" xml:space="preserve">[researcher] search &#x27;agent budgets&#x27;                       DENIED: tool budget used up</text>
+<text x="22" y="210" fill="#3fb950" xml:space="preserve">[writer]     got findings from researcher: {&#x27;topic&#x27;: &#x27;microvms&#x27;, &#x27;confidence&#x27;: 0.92}</text>
+<text x="22" y="230" fill="#3fb950" xml:space="preserve">[researcher] send findings to writer                      delivered</text>
+<text x="22" y="250" fill="#ff7b72" xml:space="preserve">[researcher] send findings without confidence             REJECTED: breaks the wire schema</text>
+<text x="22" y="270" fill="#ff7b72" xml:space="preserve">[researcher] example.com through the broker               DENIED (403): not on the allowlist</text>
+<text x="22" y="290" fill="#3fb950" xml:space="preserve">[researcher] api.anthropic.com through the broker         reached (401: no API key, as expected)</text>
+<text x="22" y="310" fill="#ff7b72" xml:space="preserve">[researcher] 1.1.1.1:443 directly                         BLOCKED: no route out of the sandbox</text>
+<text x="22" y="330" fill="#3fb950" xml:space="preserve">[researcher] done</text>
+<text x="22" y="350" fill="#e6edf3" xml:space="preserve"></text>
+<text x="22" y="370" fill="#e6edf3" font-weight="600" xml:space="preserve">--- flight recorder: qontain events run-24ed04cb</text>
+<text x="22" y="390" fill="#d2a8ff" font-weight="600" xml:space="preserve">SEQ    T+         KIND             AGENT              DETAIL</text>
+<text x="22" y="410" fill="#3fb950" xml:space="preserve">0      0.000s     tool_call        researcher         search -&gt; ok</text>
+<text x="22" y="430" fill="#3fb950" xml:space="preserve">1      0.003s     tool_call        researcher         search -&gt; ok</text>
+<text x="22" y="450" fill="#ff7b72" xml:space="preserve">2      0.004s     tool_call        researcher         search -&gt; denied_budget</text>
+<text x="22" y="470" fill="#3fb950" xml:space="preserve">3      0.007s     channel_message  researcher         findings -&gt; writer (41 bytes)</text>
+<text x="22" y="490" fill="#ff7b72" xml:space="preserve">4      0.008s     channel_message  researcher         findings -&gt; writer REJECTED by schema: [&quot;$: missing required property &#x27;confidence&#x27;&quot;]</text>
+<text x="22" y="510" fill="#ff7b72" xml:space="preserve">5      0.009s     egress_denied    researcher         example.com (not_in_allowlist)</text>
+<text x="22" y="530" fill="#3fb950" xml:space="preserve">6      0.089s     egress           researcher         api.anthropic.com [401] tokens=0+0 cost=$0.0</text>
+</g>
+</svg>
