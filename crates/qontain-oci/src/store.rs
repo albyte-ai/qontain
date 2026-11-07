@@ -21,7 +21,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::BufReader;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,8 +63,19 @@ pub struct ImageStore {
 
 impl ImageStore {
     pub fn new(base_dir: &Path) -> Result<Self> {
-        fs::create_dir_all(base_dir)?;
-        fs::set_permissions(base_dir, fs::Permissions::from_mode(0o700))?;
+        if let Some(parent) = base_dir.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match fs::DirBuilder::new().mode(0o700).create(base_dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Stores made by older versions were 0755; a store owned by
+                // another user (root, via sudo) cannot be changed and is
+                // still usable if readable.
+                let _ = fs::set_permissions(base_dir, fs::Permissions::from_mode(0o700));
+            }
+            Err(e) => return Err(e.into()),
+        }
         fs::create_dir_all(base_dir.join("rootfs"))?;
         fs::create_dir_all(base_dir.join("images"))?;
         Ok(Self {
