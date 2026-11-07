@@ -60,11 +60,9 @@ wires:
     let base = format!("http://127.0.0.1:{port}");
     let mut healthy = false;
     for _ in 0..50 {
-        if let Ok(r) = ureq_get(&format!("{base}/healthz")) {
-            if r == 200 {
-                healthy = true;
-                break;
-            }
+        if ureq_get(&format!("{base}/healthz")).is_ok_and(|r| r == 200) {
+            healthy = true;
+            break;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
