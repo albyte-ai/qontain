@@ -1,7 +1,8 @@
-import { BrokerError, errorFor, isRecord } from "./errors.ts";
+import { BROKER_ENV, BrokerError, BrokerNotConfigured, BrokerTransportError, errorFor, isRecord } from "./errors.ts";
 
-export const BROKER_ENV = "QONTAIN_BROKER";
+export { BROKER_ENV };
 export const TOKEN_ENV = "QONTAIN_BROKER_TOKEN";
+export const TOKEN_HEADER = "x-qontain-token";
 
 export interface BrokerOptions {
   token?: string;
@@ -22,9 +23,7 @@ export class Broker {
 
   static fromEnv(env: Record<string, string | undefined> = process.env, timeoutMs?: number): Broker {
     const url = env[BROKER_ENV];
-    if (!url) {
-      throw new Error(`${BROKER_ENV} is not set; is this agent running under qontain with a broker?`);
-    }
+    if (!url) throw new BrokerNotConfigured();
     return new Broker(url, { token: env[TOKEN_ENV], timeoutMs });
   }
 
@@ -45,19 +44,33 @@ export class Broker {
 
   private async post(path: string, payload: unknown): Promise<unknown> {
     const headers: Record<string, string> = { "content-type": "application/json" };
-    if (this.token) headers.authorization = `Bearer ${this.token}`;
-    const response = await fetch(this.url + path, {
-      method: "POST",
-      headers,
-      body: payload === undefined ? "" : JSON.stringify(payload),
-      signal: AbortSignal.timeout(this.timeoutMs),
-    });
-    const body = decode(await response.text());
-    if (!response.ok) {
-      throw errorFor(response.status, body) ?? new BrokerError(response.status, message(body));
+    if (this.token) headers[TOKEN_HEADER] = this.token;
+    let status: number;
+    let text: string;
+    try {
+      const response = await fetch(this.url + path, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload ?? null),
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+      status = response.status;
+      text = await response.text();
+    } catch (e) {
+      throw new BrokerTransportError(`broker request failed: ${describe(e)}`, e);
+    }
+    const body = decode(text);
+    if (status < 200 || status >= 300) {
+      throw errorFor(status, body) ?? new BrokerError(status, message(body));
     }
     return body;
   }
+}
+
+function describe(e: unknown): string {
+  if (!(e instanceof Error)) return String(e);
+  if (e.name === "TimeoutError") return "timed out";
+  return e.cause instanceof Error ? `${e.message} (${e.cause.message})` : e.message;
 }
 
 function decode(text: string): unknown {
