@@ -26,6 +26,11 @@ VOLUME_GIB = 40
 # The macOS AMI's root snapshot is 100 GiB.
 MAC_VOLUME_GIB = 150
 AVAILABILITY_ZONE = os.environ.get("TESTBED_AZ", "us-east-1a")
+# Customer-managed policies the account requires on every instance role, by
+# name with path (comma-separated), e.g. for host monitoring.
+EXTRA_INSTANCE_POLICIES = [
+    p.strip() for p in os.environ.get("TESTBED_INSTANCE_POLICIES", "").split(",") if p.strip()
+]
 
 
 class TestbedStack(cdk.Stack):
@@ -81,7 +86,11 @@ class TestbedStack(cdk.Stack):
             "InstanceRole",
             assumed_by=iam.ServicePrincipal("ec2.amazonaws.com"),
             managed_policies=[
-                iam.ManagedPolicy.from_aws_managed_policy_name("AmazonSSMManagedInstanceCore")
+                iam.ManagedPolicy.from_aws_managed_policy_name("AmazonSSMManagedInstanceCore"),
+                *(
+                    iam.ManagedPolicy.from_managed_policy_name(self, f"ExtraPolicy{i}", name)
+                    for i, name in enumerate(EXTRA_INSTANCE_POLICIES)
+                ),
             ],
         )
 

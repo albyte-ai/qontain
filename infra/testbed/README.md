@@ -14,6 +14,8 @@ AWS_PROFILE=<profile>
 CDK_DEFAULT_ACCOUNT=<account id>
 CDK_DEFAULT_REGION=us-east-1
 AWS_REGION=us-east-1
+# Optional: policies your account requires on instance roles
+TESTBED_INSTANCE_POLICIES=<path/name>,<path/name>
 ```
 
 ```
