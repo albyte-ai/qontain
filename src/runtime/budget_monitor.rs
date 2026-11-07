@@ -41,14 +41,18 @@ impl BudgetMonitor {
 
     /// Enforce through a runtime reading `state`, with the default usage
     /// store.
-    pub fn with_interval(state: StateStore, interval: Duration) -> Self {
-        Self::with_usage(state, UsageStore::new().expect("usage store"), interval)
+    pub fn with_interval(state: StateStore, interval: Duration) -> anyhow::Result<Self> {
+        Self::with_usage(state, UsageStore::new()?, interval)
     }
 
     /// Enforce through a runtime reading `state`, with usage from `usage`.
-    pub fn with_usage(state: StateStore, usage: UsageStore, interval: Duration) -> Self {
-        let runtime = crate::runtime::ContainerRuntime::with_state(state);
-        Self::new(Arc::new(runtime), usage, interval)
+    pub fn with_usage(
+        state: StateStore,
+        usage: UsageStore,
+        interval: Duration,
+    ) -> anyhow::Result<Self> {
+        let runtime = crate::runtime::ContainerRuntime::with_state(state)?;
+        Ok(Self::new(Arc::new(runtime), usage, interval))
     }
 
     /// Watch the given agents until every one of them has exited or been

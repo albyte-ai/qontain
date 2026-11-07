@@ -49,6 +49,5 @@ pub async fn pull_base(
 
 /// The local agent image store, `~/.qontain/agent-images`.
 pub fn agent_image_store() -> Result<qontain_oci::AgentImageStore> {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    qontain_oci::AgentImageStore::new(&std::path::PathBuf::from(home).join(".qontain/agent-images"))
+    qontain_oci::AgentImageStore::new(&crate::state::paths::qontain_dir()?.join("agent-images"))
 }
