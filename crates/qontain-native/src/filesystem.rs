@@ -208,25 +208,36 @@ pub(crate) struct MountPlan {
     system_mounts: bool,
     volumes: Vec<VolumePlan>,
     proc_dir: CString,
-    shadow: Option<Shadow>,
+    shadows: Vec<Shadow>,
 }
 
-/// The topmost host directory above the image root that the workload's uid
-/// cannot search (e.g. /root, holding `~/.qontain/images`), and the path
-/// from it down to the root. The workload's uid is an unprivileged host uid
-/// of its own, and the namespace's capabilities do not apply to host-owned
-/// directories, so neither init's pivot nor a VMM could reach the root.
+/// Most host paths the payload is given access to through [`Shadow`]s.
+const MAX_REACHABLE: usize = 4;
+
+/// A host directory the workload's uid cannot search (e.g. /root, holding
+/// `~/.qontain/images`, or a 0700 home holding the VMM's binary), above
+/// paths the payload must reach: the image root, and for a VMM its program.
+/// The workload's uid is an unprivileged host uid of its own, and the
+/// namespace's capabilities do not apply to host-owned directories, so
+/// neither init's pivot nor a VMM, which keeps the host tree, could reach
+/// them.
 struct Shadow {
     ancestor: CString,
-    components: Vec<CString>,
+    targets: Vec<ShadowTarget>,
 }
 
-/// The topmost ancestor of `root` (not `/`, not `root` itself) without
-/// search permission for others, and the components from it to `root`.
-fn unsearchable_ancestor(root: &Path) -> Result<Option<(PathBuf, Vec<std::ffi::OsString>)>> {
+struct ShadowTarget {
+    path: CString,
+    /// From the ancestor down to the path.
+    components: Vec<CString>,
+    is_dir: bool,
+}
+
+/// The topmost ancestor of `path` (not `/`, not `path` itself) without
+/// search permission for others, and the components from it to `path`.
+fn unsearchable_ancestor(path: &Path) -> Result<Option<(PathBuf, Vec<std::ffi::OsString>)>> {
     use std::os::unix::fs::PermissionsExt;
-    let root = std::fs::canonicalize(root)
-        .map_err(|e| anyhow!("Root filesystem path {}: {e}", root.display()))?;
+    let root = std::fs::canonicalize(path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
     let mut prefix = PathBuf::from("/");
     let components: Vec<_> = root.components().skip(1).collect();
     for (i, component) in components
@@ -251,29 +262,63 @@ fn unsearchable_ancestor(root: &Path) -> Result<Option<(PathBuf, Vec<std::ffi::O
 }
 
 impl Shadow {
-    fn new(root: &Path) -> Result<Option<Self>> {
-        let Some((ancestor, components)) = unsearchable_ancestor(root)? else {
-            return Ok(None);
-        };
+    /// Shadows covering every path in `paths` that lies under a directory
+    /// others cannot search.
+    fn plan(paths: &[PathBuf]) -> Result<Vec<Self>> {
         let cstring = |bytes: &[u8]| {
-            CString::new(bytes).map_err(|_| anyhow!("path contains a NUL byte: {}", root.display()))
+            CString::new(bytes).map_err(|_| anyhow!("path contains a NUL byte: {bytes:?}"))
         };
-        Ok(Some(Self {
-            ancestor: cstring(ancestor.as_os_str().as_bytes())?,
-            components: components
-                .iter()
-                .map(|c| cstring(c.as_bytes()))
-                .collect::<Result<_>>()?,
-        }))
+        let mut shadows: Vec<Self> = Vec::new();
+        for path in paths {
+            let Some((ancestor, components)) = unsearchable_ancestor(path)? else {
+                continue;
+            };
+            let target = ShadowTarget {
+                path: cstring(
+                    ancestor
+                        .join(components.iter().collect::<PathBuf>())
+                        .as_os_str()
+                        .as_bytes(),
+                )?,
+                components: components
+                    .iter()
+                    .map(|c| cstring(c.as_bytes()))
+                    .collect::<Result<_>>()?,
+                is_dir: path.is_dir(),
+            };
+            let ancestor = cstring(ancestor.as_os_str().as_bytes())?;
+            match shadows.iter_mut().find(|s| s.ancestor == ancestor) {
+                Some(shadow) => shadow.targets.push(target),
+                None => shadows.push(Self {
+                    ancestor,
+                    targets: vec![target],
+                }),
+            }
+        }
+        if shadows.iter().map(|s| s.targets.len()).sum::<usize>() > MAX_REACHABLE {
+            bail!("too many sandbox paths under directories the workload cannot search");
+        }
+        Ok(shadows)
     }
 
-    /// Cover the ancestor with a tmpfs holding only the path down to the
-    /// root, and bind the prepared root (with its submounts) back there: the
-    /// root keeps its path, and the rest of the ancestor, such as the
-    /// user's credentials beside `~/.qontain`, is hidden from the sandbox.
-    /// Runs as host root in the sandbox's private mount namespace.
-    fn mount(&self, root: &OwnedFd) -> Result<(), Fail> {
+    /// Cover the ancestor with a tmpfs holding only the paths down to the
+    /// targets, and bind each target (a directory with its submounts) back
+    /// there: the targets keep their paths, and the rest of the ancestor,
+    /// such as the user's credentials beside `~/.qontain`, is hidden from
+    /// the sandbox. Runs as host root in the sandbox's private mount
+    /// namespace, after the root and its submounts are in place.
+    /// Async-signal-safe.
+    fn mount(&self) -> Result<(), Fail> {
         let stage = Stage::HideHostAncestor;
+        // Opened before the tmpfs covers them.
+        let mut sources: [Option<OwnedFd>; MAX_REACHABLE] = Default::default();
+        for (source, target) in sources.iter_mut().zip(&self.targets) {
+            let fd = check(
+                unsafe { libc::open(target.path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) },
+                stage,
+            )?;
+            *source = Some(unsafe { OwnedFd::from_raw_fd(fd) });
+        }
         let ancestor = open_dir(libc::AT_FDCWD, &self.ancestor, stage)?;
         mount_at(
             c"tmpfs",
@@ -285,24 +330,28 @@ impl Shadow {
         )?;
         // Re-open: the old fd still refers to the directory under the tmpfs.
         let ancestor = open_dir(libc::AT_FDCWD, &self.ancestor, stage)?;
-        let target = open_in_root(&ancestor, &self.components, true)?;
-        let (source, target) = (
-            FdPath::new(root.as_raw_fd()),
-            FdPath::new(target.as_raw_fd()),
-        );
-        check(
-            unsafe {
-                libc::mount(
-                    source.as_ptr(),
-                    target.as_ptr(),
-                    std::ptr::null(),
-                    libc::MS_BIND | libc::MS_REC,
-                    std::ptr::null(),
-                )
-            },
-            stage,
-        )
-        .map(|_| ())
+        for (source, target) in sources.iter().zip(&self.targets) {
+            let Some(source) = source else { break };
+            let point = open_in_root(&ancestor, &target.components, target.is_dir)
+                .map_err(|Fail(_, e)| Fail(stage, e))?;
+            let (from, to) = (
+                FdPath::new(source.as_raw_fd()),
+                FdPath::new(point.as_raw_fd()),
+            );
+            check(
+                unsafe {
+                    libc::mount(
+                        from.as_ptr(),
+                        to.as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_BIND | libc::MS_REC,
+                        std::ptr::null(),
+                    )
+                },
+                stage,
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -312,6 +361,7 @@ impl MountPlan {
         layer: Option<&Layer>,
         mounts: &[BindMount],
         system_mounts: bool,
+        reachable: &[PathBuf],
     ) -> Result<Self> {
         if !image_root.is_dir() {
             bail!(
@@ -372,7 +422,11 @@ impl MountPlan {
             system_mounts,
             volumes,
             proc_dir: cstring(&image_root.join("proc"))?,
-            shadow: Shadow::new(image_root)?,
+            shadows: Shadow::plan(
+                &std::iter::once(image_root.to_path_buf())
+                    .chain(reachable.iter().cloned())
+                    .collect::<Vec<_>>(),
+            )?,
         })
     }
 
@@ -429,8 +483,8 @@ impl MountPlan {
                 Stage::RemountVolume,
             )?;
         }
-        if let Some(shadow) = &self.shadow {
-            shadow.mount(&root)?;
+        for shadow in &self.shadows {
+            shadow.mount()?;
         }
         Ok(())
     }
@@ -747,6 +801,9 @@ mod tests {
         let dir = std::fs::canonicalize(temp_root("ancestor")).unwrap();
         let root = dir.join("home/.qontain/images/x/rootfs");
         std::fs::create_dir_all(&root).unwrap();
+        let program = dir.join("home/bin/vmm");
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        std::fs::write(&program, "").unwrap();
         let mode = |p: &Path, m: u32| {
             std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
         };
@@ -759,6 +816,11 @@ mod tests {
         let (ancestor, rest) = unsearchable_ancestor(&root).unwrap().unwrap();
         assert_eq!(ancestor, dir.join("home"));
         assert_eq!(rest, [".qontain", "images", "x", "rootfs"]);
+        // Paths under one such directory share its shadow.
+        let shadows = Shadow::plan(&[root.clone(), program, dir.join("home")]).unwrap();
+        assert_eq!(shadows.len(), 1);
+        let targets: Vec<_> = shadows[0].targets.iter().map(|t| t.is_dir).collect();
+        assert_eq!(targets, [true, false]);
         for d in ["home", "home/.qontain"] {
             mode(&dir.join(d), 0o755);
         }
@@ -820,7 +882,7 @@ mod tests {
             container_path: "/data/../../etc".into(),
             read_only: false,
         }];
-        assert!(MountPlan::new(&dir, None, &mounts, true).is_err());
+        assert!(MountPlan::new(&dir, None, &mounts, true, &[]).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
