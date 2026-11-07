@@ -24,6 +24,8 @@ const APP_JS: &str = include_str!("assets/app.js");
 const APP_CSS: &str = include_str!("assets/app.css");
 const DEFAULT_EVENT_LIMIT: usize = 200;
 const MAX_EVENT_LIMIT: usize = 2000;
+/// Most of an event log read per request; recorded bodies make lines long.
+const MAX_EVENT_BYTES: u64 = 32 << 20;
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; \
                    connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
@@ -99,7 +101,7 @@ pub async fn snapshot() -> Result<Snapshot> {
         }
         let running = crate::state::signal_target(sup.pid)
             .is_some_and(|pid| nix::sys::signal::kill(pid, None).is_ok());
-        let breaker_tripped = match (running, sup.broker_port) {
+        let breaker_tripped = match (running && owned_by_current_user(sup.pid), sup.broker_port) {
             (true, Some(port)) => breaker_tripped(port).await,
             _ => None,
         };
@@ -138,8 +140,26 @@ pub async fn snapshot() -> Result<Snapshot> {
     })
 }
 
-/// Ask a local broker for its breaker state, sending QONTAIN_BROKER_TOKEN
-/// when set, since the control endpoint is auth-gated.
+/// Whether `pid` runs as this user. A supervisor file names the port the
+/// broker token is sent to, so it is only trusted for a live supervisor of
+/// our own; another user's process on that port must not receive it.
+fn owned_by_current_user(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(format!("/proc/{pid}"))
+            .is_ok_and(|m| m.uid() == nix::unistd::geteuid().as_raw())
+    }
+    // kill(pid, 0) succeeds only for processes we may signal: our own (or
+    // any, as root).
+    #[cfg(not(target_os = "linux"))]
+    {
+        crate::state::signal_target(pid).is_some_and(|p| nix::sys::signal::kill(p, None).is_ok())
+    }
+}
+
+/// Ask the broker on 127.0.0.1:`port` for its breaker state, sending
+/// QONTAIN_BROKER_TOKEN when set, since the control endpoint is auth-gated.
 async fn breaker_tripped(port: u16) -> Option<bool> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(2))
@@ -164,11 +184,26 @@ pub struct EventQuery {
     limit: Option<usize>,
 }
 
-/// The newest `limit` events of a recorded run, oldest first.
+/// The newest `limit` events of a recorded run, oldest first, without the
+/// request and response bodies the recorder keeps for replay: those hold
+/// prompts and model output, which the dashboard does not show.
 pub fn recent_events(run_id: &str, limit: usize) -> Result<Vec<Event>> {
-    let mut events = EventLog::read(run_id)?;
-    let skip = events.len().saturating_sub(limit.min(MAX_EVENT_LIMIT));
-    Ok(events.split_off(skip))
+    EventLog::validate_run_id(run_id)?;
+    let path = EventLog::events_dir()?.join(format!("{run_id}.jsonl"));
+    if !path.exists() {
+        bail!("No event log for run {run_id}");
+    }
+    let lines = crate::tail::last_lines(&path, limit.min(MAX_EVENT_LIMIT), MAX_EVENT_BYTES)?;
+    Ok(lines
+        .iter()
+        .filter_map(|l| serde_json::from_str::<Event>(l).ok())
+        .map(|mut event| {
+            if let Some(detail) = event.detail.as_object_mut() {
+                detail.retain(|key, _| !key.ends_with("_body"));
+            }
+            event
+        })
+        .collect())
 }
 
 pub fn router() -> axum::Router {
@@ -281,4 +316,18 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_our_own_processes_are_trusted_with_the_token() {
+        assert!(super::owned_by_current_user(std::process::id()));
+        assert!(!super::owned_by_current_user(0));
+        assert!(!super::owned_by_current_user(u32::MAX));
+        #[cfg(target_os = "linux")]
+        if !nix::unistd::geteuid().is_root() {
+            assert!(!super::owned_by_current_user(1), "init belongs to root");
+        }
+    }
 }
