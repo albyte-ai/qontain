@@ -67,7 +67,7 @@ async fn monitor_kills_agent_on_duration_exceeded() {
     let pid = child.id();
     register(&store, "over-budget", pid);
 
-    let monitor = BudgetMonitor::with_interval(store, Duration::from_millis(100));
+    let monitor = BudgetMonitor::with_interval(store, Duration::from_millis(100)).unwrap();
     // Budget already exceeded (started 100s ago, limit 1s) -> kill on first tick.
     // Agent is removed from state, so the monitor sees no alive agents and returns.
     monitor
@@ -97,7 +97,7 @@ async fn monitor_pauses_agent_when_action_is_pause() {
     let pid = child.id();
     register(&store, "pausey", pid);
 
-    let monitor = BudgetMonitor::with_interval(store, Duration::from_millis(100));
+    let monitor = BudgetMonitor::with_interval(store, Duration::from_millis(100)).unwrap();
     // The monitor must EXIT on its own once the only agent is paused
     // (paused agents don't count as "still working"). Before the fix it
     // spun forever re-SIGSTOPing an already-stopped process, so a bounded
@@ -140,7 +140,7 @@ async fn monitor_skips_pid_zero_agents_without_signaling() {
     let (store, _dir) = test_store();
     register(&store, "dockerish", 0);
 
-    let monitor = BudgetMonitor::with_interval(store, Duration::from_millis(50));
+    let monitor = BudgetMonitor::with_interval(store, Duration::from_millis(50)).unwrap();
     let run = tokio::time::timeout(
         Duration::from_secs(3),
         monitor.run(vec![agent(
@@ -161,7 +161,7 @@ async fn monitor_exits_when_no_agents_alive() {
     let (store, _dir) = test_store();
     register(&store, "ghost", 99999999); // dead pid
 
-    let monitor = BudgetMonitor::with_interval(store, Duration::from_millis(50));
+    let monitor = BudgetMonitor::with_interval(store, Duration::from_millis(50)).unwrap();
     // Must return promptly instead of looping forever
     let result = tokio::time::timeout(
         Duration::from_secs(2),
@@ -195,7 +195,7 @@ async fn monitor_leaves_agent_alone_when_under_budget() {
         on_exceed: BudgetAction::Stop,
     };
 
-    let monitor = BudgetMonitor::with_interval(store, Duration::from_millis(50));
+    let monitor = BudgetMonitor::with_interval(store, Duration::from_millis(50)).unwrap();
     let handle = tokio::spawn(async move {
         monitor
             .run(vec![agent("healthy", "healthy-agent", generous, now)])
@@ -235,7 +235,7 @@ async fn monitor_enforces_token_budget_from_usage_store() {
         on_exceed: BudgetAction::Stop,
     };
 
-    let monitor = BudgetMonitor::with_usage(store, usage, Duration::from_millis(100));
+    let monitor = BudgetMonitor::with_usage(store, usage, Duration::from_millis(100)).unwrap();
     monitor
         .run(vec![agent(
             "tok1",

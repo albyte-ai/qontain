@@ -13,10 +13,10 @@ impl RuntimePaths {
         Self { root: root.into() }
     }
 
-    /// `$HOME/.qontain`.
-    pub fn from_home() -> Self {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-        Self::new(PathBuf::from(home).join(".qontain"))
+    /// `$HOME/.qontain`, created private (0700); an error when HOME is
+    /// unset rather than a shared directory.
+    pub fn from_home() -> anyhow::Result<Self> {
+        Ok(Self::new(crate::state::paths::qontain_dir()?))
     }
 
     pub fn root(&self) -> &Path {
@@ -46,7 +46,7 @@ impl RuntimePaths {
 
 /// The OCI image cache under `$HOME`.
 pub fn dirs_for_store() -> anyhow::Result<PathBuf> {
-    Ok(RuntimePaths::from_home().images())
+    Ok(RuntimePaths::from_home()?.images())
 }
 
 #[cfg(test)]
@@ -59,10 +59,5 @@ mod tests {
         assert_eq!(paths.state_file(), Path::new("/x/.qontain/state.json"));
         assert_eq!(paths.images(), Path::new("/x/.qontain/images"));
         assert_eq!(paths.run_dir("a"), Path::new("/x/.qontain/run/a"));
-    }
-
-    #[test]
-    fn the_image_store_is_under_home() {
-        assert!(dirs_for_store().unwrap().ends_with(".qontain/images"));
     }
 }

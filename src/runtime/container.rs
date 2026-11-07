@@ -329,7 +329,7 @@ async fn stop_process(agent: &AgentState, force: bool, grace: Duration) {
 impl ContainerRuntime {
     pub async fn new() -> Result<Self> {
         #[cfg_attr(not(feature = "docker"), allow(unused_mut))]
-        let mut runtime = Self::with_paths(RuntimePaths::from_home())?;
+        let mut runtime = Self::with_paths(RuntimePaths::from_home()?)?;
         #[cfg(feature = "docker")]
         {
             runtime.docker = qontain_docker::DockerBackend::connect().await.ok();
@@ -347,8 +347,11 @@ impl ContainerRuntime {
     }
 
     /// A runtime over an existing state store, without docker.
-    pub fn with_state(state: StateStore) -> Self {
-        Self::with_state_and_paths(state, RuntimePaths::from_home())
+    pub fn with_state(state: StateStore) -> Result<Self> {
+        Ok(Self::with_state_and_paths(
+            state,
+            RuntimePaths::from_home()?,
+        ))
     }
 
     fn with_state_and_paths(state: StateStore, paths: RuntimePaths) -> Self {
@@ -631,11 +634,6 @@ impl ContainerRuntime {
         }
         anyhow::bail!("Agent '{id_or_name}' not found")
     }
-}
-
-/// The OCI image cache under `$HOME`.
-pub fn dirs_for_store() -> Result<std::path::PathBuf> {
-    super::paths::dirs_for_store()
 }
 
 #[cfg(test)]
