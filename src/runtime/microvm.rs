@@ -1,20 +1,14 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
 /// Hidden CLI argument that turns the qontain binary into the per-agent VMM.
 pub const EXEC_SUBCOMMAND: &str = "__krun-exec";
 const LAUNCH_ENV: &str = "QONTAIN_KRUN_LAUNCH";
 
-/// Guest vsock port the broker is reached on, and where `qontain-guest`
-/// serves it inside the guest.
-pub const BROKER_VSOCK_PORT: u32 = 1024;
-pub const BROKER_GUEST_URL: &str = "http://127.0.0.1:9118";
-/// Published ports use consecutive guest vsock ports from here.
-pub const PUBLISH_VSOCK_BASE: u32 = 2000;
-/// Where the guest helper is placed inside the agent's root filesystem.
-pub const GUEST_HELPER_PATH: &str = "/.qontain/qontain-guest";
+pub use super::backend::vsock_plan::{
+    BROKER_GUEST_URL, BROKER_VSOCK_PORT, GUEST_HELPER_PATH, PUBLISH_VSOCK_BASE, attribution_addr,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VmLaunch {
@@ -38,8 +32,8 @@ pub struct VmLaunch {
     /// macOS: confine the VMM with a sandbox profile (QONTAIN_MACOS_SANDBOX=1).
     #[serde(default)]
     pub sandbox: bool,
-    /// Directories the sandboxed VMM may write: the rootfs, the agent's run
-    /// directory and its volumes.
+    /// Directories the sandboxed VMM may write: the agent's run directory
+    /// (holding its own root filesystem) and its read-write volumes.
     #[serde(default)]
     pub writable: Vec<String>,
 }
@@ -122,26 +116,6 @@ pub fn microvm_supported() -> bool {
 pub fn uses_vsock_network() -> bool {
     cfg!(target_os = "macos")
         || std::env::var("QONTAIN_MICROVM_NETWORK").is_ok_and(|v| v == "vsock")
-}
-
-/// `~/.qontain/run/<agent>`: the agent's broker and published-port sockets.
-pub fn run_dir(agent: &str) -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    PathBuf::from(home).join(".qontain/run").join(agent)
-}
-
-pub fn broker_socket(agent: &str) -> PathBuf {
-    run_dir(agent).join("broker.sock")
-}
-
-/// Address an agent's broker socket is attributed to. 0.0.0.0/8 is never a
-/// real TCP source, so it cannot be confused with an agent on the IP path.
-pub fn attribution_addr(agent: &str) -> SocketAddr {
-    let hash = agent.bytes().fold(0xcbf29ce484222325_u64, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
-    });
-    let [a, b] = [(hash % 254) as u8 + 1, ((hash >> 8) % 254) as u8 + 1];
-    SocketAddr::from((Ipv4Addr::new(0, 77, a, b), 0))
 }
 
 /// The `qontain-guest` binary for this host's architecture: QONTAIN_GUEST,
@@ -321,17 +295,5 @@ mod tests {
             profile.contains(r#"(subpath "/Users/a/\"q\"")"#),
             "{profile}"
         );
-    }
-
-    #[test]
-    fn attribution_addresses_are_stable_and_never_routable() {
-        let a = attribution_addr("worker");
-        assert_eq!(a, attribution_addr("worker"));
-        assert_ne!(a, attribution_addr("worker-2"));
-        let std::net::IpAddr::V4(ip) = a.ip() else {
-            panic!("ipv4")
-        };
-        assert_eq!(&ip.octets()[..2], &[0, 77]);
-        assert!(ip.octets()[2] > 0 && ip.octets()[3] > 0);
     }
 }
