@@ -247,12 +247,6 @@ impl MicroVM {
         Ok(())
     }
 
-    /// Same as [`MicroVM::run`]: the program comes from `configure` and
-    /// `_config` is ignored. Kept only until callers switch to `run()`.
-    pub fn start(self, _config: &MicroVMConfig) -> Result<()> {
-        self.run()
-    }
-
     pub fn shutdown_eventfd(&self) -> Result<i32> {
         let fd = unsafe { ffi::krun_get_shutdown_eventfd(self.ctx_id) };
         if fd < 0 {

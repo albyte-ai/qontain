@@ -41,6 +41,7 @@ qontain-oci = { path = "crates/qontain-oci" }
 # native/krun features compile to nothing (see build.rs).
 [target.'cfg(target_os = "linux")'.dependencies]
 qontain-native = { path = "crates/qontain-native", optional = true }
+libc = "0.2"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 qontain-krun = { path = "crates/qontain-krun", optional = true }

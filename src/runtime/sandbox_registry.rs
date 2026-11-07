@@ -188,19 +188,19 @@ pub(crate) async fn release(sandbox: Sandbox) {
 /// Holds a value whose drop blocks (a sandbox, an agent root) and drops it
 /// on the blocking pool if it is dropped inside the runtime, e.g. on an
 /// early `?` return.
+#[cfg(krun_any)]
 pub(crate) struct BlockingDrop<T: Send + 'static>(Option<T>);
 
+#[cfg(krun_any)]
 impl<T: Send + 'static> BlockingDrop<T> {
     pub(crate) fn new(value: T) -> Self {
         Self(Some(value))
     }
 
-    #[cfg_attr(not(krun_any), allow(dead_code))]
     pub(crate) fn get(&self) -> &T {
         self.0.as_ref().expect("taken only by into_inner")
     }
 
-    #[cfg_attr(not(krun_any), allow(dead_code))]
     pub(crate) fn get_mut(&mut self) -> &mut T {
         self.0.as_mut().expect("taken only by into_inner")
     }
@@ -210,6 +210,7 @@ impl<T: Send + 'static> BlockingDrop<T> {
     }
 }
 
+#[cfg(krun_any)]
 impl<T: Send + 'static> Drop for BlockingDrop<T> {
     fn drop(&mut self) {
         let Some(value) = self.0.take() else {

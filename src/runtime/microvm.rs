@@ -243,7 +243,7 @@ pub fn exec_from_env() -> Result<()> {
     }
     #[cfg(krun_sandbox)]
     qontain_native::seccomp::apply_vmm_seccomp_filter()?;
-    vm.start(&config)
+    vm.run()
 }
 
 #[cfg(target_os = "macos")]

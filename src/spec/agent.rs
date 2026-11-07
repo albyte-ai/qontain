@@ -309,9 +309,9 @@ pub struct NetworkPermissions {
     /// and records every request.
     #[serde(default)]
     pub outbound: Vec<String>,
-    /// Hosts or addresses opened in the sandbox firewall for direct
-    /// connections, bypassing the broker: for non-HTTP needs. Not metered.
-    /// Never taken from an image.
+    /// IPv4 addresses or CIDRs (no hostnames, no IPv6) opened in the native
+    /// sandbox firewall for direct connections, bypassing the broker: for
+    /// non-HTTP needs. Not metered. Never taken from an image.
     #[serde(default)]
     pub direct: Vec<String>,
     /// Not part of the file format: the sandbox firewall always denies what
@@ -559,6 +559,11 @@ impl AgentSpec {
         if let Some(healthcheck) = &self.healthcheck {
             healthcheck.validate()?;
         }
+        // The native sandbox firewall is what applies `direct`; refuse a
+        // hostname before anything is created rather than at firewall setup.
+        #[cfg(native_sandbox)]
+        qontain_native::parse_direct_destinations(&self.permissions.network.direct)
+            .map_err(|e| anyhow::anyhow!("permissions.network.direct: {e}"))?;
         if self.permissions.filesystem.is_some() {
             anyhow::bail!(
                 "permissions.filesystem is not supported yet; mount host paths with volumes \
@@ -577,6 +582,23 @@ impl AgentSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(native_sandbox)]
+    #[test]
+    fn direct_takes_ipv4_addresses_and_cidrs_only() {
+        let with_direct = |entry: &str| {
+            AgentSpec::parse(&format!(
+                "name: a\nversion: \"1\"\nruntime:\n  base: alpine:3.22\nmodel: none\n\
+                 entrypoint: run.sh\npermissions:\n  network:\n    direct: [\"{entry}\"]\n"
+            ))
+        };
+        assert!(with_direct("10.1.2.3").is_ok());
+        assert!(with_direct("192.168.0.0/16").is_ok());
+        for bad in ["db.internal", "::1", "10.0.0.0/33"] {
+            let err = format!("{:#}", with_direct(bad).unwrap_err());
+            assert!(err.contains("permissions.network.direct"), "{bad}: {err}");
+        }
+    }
 
     #[test]
     fn volume_modes_are_exact() {
