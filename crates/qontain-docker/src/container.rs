@@ -44,6 +44,7 @@ pub struct RunningContainer {
     pub name: String,
 }
 
+#[derive(Clone)]
 pub struct DockerBackend {
     client: Docker,
 }
@@ -177,14 +178,13 @@ impl DockerBackend {
     pub async fn create_agent_network(&self, agent_name: &str, internal: bool) -> Result<String> {
         let name = format!("qontain-{}", agent_name);
 
-        // Reuse if it already exists (idempotent across restarts).
-        if self
-            .client
-            .inspect_network::<String>(&name, None)
-            .await
-            .is_ok()
-        {
-            return Ok(name);
+        // Reuse if it already exists with the same isolation (idempotent
+        // across restarts); replace a leftover with different isolation.
+        if let Ok(existing) = self.client.inspect_network::<String>(&name, None).await {
+            if existing.internal.unwrap_or(false) == internal {
+                return Ok(name);
+            }
+            let _ = self.client.remove_network(&name).await;
         }
 
         let options = CreateNetworkOptions {
@@ -201,6 +201,21 @@ impl DockerBackend {
 
         tracing::info!(network = %name, internal, "Created isolated agent network");
         Ok(name)
+    }
+
+    /// The host-side address of a bridge network: its gateway.
+    pub async fn network_gateway(&self, name: &str) -> Result<Option<String>> {
+        let network = self
+            .client
+            .inspect_network::<String>(name, None)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to inspect network '{}': {}", name, e))?;
+        Ok(network
+            .ipam
+            .and_then(|ipam| ipam.config)
+            .into_iter()
+            .flatten()
+            .find_map(|c| c.gateway))
     }
 
     pub async fn remove_network(&self, name: &str) -> Result<()> {
@@ -239,6 +254,32 @@ impl DockerBackend {
         }
 
         Ok(lines)
+    }
+
+    /// Copy a container's output to this process's stdout and stderr until
+    /// the container exits.
+    pub async fn stream_logs(&self, container_id: &str) -> Result<()> {
+        use std::io::Write;
+        let options = LogsOptions::<String> {
+            follow: true,
+            stdout: true,
+            stderr: true,
+            ..Default::default()
+        };
+        let mut stream = self.client.logs(container_id, Some(options));
+        while let Some(Ok(output)) = stream.next().await {
+            match output {
+                bollard::container::LogOutput::StdErr { message } => {
+                    let _ = std::io::stderr().write_all(&message);
+                }
+                other => {
+                    let mut out = std::io::stdout();
+                    let _ = out.write_all(&other.into_bytes());
+                    let _ = out.flush();
+                }
+            }
+        }
+        Ok(())
     }
 
     pub async fn list_running(&self, label_filter: &str) -> Result<Vec<ContainerInfo>> {

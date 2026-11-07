@@ -1,6 +1,5 @@
-# An agent's package and sandbox. `qontain build` turns this directory into
-# an image; `qontain run` starts it. Budgets for tokens, cost and tool calls
-# need the broker: run the agent from a qontain-compose.yaml to get them.
+# An agent's package, sandbox and limits. `qontain build` turns this
+# directory into an image; `qontain run` starts it with its own broker.
 name: my-agent
 version: "0.1.0"
 description: "An example AI agent running in qontain"
@@ -21,10 +20,12 @@ ports:
 
 permissions:
   network:
-    outbound: # resolved when the agent starts; everything else is denied
+    outbound: # reachable through the broker; everything else is denied
       - api.anthropic.com
 
 budget:
+  max_tokens: 100000
+  max_cost_usd: 1.00
   max_duration_secs: 3600
   on_exceed: stop # or: warn, pause
 

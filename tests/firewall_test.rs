@@ -11,6 +11,7 @@ fn make_permissions(outbound: Vec<&str>, deny_all: bool) -> Permissions {
     Permissions {
         network: NetworkPermissions {
             outbound: outbound.into_iter().map(String::from).collect(),
+            direct: Vec::new(),
             deny_all_except_ports: deny_all,
         },
         ..Default::default()

@@ -25,9 +25,9 @@ qontain treats agents the way a careful host treats untrusted code:
   ([libkrun](https://github.com/containers/libkrun): KVM on Linux,
   Hypervisor.framework on Apple Silicon), inside a namespace, cgroup and
   seccomp sandbox on Linux.
-- **No network by default.** Hosts you list are reachable; everything
-  else, including your machine's own services, is not. In a topology the
-  only way out is the broker.
+- **No network by default.** The only way out is the broker: hosts you
+  list are reachable through it, and everything else, including your
+  machine's own services, is not.
 - **Budgets enforced outside the agent.** Tokens, dollars, tool calls and
   wall-clock time are admitted or refused by the broker, so a looping agent
   cannot spend past its limit.
@@ -135,7 +135,7 @@ flowchart LR
    in a cgroup, a deny-by-default seccomp filter, and uid 1000. With
    `isolation: microvm` the agent also gets its own kernel, and the VMM
    itself runs under a seccomp deny-list. iptables lets the sandbox reach
-   only the broker (or, for `qontain run`, the hosts you list).
+   only the broker, plus any hosts you open with `direct:`.
 2. **The broker.** Every outbound request, tool call and agent-to-agent
    message goes through one broker on the host. It knows which agent sent
    each request (by sandbox address, or on macOS by a per-agent socket),
@@ -192,10 +192,15 @@ ports:
 
 permissions:
   network:
-    outbound:
-      - api.anthropic.com    # resolved at start; everything else is denied
+    outbound:                # through the broker: metered and budgeted
+      - api.anthropic.com
+    direct: []               # opened in the firewall for non-HTTP needs; not metered
+  tools_allowed: [web-search]
 
 budget:
+  max_tokens: 100000
+  max_cost_usd: 1.00
+  max_tool_calls: 50
   max_duration_secs: 3600
   on_exceed: stop            # or: warn, pause
 
@@ -208,13 +213,12 @@ sudo qontain run researcher:0.1      # -d to detach, -p host:container
 qontain push researcher:0.1 ghcr.io/you/researcher:0.1   # any OCI registry
 ```
 
-`qontain run` gives an agent its sandbox, network allowlist and time limit.
-Token, cost and tool-call budgets, brokered tools, wires and the flight
-recorder come from the broker, which `qontain compose` starts. A one-agent
-compose file gets them for a single agent.
+`qontain run` starts a broker for the agent, so budgets, brokered tools and
+the flight recorder apply to a single agent just as they do in a topology.
+`--budget-tokens` and `--budget-cost` override the Qontainfile.
 
-Agent code keeps its model SDK; under compose its base URLs point at the
-broker. For tools, wires and typed refusals there are small SDKs for
+Agent code keeps its model SDK; its base URLs already point at the broker.
+For tools, wires and typed refusals there are small SDKs for
 [Python](sdk/python) and [TypeScript](sdk/typescript), both with no
 dependencies, and for [Rust](crates/qontain-sdk):
 
@@ -284,16 +288,17 @@ qontain kill-all                                   # stop every agent on the hos
 |---|---|---|---|---|
 | Kernel | Shared with host | Own guest kernel | Own guest kernel | Shared with host |
 | Namespaces, cgroup, seccomp | Yes | Yes, around the VMM | No | Docker defaults |
-| Direct egress | Blocked (iptables) | Blocked (iptables) | Impossible: no network device | **Not blocked** |
+| Direct egress | Blocked (iptables) | Blocked (iptables) | Impossible: no network device | Blocked on Linux (internal network); **not on macOS** |
 | Brokered egress, tools, wires | Allowlist, budgets, recorder | Same | Same | Same |
 | Host services | Only the broker | Only the broker | Unreachable | Reachable |
 | Published ports | `127.0.0.1` only | `127.0.0.1` only | `127.0.0.1` only | `127.0.0.1` only |
 
 What qontain does not do:
 
-- **The docker backend is governance only.** Its agents can open direct
-  connections that bypass the broker. Use it for development, or where your
-  platform already isolates containers.
+- **The docker backend isolates less.** Agents share the host kernel and
+  can reach services listening on the host. On macOS, where Docker runs in
+  a VM, they can also open direct connections that bypass the broker. Use
+  it for development, or where your platform already isolates containers.
 - **On macOS the VMM process is not sandboxed.** A guest escape would run as
   your user.
 - **No secret management.** Whatever you put in an agent's environment, the
@@ -343,8 +348,6 @@ qontain is pre-1.0. The isolation and broker paths are covered by more than
 370 tests and the end-to-end suites above, but the spec format may still
 change. Known gaps:
 
-- `qontain run` starts no broker, so its `--budget-tokens` and
-  `--budget-cost` flags have no effect. Use a compose file for budgets.
 - Compose `image:` is an OCI image; it does not yet resolve images built
   with `qontain build`.
 - Accepted in specs but not enforced: `permissions.filesystem`,

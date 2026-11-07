@@ -128,8 +128,14 @@ pub struct Permissions {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkPermissions {
+    /// Hosts the agent may reach through the broker, which meters, budgets
+    /// and records every request.
     #[serde(default)]
     pub outbound: Vec<String>,
+    /// Hosts or addresses opened in the sandbox firewall for direct
+    /// connections, bypassing the broker: for non-HTTP needs. Not metered.
+    #[serde(default)]
+    pub direct: Vec<String>,
     #[serde(default = "default_true")]
     pub deny_all_except_ports: bool,
 }
@@ -138,6 +144,7 @@ impl Default for NetworkPermissions {
     fn default() -> Self {
         Self {
             outbound: Vec::new(),
+            direct: Vec::new(),
             deny_all_except_ports: true,
         }
     }

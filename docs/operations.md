@@ -37,9 +37,10 @@ boundary and scope budgets to it.
   proxy you run and secure.
 - Native and microVM agents can reach the host only on the broker port and
   in replies to connections the host opened; every other host service is
-  closed to them. Docker-backend agents are not restricted this way, and can
-  also open direct outbound connections: the broker governs only what is
-  sent through it.
+  closed to them. Docker-backend agents can reach services listening on the
+  host. On Linux each one gets an internal network whose only reachable
+  address is the broker; on macOS they can also open direct outbound
+  connections, and the broker governs only what is sent through it.
 - The broker and `qontain dashboard` listen on loopback and on agent-facing
   internal addresses only.
 

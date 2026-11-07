@@ -22,7 +22,7 @@ sleep "${HOLD_SECS:-0}"
 EOF
 chmod 755 "$work/probe.sh"
 
-qontainfile() { # name isolation outbound
+qontainfile() { # name isolation direct-egress-allowlist
   cat > "$work/$1.yaml" <<EOF
 name: $1
 version: "0.1"
@@ -37,7 +37,7 @@ volumes:
   - $work:/probe
 permissions:
   network:
-    outbound: $3
+    direct: $3
 env:
   HOLD_SECS: "${4:-0}"
 entrypoint: /probe/probe.sh

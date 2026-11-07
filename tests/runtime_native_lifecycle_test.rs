@@ -38,6 +38,7 @@ async fn container_runtime_lifecycle_with_mock_native_backend() {
         network: None,
         detach: true,
         broker_port: None,
+        broker: None,
     };
     let id = runtime
         .start_agent(&agent_spec("lifecycle-agent"), &config)

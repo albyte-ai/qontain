@@ -111,7 +111,7 @@ volumes:
   - $work:/probe
 permissions:
   network:
-    outbound: ["1.1.1.1"]
+    direct: ["1.1.1.1"]
 env:
   HOST_IP: "$host_ip"
 entrypoint: /probe/$2
