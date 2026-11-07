@@ -165,29 +165,70 @@ fn rejects_dotdot_and_absolute_paths() {
 }
 
 #[test]
-fn writes_through_an_escaping_parent_symlink_fail_and_create_nothing_outside() {
-    let w = World::new();
-    let host = w.host_str();
-    for (link, target) in [
-        ("h", host.as_str()),
-        ("r", "../host"),
-        ("deep", "a/../../../host"),
+fn writes_through_escaping_parent_symlinks_land_inside_the_root() {
+    let host = World::new().host_str();
+    let rerooted = host.trim_start_matches('/').to_string();
+    for (target, landed) in [
+        ("/", ""),
+        (host.as_str(), rerooted.as_str()),
+        ("../host", "host"),
+        ("a/../../../host", "host"),
     ] {
-        let err = w
-            .apply(&[
-                E::Symlink(link, target),
-                E::File(&format!("{link}/x/y"), b"pwned", 0o644),
-            ])
-            .unwrap_err();
-        assert!(
-            matches!(OciError::find(&err), Some(OciError::Invalid(_))),
-            "{link}: {err:#}"
-        );
-        let err = w
-            .apply(&[E::Dir(&format!("{link}/etc/sub"), 0o755)])
-            .unwrap_err();
-        assert!(format!("{err:#}").contains("symlink"), "{err:#}");
+        let w = World::new();
+        let target = target.replace(&host, &w.host_str());
+        let landed = landed.replace(&rerooted, w.host_str().trim_start_matches('/'));
+        w.apply(&[E::Symlink("h", &target), E::File("h/x/y", b"inside", 0o644)])
+            .unwrap();
+        w.apply(&[E::Dir("h/etc/sub", 0o755)]).unwrap();
+        let base = w.root.join(&landed);
+        assert_eq!(fs::read(base.join("x/y")).unwrap(), b"inside", "{target}");
+        assert!(base.join("etc/sub").is_dir(), "{target}");
+        assert!(fs::symlink_metadata(w.root.join("h")).unwrap().is_symlink());
         w.assert_host_untouched();
+    }
+}
+
+#[test]
+fn usual_base_image_symlinks_resolve_inside_the_root() {
+    let w = World::new();
+    w.apply(&[
+        E::Dir("run", 0o755),
+        E::Symlink("var/run", "/run"),
+        E::Symlink("var/lock", "/run/lock"),
+        E::Dir("usr/bin", 0o755),
+        E::Symlink("bin", "usr/bin"),
+        E::Symlink("a", "../../../../etc"),
+    ])
+    .unwrap();
+    w.apply(&[
+        E::File("var/run/x", b"r", 0o644),
+        E::File("var/lock/l", b"l", 0o644),
+        E::File("bin/sh", b"sh", 0o755),
+        E::File("a/passwd", b"root", 0o644),
+    ])
+    .unwrap();
+    assert_eq!(fs::read(w.root.join("run/x")).unwrap(), b"r");
+    assert_eq!(fs::read(w.root.join("run/lock/l")).unwrap(), b"l");
+    assert_eq!(fs::read(w.root.join("usr/bin/sh")).unwrap(), b"sh");
+    assert_eq!(fs::read(w.root.join("etc/passwd")).unwrap(), b"root");
+    w.assert_host_untouched();
+}
+
+#[test]
+fn symlink_loops_are_an_error() {
+    let w = World::new();
+    w.apply(&[
+        E::Symlink("a", "b"),
+        E::Symlink("b", "/a"),
+        E::Symlink("self", "self"),
+    ])
+    .unwrap();
+    for path in ["a/x", "self/x"] {
+        let err = w.apply(&[E::File(path, b"", 0o644)]).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("too many levels of symlinks"),
+            "{err:#}"
+        );
     }
 }
 
@@ -276,20 +317,25 @@ fn whiteouts_only_hide_lower_layers() {
 }
 
 #[test]
-fn whiteouts_through_escaping_symlinks_fail_and_delete_nothing() {
+fn whiteouts_through_escaping_symlinks_only_touch_the_root() {
     let w = World::new();
+    let mirror = w.root.join(w.host_str().trim_start_matches('/'));
+    let lower = |w: &World| {
+        fs::create_dir_all(mirror.join("etc")).unwrap();
+        fs::write(mirror.join("etc/passwd"), b"in root").unwrap();
+        fs::create_dir_all(w.root.join("host/etc")).unwrap();
+    };
     w.apply(&[E::Symlink("h", &w.host_str()), E::Symlink("r", "../host")])
         .unwrap();
-    for whiteout in [
-        "h/.wh.etc",
-        "h/etc/.wh.passwd",
-        "h/.wh..wh..opq",
-        "r/.wh.etc",
+    for (whiteout, gone) in [
+        ("h/.wh.etc", mirror.join("etc")),
+        ("h/etc/.wh.passwd", mirror.join("etc/passwd")),
+        ("h/.wh..wh..opq", mirror.join("etc")),
+        ("r/.wh.etc", w.root.join("host/etc")),
     ] {
-        assert!(
-            w.apply(&[E::File(whiteout, b"", 0o644)]).is_err(),
-            "{whiteout}"
-        );
+        lower(&w);
+        w.apply(&[E::File(whiteout, b"", 0o644)]).unwrap();
+        assert!(fs::symlink_metadata(&gone).is_err(), "{whiteout}");
         w.assert_host_untouched();
     }
 }
@@ -408,6 +454,22 @@ fn app_layers_refuse_whiteouts_and_symlinks_out() {
     );
     w.apply_with(&[E::Symlink("lib/ok", "../agent.py")], app())
         .unwrap();
+
+    let image = World::new();
+    image
+        .apply(&[E::Symlink("h", "/"), E::Symlink("up", "../..")])
+        .unwrap();
+    for path in ["h/x", "up/x"] {
+        let err = Extractor::new(&image.root, app())
+            .unwrap()
+            .apply_layer(
+                &gz(&tar(&[E::File(path, b"", 0o644)]))[..],
+                Compression::Gzip,
+            )
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("symlink"), "{path}: {err:#}");
+    }
+    assert!(!image.has("x"));
     w.assert_host_untouched();
 }
 
@@ -426,17 +488,45 @@ fn host_writes_beneath_a_rootfs_never_follow_its_symlinks() {
     let helper = w.root.join(".qontain/qontain-guest");
     assert_eq!(fs::read(&helper).unwrap(), b"helper");
     assert_eq!(fs::metadata(&helper).unwrap().mode() & 0o7777, 0o755);
-    assert!(
-        root.write_file_beneath("escape/etc/passwd", &mut &b"x"[..], 0o644)
-            .is_err()
-    );
-    assert!(root.open_beneath("escape/etc/passwd").is_err());
+    root.write_file_beneath("escape/etc/passwd", &mut &b"x"[..], 0o644)
+        .unwrap();
+    let mirrored = w
+        .root
+        .join(w.host_str().trim_start_matches('/'))
+        .join("etc/passwd");
+    assert_eq!(fs::read(&mirrored).unwrap(), b"x");
     let mut text = String::new();
+    root.open_beneath("escape/etc/passwd")
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
+    assert_eq!(text, "x");
+    text.clear();
     root.open_beneath(".qontain/qontain-guest")
         .unwrap()
         .read_to_string(&mut text)
         .unwrap();
     assert_eq!(text, "helper");
+    assert!(
+        root.open_beneath("escape").is_err(),
+        "final symlink refused"
+    );
+    w.assert_host_untouched();
+}
+
+#[test]
+fn a_helper_dir_symlinked_to_etc_gets_the_helper_inside_the_root() {
+    let w = World::new();
+    w.apply(&[E::Dir("etc", 0o755), E::Symlink(".qontain", "/etc")])
+        .unwrap();
+    Rootfs::open(&w.root)
+        .unwrap()
+        .write_file_beneath("/.qontain/qontain-guest", &mut &b"helper"[..], 0o755)
+        .unwrap();
+    assert_eq!(
+        fs::read(w.root.join("etc/qontain-guest")).unwrap(),
+        b"helper"
+    );
     w.assert_host_untouched();
 }
 
