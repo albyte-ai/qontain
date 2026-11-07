@@ -9,7 +9,8 @@
 //! - macOS: an APFS clone (`cp -c`), which shares blocks until written.
 //!
 //! Only the vsock microVM backend builds a whole root this way; the native
-//! sandbox only needs the upper directory.
+//! sandbox gives each agent its own overlay itself (qontain-native's
+//! managed layer under /run/qontain/layers).
 #![cfg_attr(not(krun_any), allow(dead_code))]
 
 use anyhow::{Context, Result};
@@ -227,37 +228,6 @@ fn teardown(layout: &RootLayout) {
     }
 }
 
-/// The overlay upper directory a native (TSI) agent's writes go to, so the
-/// sandbox can mount the cached image read-only beneath it.
-///
-/// The sandbox crate does not take an upper directory yet; until it does
-/// this only creates and removes the directory.
-#[derive(Debug)]
-pub(crate) struct UpperDir(PathBuf);
-
-impl UpperDir {
-    pub(crate) fn create(run_dir: &Path) -> Result<Self> {
-        let layout = RootLayout::in_run_dir(run_dir);
-        let _ = std::fs::remove_dir_all(&layout.upper);
-        std::fs::create_dir_all(&layout.upper)
-            .with_context(|| format!("cannot create {}", layout.upper.display()))?;
-        Ok(Self(layout.upper))
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for UpperDir {
-    fn drop(&mut self) {
-        if !has_mounts_under(&self.0) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-}
-
 /// Remove a whole run directory left behind by a dead agent.
 pub(crate) fn remove_run_dir(run_dir: &Path) {
     let layout = RootLayout::in_run_dir(run_dir);
@@ -333,15 +303,5 @@ mod tests {
         assert!(mounts_under(info, Path::new("/home/u/.qontain/run/a")));
         assert!(!mounts_under(info, Path::new("/home/u/.qontain/run/b")));
         assert!(mounts_under(info, Path::new("/home/u/with space")));
-    }
-
-    #[test]
-    fn the_upper_dir_is_created_and_removed() {
-        let run = tempfile::tempdir().unwrap();
-        let upper = UpperDir::create(run.path()).unwrap();
-        assert!(upper.path().is_dir());
-        let path = upper.path().to_path_buf();
-        drop(upper);
-        assert!(!path.exists());
     }
 }
