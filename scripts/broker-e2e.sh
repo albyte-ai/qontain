@@ -63,7 +63,7 @@ agents:
     isolation: microvm
     entrypoint: /probe/agent.sh
     volumes:
-      - $work:/probe
+      - $work:/probe:ro
     tools:
       - lookup
     outbound:
@@ -167,7 +167,7 @@ runtime:
   isolation: microvm
 model: none
 volumes:
-  - $work:/probe
+  - $work:/probe:ro
 tools: [lookup]
 permissions:
   network:

@@ -34,7 +34,7 @@ runtime:
     cpus: 1.0
 model: none
 volumes:
-  - $work:/probe
+  - $work:/probe:ro
 permissions:
   network:
     direct: $3

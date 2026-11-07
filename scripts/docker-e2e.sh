@@ -60,7 +60,7 @@ runtime:
   isolation: container
 model: none
 volumes:
-  - $work:/probe
+  - $work:/probe:ro
 env:
   HOST_IP: "$host_ip"
 tools: [lookup]
