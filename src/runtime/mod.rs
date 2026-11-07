@@ -27,9 +27,7 @@ pub mod types;
 
 pub use container::ContainerRuntime;
 pub use paths::RuntimePaths;
-pub use types::{
-    AgentInspectInfo, AgentInstance, NetworkStats, PortInfo, TokenUsage, ToolCallRecord,
-};
+pub use types::{AgentInspectInfo, AgentInstance, PortInfo};
 
 use crate::spec::AgentSpec;
 use crate::state::AgentState;
@@ -68,13 +66,6 @@ pub trait Runtime: Send + Sync {
     async fn start_agent(&self, spec: &AgentSpec, config: &StartConfig) -> Result<String>;
     async fn stop_agent(&self, id_or_name: &str, force: bool, timeout: u64) -> Result<()>;
     async fn list_agents(&self, include_stopped: bool) -> Result<Vec<AgentInstance>>;
-    async fn logs(
-        &self,
-        id_or_name: &str,
-        follow: bool,
-        tail: &str,
-        ports_only: bool,
-    ) -> Result<()>;
     async fn inspect(&self, id_or_name: &str) -> Result<AgentInspectInfo>;
     async fn attach(&self, container_id: &str) -> Result<()>;
 
@@ -88,6 +79,13 @@ pub trait Runtime: Send + Sync {
     /// been reaped yet is not running.
     async fn is_agent_running(&self, _id_or_name: &str) -> Result<bool> {
         Ok(false)
+    }
+
+    /// The last `tail` lines a docker agent's container wrote. Agents in a
+    /// native sandbox or microVM have no runtime-held log: detached ones
+    /// write theirs to a file the CLI reads.
+    async fn container_logs(&self, id_or_name: &str, _tail: usize) -> Result<Vec<String>> {
+        anyhow::bail!("this runtime keeps no container logs for {id_or_name}")
     }
 
     /// Freeze the agent in place, e.g. when its budget is exceeded.

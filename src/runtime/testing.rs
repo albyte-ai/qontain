@@ -32,16 +32,6 @@ impl Runtime for MockRuntime {
         Ok(self.agents.clone())
     }
 
-    async fn logs(
-        &self,
-        _id_or_name: &str,
-        _follow: bool,
-        _tail: &str,
-        _ports_only: bool,
-    ) -> Result<()> {
-        Ok(())
-    }
-
     async fn inspect(&self, _id_or_name: &str) -> Result<AgentInspectInfo> {
         match &self.inspect_result {
             Some(info) => Ok(info.clone()),
@@ -139,10 +129,6 @@ impl Runtime for RecordingRuntime {
 
     async fn list_agents(&self, _include_stopped: bool) -> Result<Vec<AgentInstance>> {
         Ok(Vec::new())
-    }
-
-    async fn logs(&self, _: &str, _: bool, _: &str, _: bool) -> Result<()> {
-        Ok(())
     }
 
     async fn inspect(&self, id_or_name: &str) -> Result<AgentInspectInfo> {

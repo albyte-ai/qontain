@@ -1,15 +1,9 @@
 //! `ContainerRuntime`: the runtime that starts agents on whichever backend
 //! their isolation asks for, and holds what keeps them alive.
 //!
-//! The trait and report types now live in `runtime` itself; they are
-//! re-exported here so `runtime::container::...` imports keep working
-//! until the CLI switches to `runtime::...`.
 
-pub use super::testing::MockRuntime;
-pub use super::types::{
-    AgentInspectInfo, AgentInstance, NetworkStats, PortInfo, TokenUsage, ToolCallRecord,
-};
-pub use super::{BrokerHandle, Runtime, StartConfig};
+use super::types::{AgentInspectInfo, AgentInstance, PortInfo};
+use super::{Runtime, StartConfig};
 
 use super::backend::{self, Backend};
 use super::names::{Claim, NameReservation, NamesLock};
@@ -189,25 +183,16 @@ impl Runtime for ContainerRuntime {
         Ok(result)
     }
 
-    async fn logs(
-        &self,
-        id_or_name: &str,
-        follow: bool,
-        tail: &str,
-        ports_only: bool,
-    ) -> Result<()> {
-        let _ = (follow, ports_only);
+    async fn container_logs(&self, id_or_name: &str, tail: usize) -> Result<Vec<String>> {
         #[cfg(feature = "docker")]
         if let Some(docker) = &self.docker {
-            let tail_n = tail.parse::<u64>().unwrap_or(100);
-            for line in docker.logs(id_or_name, tail_n).await? {
-                println!("{line}");
-            }
-            return Ok(());
+            return docker.logs(id_or_name, tail as u64).await;
         }
-        let _ = (id_or_name, tail);
-        println!("(no logs available - agent runtime not yet connected)");
-        Ok(())
+        let _ = tail;
+        anyhow::bail!(
+            "{id_or_name} is a docker agent, but docker is not available to this qontain \
+             (built without the docker feature, or the daemon is unreachable)"
+        )
     }
 
     async fn inspect(&self, id_or_name: &str) -> Result<AgentInspectInfo> {
@@ -217,24 +202,9 @@ impl Runtime for ContainerRuntime {
                 Liveness::Exited => "stopped",
                 Liveness::Unknown => "unknown",
             };
-            let usage = crate::state::usage::UsageStore::new()
-                .and_then(|store| store.get(&agent.name))
-                .unwrap_or_default();
             return Ok(AgentInspectInfo {
                 status: status.to_string(),
                 ports: agent.ports.iter().copied().map(PortInfo::tcp).collect(),
-                network_stats: NetworkStats {
-                    bytes_in: usage.bytes_in,
-                    bytes_out: usage.bytes_out,
-                    active_connections: 0,
-                },
-                token_usage: TokenUsage {
-                    total_tokens: usage.total_tokens(),
-                    prompt_tokens: usage.prompt_tokens,
-                    completion_tokens: usage.completion_tokens,
-                    total_cost: usage.cost_usd,
-                },
-                recent_tool_calls: vec![],
                 budget: agent.budget,
                 id: agent.id,
                 name: agent.name,
@@ -253,9 +223,6 @@ impl Runtime for ContainerRuntime {
                 status: info.status,
                 started_at: info.started_at,
                 ports: vec![],
-                network_stats: NetworkStats::default(),
-                token_usage: TokenUsage::default(),
-                recent_tool_calls: vec![],
                 budget: None,
             });
         }

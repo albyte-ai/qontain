@@ -31,10 +31,20 @@ pub async fn execute(args: LogsArgs) -> anyhow::Result<()> {
 
     if !path.exists() {
         if registered.as_ref().is_some_and(|a| a.isolation == "docker") {
-            return super::runtime()
+            if args.follow {
+                anyhow::bail!(
+                    "--follow is not supported for docker agents; use `docker logs -f {name}`"
+                );
+            }
+            let lines = super::runtime()
                 .await?
-                .logs(name.as_str(), args.follow, &args.tail.to_string(), false)
-                .await;
+                .container_logs(name.as_str(), args.tail)
+                .await?;
+            let mut out = std::io::stdout().lock();
+            for line in lines {
+                writeln!(out, "{}", sanitize(line.trim_end_matches(['\r', '\n'])))?;
+            }
+            return Ok(());
         }
         anyhow::bail!(
             "no logs for {name}: only detached agents (`qontain run -d`) keep a log, at {}; \
