@@ -353,3 +353,33 @@ async fn metrics_auth_flag_noop_without_token() {
         200
     );
 }
+
+#[tokio::test]
+async fn the_broker_token_is_accepted_in_its_own_header_or_as_any_case_bearer() {
+    let dir = tempfile::tempdir().unwrap();
+    let up = upstream().await;
+    let broker = EgressBroker::new_insecure_for_tests(
+        UsageStore::with_path(dir.path().join("u.json")).unwrap(),
+    )
+    .with_auth_token(Some("s3cret".into()));
+    broker.register(policy(&up)).await;
+    let addr = serve(broker).await;
+    let url = format!("http://{}/egress/127.0.0.1:{}/v1/messages", addr, up.port());
+    let c = reqwest::Client::new();
+    for (header, value, status) in [
+        ("x-qontain-token", "s3cret", 200),
+        ("x-qontain-token", "wrong", 401),
+        ("authorization", "bearer s3cret", 200),
+        ("authorization", "BEARER s3cret", 200),
+        ("authorization", "Bearer s3cret-but-longer", 401),
+    ] {
+        let resp = c
+            .post(&url)
+            .header(header, value)
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), status, "{header}: {value}");
+    }
+}

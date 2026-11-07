@@ -208,7 +208,12 @@ fn events_list_run_roundtrip_via_eventlog_create() {
     }
 
     let log = qontain::state::events::EventLog::create("run-home").unwrap();
-    log.append("egress", "a", serde_json::json!({"host": "x"}));
+    log.append(
+        qontain::state::events::EventKind::Egress,
+        qontain::state::events::Outcome::Ok,
+        "a",
+        serde_json::json!({"host": "x"}),
+    );
 
     let runs = qontain::state::events::EventLog::list_runs().unwrap();
     assert!(runs.contains(&"run-home".to_string()));

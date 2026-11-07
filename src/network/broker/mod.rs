@@ -1,0 +1,570 @@
+//! The egress broker: the semantic gateway every agent's outbound LLM/API
+//! call, tool call and agent-to-agent message goes through, which is what
+//! makes attribution, allowlisting, token metering and budget admission
+//! possible at all.
+//!
+//! Agents address it as `http://<broker>/egress/{host}/{path...}`; the broker
+//! forwards to `https://{host}/{path...}` and relays the response. LLM SDKs
+//! need no code changes: qontain injects e.g.
+//! `ANTHROPIC_BASE_URL=http://<broker>/egress/api.anthropic.com`.
+
+mod admission;
+mod attribution;
+mod auth;
+mod channels;
+mod control;
+mod egress;
+mod headers;
+mod host;
+mod meter_tap;
+mod replay;
+mod tools;
+
+pub use attribution::RegistrationGuard;
+pub use auth::TOKEN_HEADER;
+pub use host::{egress_host, host_allowed};
+pub use replay::ReplayCache;
+
+use crate::network::metrics::BrokerMetrics;
+use crate::spec::Budget;
+use crate::state::events::{EventKind, EventLog, Outcome};
+use crate::state::usage::UsageStore;
+use anyhow::Result;
+use axum::body::Body;
+use axum::http::{Response, StatusCode};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, OnceLock};
+use tokio::sync::RwLock;
+
+/// A declared agent-to-agent channel: messages may flow from `from_agent`'s
+/// named output to `to_agent`'s endpoint. Anything not declared is denied.
+#[derive(Debug, Clone)]
+pub struct Wire {
+    pub from_agent: String,
+    pub channel: String,
+    pub to_agent: String,
+    /// Where the destination agent listens, e.g. "10.200.2.2:8080".
+    pub to_addr: String,
+    /// Optional payload contract. Non-conforming messages are rejected
+    /// with 422 before delivery and recorded in the flight recorder.
+    pub schema: Option<serde_json::Value>,
+}
+
+/// Per-agent egress policy registered with the broker at agent start.
+#[derive(Debug, Clone)]
+pub struct AgentPolicy {
+    pub agent_name: String,
+    /// Source IPs attributed to this agent (container IP, plus loopback in
+    /// single-agent dev mode).
+    pub source_ips: Vec<String>,
+    /// Hostnames the agent may reach, with their subdomains: "anthropic.com"
+    /// matches "api.anthropic.com" but never "evil-anthropic.com".
+    pub allowed_hosts: Vec<String>,
+    pub budget: Option<Budget>,
+    /// Tools this agent may invoke via the broker's /tools endpoint.
+    pub tools_allowed: Vec<String>,
+}
+
+/// The agent label for requests no registered agent can be found for. Agent
+/// names cannot contain `<`, so it never names a real agent.
+pub const UNKNOWN_AGENT: &str = "<unknown>";
+
+/// Bodies archived per egress event in the flight recorder. Larger responses
+/// are still relayed whole, but are recorded truncated and cannot be
+/// replayed.
+const MAX_RECORDED_BODY: usize = 256 * 1024;
+
+/// Default ceiling for request bodies, and for tool and channel responses
+/// the broker has to buffer.
+const DEFAULT_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+/// The body ceiling configured by `QONTAIN_MAX_REQUEST_BYTES`.
+pub fn max_body_bytes_from(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(DEFAULT_MAX_BODY_BYTES)
+}
+
+/// Everything the request handlers share.
+struct BrokerState {
+    attribution: attribution::Attribution,
+    wires: RwLock<HashMap<(String, String), Wire>>,
+    usage: UsageStore,
+    client: reqwest::Client,
+    upstream_scheme: &'static str,
+    events: OnceLock<Arc<EventLog>>,
+    replay: OnceLock<ReplayCache>,
+    metrics: Arc<BrokerMetrics>,
+    auth_token: Option<String>,
+    control_token: Option<String>,
+    metrics_auth: bool,
+    tripped: Arc<AtomicBool>,
+    tool_endpoints: HashMap<String, String>,
+    max_body_bytes: usize,
+}
+
+impl BrokerState {
+    fn log(&self, kind: EventKind, outcome: Outcome, agent: &str, detail: serde_json::Value) {
+        if let Some(log) = self.events.get() {
+            log.append(kind, outcome, agent, detail);
+        }
+    }
+
+    fn is_tripped(&self) -> bool {
+        self.tripped.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// The broker. Configure it with the `with_*` methods before binding it.
+pub struct EgressBroker {
+    state: Arc<BrokerState>,
+}
+
+impl EgressBroker {
+    pub fn new(usage: UsageStore) -> Self {
+        Self::with_scheme(usage, "https")
+    }
+
+    /// For tests only: forwards upstream over plain HTTP so a test can stand
+    /// in a local upstream. Never use this outside tests; real brokers always
+    /// use TLS.
+    pub fn new_insecure_for_tests(usage: UsageStore) -> Self {
+        Self::with_scheme(usage, "http")
+    }
+
+    fn with_scheme(usage: UsageStore, upstream_scheme: &'static str) -> Self {
+        if let Err(e) = usage.preload() {
+            tracing::error!(error = %e, "Could not load recorded usage; budgets start from zero");
+        }
+        Self {
+            state: Arc::new(BrokerState {
+                attribution: attribution::Attribution::default(),
+                wires: RwLock::default(),
+                usage,
+                // Redirects are relayed, not followed: following one would
+                // send the request, and the agent's API key, to an unvetted
+                // host.
+                client: reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .connect_timeout(std::time::Duration::from_secs(10))
+                    .read_timeout(std::time::Duration::from_secs(300))
+                    .build()
+                    .expect("reqwest client with static configuration"),
+                upstream_scheme,
+                events: OnceLock::new(),
+                replay: OnceLock::new(),
+                metrics: Arc::new(BrokerMetrics::new()),
+                auth_token: None,
+                control_token: None,
+                metrics_auth: false,
+                tripped: Arc::new(AtomicBool::new(false)),
+                tool_endpoints: HashMap::new(),
+                max_body_bytes: max_body_bytes_from(
+                    std::env::var("QONTAIN_MAX_REQUEST_BYTES").ok().as_deref(),
+                ),
+            }),
+        }
+    }
+
+    fn configure(&mut self) -> &mut BrokerState {
+        Arc::get_mut(&mut self.state).expect("configure the broker before serving it")
+    }
+
+    /// Require the broker token on egress, channels and tools, presented as
+    /// `X-Qontain-Token` or as `Authorization: Bearer`. An empty token means
+    /// no auth, so an empty environment variable cannot create a broker
+    /// nobody can authenticate to.
+    pub fn with_auth_token(mut self, token: Option<String>) -> Self {
+        self.configure().auth_token = token.filter(|t| !t.is_empty());
+        self
+    }
+
+    /// The operator credential for changing the circuit breaker. Never given
+    /// to agents; without it the breaker cannot be changed over HTTP.
+    pub fn with_control_token(mut self, token: Option<String>) -> Self {
+        self.configure().control_token = token.filter(|t| !t.is_empty());
+        self
+    }
+
+    /// Also require the broker token on `/metrics` (default off, so scraping
+    /// works unchanged). No effect unless an auth token is set.
+    pub fn with_metrics_auth(mut self, require: bool) -> Self {
+        self.configure().metrics_auth = require;
+        self
+    }
+
+    /// The host-side HTTP endpoint serving a tool. Tools without one fall
+    /// back to the `QONTAIN_TOOL_<NAME>` environment variable.
+    pub fn with_tool_endpoint(mut self, tool: &str, endpoint: &str) -> Self {
+        self.configure()
+            .tool_endpoints
+            .insert(tool.to_string(), endpoint.to_string());
+        self
+    }
+
+    /// Ceiling for request bodies and buffered tool/channel responses.
+    pub fn with_max_body_bytes(mut self, bytes: usize) -> Self {
+        self.configure().max_body_bytes = bytes.max(1);
+        self
+    }
+
+    /// Answer egress from a recording instead of the live upstream.
+    pub fn with_replay(mut self, cache: ReplayCache) -> Self {
+        let _ = self.configure().replay.set(cache);
+        self
+    }
+
+    pub fn metrics(&self) -> Arc<BrokerMetrics> {
+        self.state.metrics.clone()
+    }
+
+    /// The circuit-breaker flag. Storing `true` makes the broker deny every
+    /// protected request with 503.
+    pub fn breaker(&self) -> Arc<AtomicBool> {
+        self.state.tripped.clone()
+    }
+
+    /// This broker's usage store.
+    pub fn usage(&self) -> &UsageStore {
+        &self.state.usage
+    }
+
+    /// Attach the flight recorder. Only the first log attached is used.
+    pub async fn attach_event_log(&self, log: Arc<EventLog>) {
+        if self.state.events.set(log).is_err() {
+            tracing::warn!("A flight recorder is already attached; ignoring another");
+        }
+    }
+
+    /// Enter replay mode; prefer `with_replay`. Only the first cache is used.
+    pub async fn enable_replay(&self, cache: ReplayCache) {
+        if self.state.replay.set(cache).is_err() {
+            tracing::warn!("Replay is already enabled; ignoring another cache");
+        }
+    }
+
+    /// Declare an allowed agent-to-agent wire. Each (agent, channel) has one
+    /// destination; declaring a second is an error.
+    pub async fn try_add_wire(&self, wire: Wire) -> Result<()> {
+        let key = (wire.from_agent.clone(), wire.channel.clone());
+        let mut wires = self.state.wires.write().await;
+        if let Some(existing) = wires.get(&key) {
+            anyhow::bail!(
+                "Channel '{}.{}' is already wired to '{}'",
+                wire.from_agent,
+                wire.channel,
+                existing.to_agent
+            );
+        }
+        wires.insert(key, wire);
+        Ok(())
+    }
+
+    /// `try_add_wire`, logging a duplicate instead of returning it.
+    pub async fn add_wire(&self, wire: Wire) {
+        if let Err(e) = self.try_add_wire(wire).await {
+            tracing::error!(error = %e, "Wire not added");
+        }
+    }
+
+    /// Register (or replace) an agent's policy, keyed by its source IPs. The
+    /// agent's previous addresses stop being attributed to it. An address
+    /// another agent already holds is refused.
+    pub async fn try_register(&self, policy: AgentPolicy) -> Result<()> {
+        self.state.attribution.register(policy).await
+    }
+
+    /// `try_register`, logging a refusal instead of returning it.
+    pub async fn register(&self, policy: AgentPolicy) {
+        let agent = policy.agent_name.clone();
+        if let Err(e) = self.try_register(policy).await {
+            tracing::error!(%agent, error = %e, "Agent policy not registered");
+        }
+    }
+
+    pub async fn unregister(&self, agent_name: &str) {
+        self.state.attribution.unregister(agent_name).await;
+    }
+
+    /// Announce an agent whose policy is registered once its address is
+    /// known. Until the returned guard is dropped (whether or not the agent
+    /// started), requests from unknown addresses wait for registrations
+    /// instead of being refused.
+    pub fn expect_registration(&self) -> RegistrationGuard {
+        RegistrationGuard::new(self.state.clone())
+    }
+
+    /// Ends one expected registration announced by a guard that was not kept.
+    /// Prefer dropping the guard.
+    pub fn registration_done(&self) {
+        self.state.attribution.done();
+    }
+
+    /// Bind a TCP listener. Returns the bound address (useful with port 0).
+    pub async fn bind(&self, addr: SocketAddr) -> Result<(SocketAddr, BoundBroker)> {
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let local = listener.local_addr()?;
+        tracing::info!(%local, "Egress broker listening");
+        Ok((
+            local,
+            BoundBroker {
+                listener,
+                router: self.make_service(),
+            },
+        ))
+    }
+
+    /// Serve one agent on a Unix socket. Every request on it is attributed
+    /// to `attributed_as`, the address that agent's policy is registered
+    /// under. Used where agents have no IP of their own (macOS microVMs).
+    /// The socket is private to the user (0600); an existing socket at
+    /// `path` is replaced, anything else there is an error.
+    pub async fn bind_unix(
+        &self,
+        path: &std::path::Path,
+        attributed_as: SocketAddr,
+    ) -> Result<BoundUnixBroker> {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        if let Some(dir) = path.parent() {
+            crate::state::paths::create_private_dir(dir)?;
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_socket() => std::fs::remove_file(path)?,
+            Ok(_) => anyhow::bail!(
+                "Refusing to replace {}: it exists and is not a socket",
+                path.display()
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let inner = tokio::net::UnixListener::bind(path)?;
+        std::fs::set_permissions(
+            path,
+            std::fs::Permissions::from_mode(crate::state::paths::PRIVATE_FILE_MODE),
+        )?;
+        tracing::info!(path = %path.display(), %attributed_as, "Egress broker listening on unix socket");
+        Ok(BoundUnixBroker {
+            listener: AttributedUnixListener {
+                inner,
+                addr: attributed_as,
+            },
+            router: self.make_service(),
+        })
+    }
+
+    fn make_service(&self) -> Service {
+        use axum::routing::{any, get, post};
+        axum::Router::new()
+            .route("/healthz", get(|| async { "ok" }))
+            .route("/metrics", get(control::handle_metrics))
+            .route(
+                "/control/breaker",
+                get(control::handle_breaker_get).post(control::handle_breaker_post),
+            )
+            .route("/egress/{host}/{*path}", any(egress::handle_egress))
+            .route("/egress/{host}", any(egress::handle_egress_root))
+            .route("/egress/{host}/", any(egress::handle_egress_root))
+            .route("/channels/{channel}", post(channels::handle_channel))
+            .route("/tools/{tool}", post(tools::handle_tool))
+            .layer(axum::extract::DefaultBodyLimit::max(
+                self.state.max_body_bytes,
+            ))
+            .with_state(self.state.clone())
+            .into_make_service_with_connect_info::<SocketAddr>()
+    }
+}
+
+type Service =
+    axum::extract::connect_info::IntoMakeServiceWithConnectInfo<axum::Router, SocketAddr>;
+
+/// A broker bound to one agent's Unix socket; see `EgressBroker::bind_unix`.
+pub struct BoundUnixBroker {
+    listener: AttributedUnixListener,
+    router: Service,
+}
+
+impl BoundUnixBroker {
+    pub async fn serve(self) -> Result<()> {
+        use axum::serve::ListenerExt;
+        axum::serve(self.listener.tap_io(|_| {}), self.router).await?;
+        Ok(())
+    }
+}
+
+/// Unix listener that reports a fixed peer address for every connection.
+struct AttributedUnixListener {
+    inner: tokio::net::UnixListener,
+    addr: SocketAddr,
+}
+
+impl axum::serve::Listener for AttributedUnixListener {
+    type Io = tokio::net::UnixStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.inner.accept().await {
+                Ok((stream, _)) => return (stream, self.addr),
+                Err(e) => {
+                    tracing::warn!(error = %e, "unix socket accept failed");
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        Ok(self.addr)
+    }
+}
+
+/// A broker bound to a socket, ready to serve. Split from `bind` so callers
+/// can learn the port before the serve future is polled.
+pub struct BoundBroker {
+    listener: tokio::net::TcpListener,
+    router: Service,
+}
+
+impl BoundBroker {
+    pub async fn serve(self) -> Result<()> {
+        axum::serve(self.listener, self.router).await?;
+        Ok(())
+    }
+}
+
+/// A short id for one broker request, threaded through its log lines and
+/// flight-recorder events.
+fn next_req_id() -> String {
+    format!("req-{}", uuid::Uuid::new_v4().simple())
+}
+
+fn deny(status: StatusCode, message: &str) -> Response<Body> {
+    deny_body(
+        status,
+        serde_json::json!({"error": {"type": "qontain_egress_denied", "message": message}}),
+    )
+}
+
+fn deny_with_detail(
+    status: StatusCode,
+    message: &str,
+    detail: serde_json::Value,
+) -> Response<Body> {
+    deny_body(
+        status,
+        serde_json::json!({
+            "error": {"type": "qontain_egress_denied", "message": message, "detail": detail}
+        }),
+    )
+}
+
+fn deny_body(status: StatusCode, body: serde_json::Value) -> Response<Body> {
+    let mut response = Response::new(Body::from(body.to_string()));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    response
+}
+
+/// Why a buffered relay (tool backend, destination agent) failed.
+#[derive(Debug)]
+enum RelayError {
+    TooLarge,
+    Read(reqwest::Error),
+}
+
+impl std::fmt::Display for RelayError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RelayError::TooLarge => f.write_str("response exceeded the size limit"),
+            RelayError::Read(e) => write!(f, "response could not be read: {e}"),
+        }
+    }
+}
+
+/// Read a response body of at most `limit` bytes.
+async fn read_capped(
+    response: reqwest::Response,
+    limit: usize,
+) -> std::result::Result<axum::body::Bytes, RelayError> {
+    use futures_util::StreamExt;
+    if response
+        .content_length()
+        .is_some_and(|len| len > limit as u64)
+    {
+        return Err(RelayError::TooLarge);
+    }
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(RelayError::Read)?;
+        if body.len() + chunk.len() > limit {
+            return Err(RelayError::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body.into())
+}
+
+fn relay_failed(error: &RelayError, what: &str) -> Response<Body> {
+    match error {
+        RelayError::TooLarge => deny(
+            StatusCode::BAD_GATEWAY,
+            &format!("{what} response exceeded the broker's size limit"),
+        ),
+        RelayError::Read(_) => deny(
+            StatusCode::BAD_GATEWAY,
+            &format!("{what} response could not be read"),
+        ),
+    }
+}
+
+/// A buffered response with the upstream status and content type.
+fn relay(
+    status: StatusCode,
+    content_type: Option<axum::http::HeaderValue>,
+    body: axum::body::Bytes,
+) -> Response<Body> {
+    let mut response = Response::new(Body::from(body));
+    *response.status_mut() = status;
+    if let Some(ct) = content_type {
+        response
+            .headers_mut()
+            .insert(axum::http::header::CONTENT_TYPE, ct);
+    }
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn body_ceiling_comes_from_the_environment_value_or_the_default() {
+        assert_eq!(max_body_bytes_from(None), DEFAULT_MAX_BODY_BYTES);
+        assert_eq!(max_body_bytes_from(Some("1048576")), 1_048_576);
+        assert_eq!(max_body_bytes_from(Some("0")), DEFAULT_MAX_BODY_BYTES);
+        assert_eq!(max_body_bytes_from(Some("lots")), DEFAULT_MAX_BODY_BYTES);
+    }
+
+    #[tokio::test]
+    async fn denials_are_valid_json_whatever_the_message() {
+        let response = deny(StatusCode::FORBIDDEN, "quote \" and \\ backslash");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"]["message"], "quote \" and \\ backslash");
+    }
+
+    #[test]
+    fn request_ids_are_unique() {
+        let ids: std::collections::HashSet<_> = (0..1000).map(|_| next_req_id()).collect();
+        assert_eq!(ids.len(), 1000);
+    }
+}

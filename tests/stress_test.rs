@@ -1,5 +1,4 @@
-//! Concurrency stress regression: the broker's gates (auth, circuit
-//! breaker) must hold under load, not just in single-request tests.
+//! The broker's gates (auth, circuit breaker) hold under concurrent load.
 //!
 //! The upstream COUNTS actual arrivals, so we can prove things the response
 //! codes alone can't: that no request physically reached the upstream after
@@ -46,11 +45,11 @@ fn policy(up: &SocketAddr) -> AgentPolicy {
     }
 }
 
-/// INVARIANT: once the breaker is tripped, NO further request may reach the
-/// upstream. Trip it mid-burst and compare upstream arrivals against the
-/// number of 200s the clients actually observed.
+/// Trip the breaker while a burst is in flight: every request sent after
+/// the trip is refused, and the upstream sees exactly the requests that
+/// succeeded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn no_request_reaches_upstream_after_breaker_trips() {
+async fn tripping_the_breaker_mid_burst_stops_every_later_request() {
     let dir = tempfile::tempdir().unwrap();
     let hits = Arc::new(AtomicU64::new(0));
     let up = counting_upstream(hits.clone()).await;
@@ -67,85 +66,56 @@ async fn no_request_reaches_upstream_after_breaker_trips() {
     tokio::spawn(async move {
         let _ = bound.serve().await;
     });
-
     let url = format!("http://{}/egress/127.0.0.1:{}/v1/messages", addr, up.port());
 
-    // Fire a sustained burst; trip the breaker partway through.
-    // Two deterministic waves around the trip, so the test isn't a race
-    // against a sleep: wave 1 (breaker closed) should mostly succeed, wave 2
-    // (breaker tripped) must be entirely denied and add ZERO upstream hits.
-    let ok = Arc::new(AtomicU64::new(0));
-    let denied = Arc::new(AtomicU64::new(0));
-
-    let burst = |n: usize, url: String, ok: Arc<AtomicU64>, denied: Arc<AtomicU64>| async move {
-        let mut handles = Vec::new();
-        for _ in 0..n {
-            let u = url.clone();
-            let ok = ok.clone();
-            let denied = denied.clone();
-            handles.push(tokio::spawn(async move {
-                let c = reqwest::Client::new();
-                if let Ok(r) = c.post(&u).body("{}").send().await {
-                    let st = r.status().as_u16();
-                    let _ = r.bytes().await; // drain so metering completes
-                    match st {
-                        200 => ok.fetch_add(1, Ordering::SeqCst),
-                        503 => denied.fetch_add(1, Ordering::SeqCst),
-                        _ => 0,
-                    };
-                }
-            }));
-        }
-        for h in handles {
-            let _ = h.await;
-        }
-    };
-
-    // --- Wave 1: breaker closed ---
-    burst(60, url.clone(), ok.clone(), denied.clone()).await;
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    let hits_after_wave1 = hits.load(Ordering::SeqCst);
-    let ok_after_wave1 = ok.load(Ordering::SeqCst);
-    assert!(ok_after_wave1 > 0, "wave 1 should have succeeded");
-
-    // --- Trip, then Wave 2: breaker open ---
+    // Senders run continuously; each records whether the breaker was
+    // already tripped when it sent, and the status it got.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut senders = Vec::new();
+    for _ in 0..16 {
+        let (url, breaker, stop) = (url.clone(), breaker.clone(), stop.clone());
+        senders.push(tokio::spawn(async move {
+            let client = reqwest::Client::new();
+            let mut results = Vec::new();
+            while !stop.load(Ordering::SeqCst) {
+                let tripped_before = breaker.load(Ordering::SeqCst);
+                let status = client.post(&url).body("{}").send().await.unwrap().status();
+                results.push((tripped_before, status.as_u16()));
+            }
+            results
+        }));
+    }
+    while hits.load(Ordering::SeqCst) < 50 {
+        tokio::task::yield_now().await;
+    }
     breaker.store(true, Ordering::SeqCst);
-    burst(60, url.clone(), ok.clone(), denied.clone()).await;
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let hits_at_trip = hits.load(Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    stop.store(true, Ordering::SeqCst);
 
-    // Nothing from wave 2 may have reached the upstream.
-    let hits_after_wave2 = hits.load(Ordering::SeqCst);
-    assert_eq!(
-        hits_after_wave2, hits_after_wave1,
-        "requests reached the upstream AFTER the breaker tripped \
-         ({hits_after_wave1} -> {hits_after_wave2})"
-    );
-    // And no wave-2 request reported success.
-    assert_eq!(
-        ok.load(Ordering::SeqCst),
-        ok_after_wave1,
-        "a request succeeded after the breaker tripped"
-    );
-
-    let observed_ok = ok.load(Ordering::SeqCst);
-    let observed_denied = denied.load(Ordering::SeqCst);
+    let mut ok = 0u64;
+    let mut after_trip = 0;
+    for sender in senders {
+        for (tripped_before, status) in sender.await.unwrap() {
+            if tripped_before {
+                after_trip += 1;
+                assert_eq!(status, 503, "a request sent after the trip was not refused");
+            }
+            if status == 200 {
+                ok += 1;
+            }
+        }
+    }
     let upstream_hits = hits.load(Ordering::SeqCst);
-
-    eprintln!(
-        "STRESS breaker: 200s={observed_ok} 503s={observed_denied} upstream_hits={upstream_hits}"
-    );
-
-    // The breaker definitely tripped, so some requests must have been denied.
-    assert!(observed_denied > 0, "breaker never denied anything");
-    // CRITICAL: the upstream must never have been hit more times than the
-    // clients got 200s. A greater count means a request was forwarded and
-    // then reported as denied — i.e. the gate leaked real spend.
+    assert!(after_trip > 0, "no request was sent after the trip");
+    assert!(ok >= 50);
+    // Requests already past the gate when the breaker tripped may finish;
+    // nothing else reaches the upstream.
+    assert_eq!(upstream_hits, ok, "a refused request reached the upstream");
     assert!(
-        upstream_hits <= observed_ok,
-        "upstream hit {upstream_hits} times but only {observed_ok} succeeded — \
-         requests leaked upstream past the breaker"
+        upstream_hits <= hits_at_trip + 16,
+        "{upstream_hits} > {hits_at_trip} + 16 in flight"
     );
-    // And the breaker stays tripped afterwards.
     assert!(breaker.load(Ordering::SeqCst));
 }
 
@@ -202,7 +172,6 @@ async fn unauthenticated_requests_never_reach_upstream_under_load() {
     for h in handles {
         let _ = h.await;
     }
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
     let authed = authed_ok.load(Ordering::SeqCst);
     let rejected = unauthed_401.load(Ordering::SeqCst);

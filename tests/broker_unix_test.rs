@@ -56,3 +56,27 @@ async fn unix_socket_requests_are_attributed_to_the_socket_agent() {
     assert_eq!(status, 403, "{body}");
     assert!(body.contains("unknown source"), "{body}");
 }
+
+#[tokio::test]
+async fn the_socket_is_private_and_only_an_old_socket_is_replaced() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let broker = EgressBroker::new_insecure_for_tests(
+        UsageStore::with_path(dir.path().join("usage.json")).unwrap(),
+    );
+    let addr: std::net::SocketAddr = "0.77.1.2:0".parse().unwrap();
+
+    let sock = dir.path().join("agent.sock");
+    drop(broker.bind_unix(&sock, addr).await.unwrap());
+    let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    // A stale socket from an earlier run is replaced.
+    broker.bind_unix(&sock, addr).await.unwrap();
+
+    // Anything else at the path is left alone.
+    let file = dir.path().join("precious");
+    std::fs::write(&file, "data").unwrap();
+    let err = broker.bind_unix(&file, addr).await.err().unwrap();
+    assert!(err.to_string().contains("not a socket"), "{err}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "data");
+}

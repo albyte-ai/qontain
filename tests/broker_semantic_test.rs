@@ -3,7 +3,7 @@
 
 use qontain::network::broker::{AgentPolicy, EgressBroker, ReplayCache, Wire};
 use qontain::spec::{Budget, BudgetAction};
-use qontain::state::events::{EventLog, kind};
+use qontain::state::events::{EventKind, EventLog, Outcome};
 use qontain::state::usage::UsageStore;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -125,7 +125,16 @@ async fn mock_tool_backend() -> SocketAddr {
     let addr = listener.local_addr().unwrap();
     let app = axum::Router::new().route(
         "/",
-        axum::routing::post(|body: String| async move { format!("tool-result: {}", body) }),
+        axum::routing::post(|headers: axum::http::HeaderMap, body: String| async move {
+            let content_type = headers
+                .get("content-type")
+                .map(|v| v.to_str().unwrap().to_string())
+                .unwrap_or_default();
+            (
+                [("content-type", "application/x-tool-result")],
+                format!("tool-result ({content_type}): {body}"),
+            )
+        }),
     );
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
@@ -137,13 +146,10 @@ async fn mock_tool_backend() -> SocketAddr {
 async fn tool_call_dispatches_to_registered_backend() {
     let dir = tempfile::tempdir().unwrap();
     let backend = mock_tool_backend().await;
-    // SAFETY: test-only env mutation; tool name unique to this test
-    unsafe {
-        std::env::set_var("QONTAIN_TOOL_SEARCH_ALPHA", format!("http://{}/", backend));
-    }
 
     let usage = UsageStore::with_path(dir.path().join("usage.json")).unwrap();
-    let broker = EgressBroker::new_insecure_for_tests(usage);
+    let broker = EgressBroker::new_insecure_for_tests(usage)
+        .with_tool_endpoint("search-alpha", &format!("http://{backend}/"));
     broker
         .register(loopback_policy("worker", None, vec!["search-alpha".into()]))
         .await;
@@ -151,13 +157,17 @@ async fn tool_call_dispatches_to_registered_backend() {
 
     let resp = reqwest::Client::new()
         .post(format!("http://{}/tools/search-alpha", addr))
-        .body("query: rust containers")
+        .header("content-type", "application/json")
+        .body(r#"{"query":"rust containers"}"#)
         .send()
         .await
         .unwrap();
 
     assert_eq!(resp.status(), 200);
-    assert!(resp.text().await.unwrap().contains("tool-result"));
+    // Content types cross the broker in both directions.
+    assert_eq!(resp.headers()["content-type"], "application/x-tool-result");
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("tool-result (application/json)"), "{body}");
 }
 
 #[tokio::test]
@@ -185,13 +195,11 @@ async fn tool_call_denied_when_not_in_tools_allowed() {
 async fn tool_call_denied_once_max_tool_calls_reached() {
     let dir = tempfile::tempdir().unwrap();
     let backend = mock_tool_backend().await;
-    unsafe {
-        std::env::set_var("QONTAIN_TOOL_SEARCH_BETA", format!("http://{}/", backend));
-    }
 
     let usage_path = dir.path().join("usage.json");
     let usage = UsageStore::with_path(usage_path.clone()).unwrap();
-    let broker = EgressBroker::new_insecure_for_tests(usage);
+    let broker = EgressBroker::new_insecure_for_tests(usage)
+        .with_tool_endpoint("search-beta", &format!("http://{backend}/"));
 
     let budget = Budget {
         max_tokens: None,
@@ -308,10 +316,14 @@ async fn flight_recorder_captures_egress_and_replay_serves_it() {
         .await
         .unwrap();
     assert_eq!(live.status(), 200);
+    let _ = live.text().await.unwrap();
 
     // The event log captured the exchange, including the response body
     let events = EventLog::read_at(&events_path).unwrap();
-    let egress: Vec<_> = events.iter().filter(|e| e.kind == kind::EGRESS).collect();
+    let egress: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == EventKind::Egress)
+        .collect();
     assert_eq!(egress.len(), 1);
     assert!(
         egress[0]
@@ -322,47 +334,47 @@ async fn flight_recorder_captures_egress_and_replay_serves_it() {
             .contains("recorded answer")
     );
 
-    // --- Replay run: upstream is gone, responses come from the recording ---
+    // --- Replay run: responses come from the recording, never upstream ---
     let usage2 = UsageStore::with_path(dir.path().join("usage2.json")).unwrap();
-    let replay_broker = EgressBroker::new_insecure_for_tests(usage2);
+    let replay_broker =
+        EgressBroker::new_insecure_for_tests(usage2).with_replay(ReplayCache::from_events(&events));
     replay_broker
         .register(AgentPolicy {
             agent_name: "researcher".into(),
             source_ips: vec!["127.0.0.1".into()],
-            allowed_hosts: vec!["anywhere.example.com".into()],
+            allowed_hosts: vec![format!("127.0.0.1:{}", upstream.port())],
             budget: None,
             tools_allowed: vec![],
         })
         .await;
-    replay_broker
-        .enable_replay(ReplayCache::from_events(&events))
-        .await;
     let replay_addr = serve(replay_broker).await;
+    let replay_url = format!(
+        "http://{}/egress/127.0.0.1:{}/v1/messages",
+        replay_addr,
+        upstream.port()
+    );
 
-    let replayed = client
+    // A different path was never recorded.
+    let other = client
         .post(format!(
-            "http://{}/egress/anywhere.example.com/v1/messages",
-            replay_addr
+            "http://{}/egress/127.0.0.1:{}/v1/other",
+            replay_addr,
+            upstream.port()
         ))
         .body("{}")
         .send()
         .await
         .unwrap();
+    assert_eq!(other.status(), 410);
 
+    let replayed = client.post(&replay_url).body("{}").send().await.unwrap();
     assert_eq!(replayed.status(), 200);
     assert_eq!(replayed.headers().get("x-qontain-replay").unwrap(), "1");
+    assert_eq!(replayed.headers()["content-type"], "application/json");
     assert!(replayed.text().await.unwrap().contains("recorded answer"));
 
     // Cache exhausted -> 410, still no upstream contact
-    let exhausted = client
-        .post(format!(
-            "http://{}/egress/anywhere.example.com/v1/messages",
-            replay_addr
-        ))
-        .body("{}")
-        .send()
-        .await
-        .unwrap();
+    let exhausted = client.post(&replay_url).body("{}").send().await.unwrap();
     assert_eq!(exhausted.status(), 410);
 }
 
@@ -390,7 +402,8 @@ async fn flight_recorder_captures_denials() {
 
     let events = EventLog::read_at(&events_path).unwrap();
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].kind, kind::EGRESS_DENIED);
+    assert_eq!(events[0].kind, EventKind::EgressDenied);
+    assert_eq!(events[0].outcome(), Some(Outcome::DeniedNotInAllowlist));
     assert_eq!(events[0].agent, "rogue");
     assert_eq!(
         events[0].detail.get("reason").and_then(|v| v.as_str()),
@@ -509,4 +522,240 @@ async fn schema_rejections_are_recorded_in_flight_recorder() {
             .and_then(|v| v.as_array())
             .is_some_and(|v| !v.is_empty())
     );
+}
+
+/// A tool backend that accepts the connection and drops it without replying.
+async fn dead_tool_backend() -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (sock, _) = listener.accept().await.unwrap();
+            drop(sock);
+        }
+    });
+    addr
+}
+
+fn tool_budget(max: u64) -> Budget {
+    Budget {
+        max_tokens: None,
+        max_cost_usd: None,
+        max_duration_secs: None,
+        max_tool_calls: Some(max),
+        on_exceed: BudgetAction::Stop,
+    }
+}
+
+#[tokio::test]
+async fn failed_tool_calls_do_not_consume_the_tool_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usage.json");
+    let dead = dead_tool_backend().await;
+    let live = mock_tool_backend().await;
+    let broker = EgressBroker::new_insecure_for_tests(UsageStore::with_path(path.clone()).unwrap())
+        .with_tool_endpoint("flaky", &format!("http://{dead}/"))
+        .with_tool_endpoint("ok", &format!("http://{live}/"));
+    broker
+        .register(loopback_policy(
+            "worker",
+            Some(tool_budget(1)),
+            vec!["flaky".into(), "ok".into(), "nowhere".into()],
+        ))
+        .await;
+    let addr = serve(broker).await;
+    let client = reqwest::Client::new();
+    let call = |tool: &str| {
+        client
+            .post(format!("http://{addr}/tools/{tool}"))
+            .body("x")
+            .send()
+    };
+
+    // Neither a missing backend nor an unreachable one spends the one call.
+    for _ in 0..3 {
+        assert_eq!(call("nowhere").await.unwrap().status(), 501);
+        assert_eq!(call("flaky").await.unwrap().status(), 502);
+    }
+    assert_eq!(
+        UsageStore::with_path(path.clone())
+            .unwrap()
+            .get("worker")
+            .unwrap()
+            .tool_calls,
+        0
+    );
+    assert_eq!(call("ok").await.unwrap().status(), 200);
+    assert_eq!(call("ok").await.unwrap().status(), 429);
+    assert_eq!(
+        UsageStore::with_path(path)
+            .unwrap()
+            .get("worker")
+            .unwrap()
+            .tool_calls,
+        1
+    );
+}
+
+/// A backend that answers with `len` bytes.
+async fn sized_backend(len: usize) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = axum::Router::new().fallback(move || async move { "y".repeat(len) });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    addr
+}
+
+#[tokio::test]
+async fn tool_and_channel_responses_over_the_body_limit_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let big = sized_backend(64 * 1024).await;
+    let small = sized_backend(1000).await;
+    let broker = EgressBroker::new_insecure_for_tests(
+        UsageStore::with_path(dir.path().join("u.json")).unwrap(),
+    )
+    .with_max_body_bytes(16 * 1024)
+    .with_tool_endpoint("big", &format!("http://{big}/"))
+    .with_tool_endpoint("small", &format!("http://{small}/"));
+    broker
+        .register(loopback_policy(
+            "worker",
+            None,
+            vec!["big".into(), "small".into()],
+        ))
+        .await;
+    for (channel, to) in [("big", big), ("small", small)] {
+        broker
+            .add_wire(Wire {
+                from_agent: "worker".into(),
+                channel: channel.into(),
+                to_agent: "peer".into(),
+                to_addr: to.to_string(),
+                schema: None,
+            })
+            .await;
+    }
+    let addr = serve(broker).await;
+    let client = reqwest::Client::new();
+    for kind in ["tools", "channels"] {
+        let big = client
+            .post(format!("http://{addr}/{kind}/big"))
+            .body("x")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(big.status(), 502, "{kind}");
+        assert!(big.text().await.unwrap().contains("size limit"));
+        let small = client
+            .post(format!("http://{addr}/{kind}/small"))
+            .body("x")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(small.status(), 200, "{kind}");
+        assert_eq!(small.text().await.unwrap().len(), 1000);
+    }
+}
+
+#[tokio::test]
+async fn a_channel_whose_destination_drops_the_connection_is_a_502() {
+    let dir = tempfile::tempdir().unwrap();
+    let events_path = dir.path().join("run-drop.jsonl");
+    let dead = dead_tool_backend().await;
+    let broker = EgressBroker::new_insecure_for_tests(
+        UsageStore::with_path(dir.path().join("u.json")).unwrap(),
+    );
+    broker
+        .attach_event_log(Arc::new(
+            EventLog::create_at("run-drop", events_path.clone()).unwrap(),
+        ))
+        .await;
+    broker
+        .register(loopback_policy("worker", None, vec![]))
+        .await;
+    broker
+        .add_wire(Wire {
+            from_agent: "worker".into(),
+            channel: "out".into(),
+            to_agent: "peer".into(),
+            to_addr: dead.to_string(),
+            schema: None,
+        })
+        .await;
+    let addr = serve(broker).await;
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/channels/out"))
+        .body("x")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 502);
+    let events = EventLog::read_at(&events_path).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].outcome(), Some(Outcome::DeliveryFailed));
+}
+
+#[tokio::test]
+async fn a_channel_can_be_wired_to_one_destination_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let broker = EgressBroker::new_insecure_for_tests(
+        UsageStore::with_path(dir.path().join("u.json")).unwrap(),
+    );
+    let wire = |to: &str| Wire {
+        from_agent: "a".into(),
+        channel: "out".into(),
+        to_agent: to.into(),
+        to_addr: "127.0.0.1:1".into(),
+        schema: None,
+    };
+    broker.try_add_wire(wire("b")).await.unwrap();
+    let err = broker.try_add_wire(wire("c")).await.unwrap_err();
+    assert!(err.to_string().contains("already wired to 'b'"), "{err}");
+}
+
+#[tokio::test]
+async fn replay_serves_the_recorded_content_type_and_refuses_truncated_recordings() {
+    use qontain::state::events::Event;
+    let recorded = |body: &str, truncated: bool| Event {
+        seq: 0,
+        ts_ms: 0,
+        kind: EventKind::Egress,
+        agent: "r".into(),
+        detail: serde_json::json!({
+            "method": "POST", "host": "api.example.com", "path": "v1/messages",
+            "status": 200, "content_type": "text/event-stream",
+            "response_body": body, "response_truncated": truncated,
+        }),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let broker = EgressBroker::new_insecure_for_tests(
+        UsageStore::with_path(dir.path().join("u.json")).unwrap(),
+    )
+    .with_replay(ReplayCache::from_events(&[
+        recorded("data: one\n\n", false),
+        recorded("data: partial", true),
+    ]));
+    broker
+        .register(AgentPolicy {
+            agent_name: "r".into(),
+            source_ips: vec!["127.0.0.1".into()],
+            allowed_hosts: vec!["api.example.com".into()],
+            budget: None,
+            tools_allowed: vec![],
+        })
+        .await;
+    let addr = serve(broker).await;
+    let client = reqwest::Client::new();
+    let url = format!("http://{addr}/egress/api.example.com/v1/messages");
+
+    let first = client.post(&url).body("{}").send().await.unwrap();
+    assert_eq!(first.status(), 200);
+    assert_eq!(first.headers()["content-type"], "text/event-stream");
+    assert_eq!(first.text().await.unwrap(), "data: one\n\n");
+
+    let truncated = client.post(&url).body("{}").send().await.unwrap();
+    assert_eq!(truncated.status(), 409);
+
+    // GET to the same path is a different request and was never recorded.
+    assert_eq!(client.get(&url).send().await.unwrap().status(), 410);
 }

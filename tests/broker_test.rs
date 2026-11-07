@@ -133,7 +133,7 @@ async fn broker_denies_request_once_token_budget_exhausted() {
     let (upstream, _h) = mock_upstream().await;
 
     let budget = Budget {
-        max_tokens: Some(1500), // upstream returns 1000 tokens per call
+        max_tokens: Some(2200), // upstream returns 1000 tokens per call
         max_cost_usd: None,
         max_duration_secs: None,
         max_tool_calls: None,
@@ -143,27 +143,65 @@ async fn broker_denies_request_once_token_budget_exhausted() {
 
     let client = reqwest::Client::new();
     let url = egress_url(&broker, &upstream, "v1/messages");
+    // Each request is estimated at 4 (body) + 100 (max_tokens) tokens.
+    let body = r#"{"max_tokens":100}"#;
 
-    // First call: under budget (0 < 1500) -> allowed, records 1000 tokens
-    let r1 = client.post(&url).body("{}").send().await.unwrap();
-    assert_eq!(r1.status(), 200);
+    // Recorded usage plus the estimate stays within 2200 after 0, 1000 and
+    // 2000 recorded tokens.
+    for _ in 0..3 {
+        let r = client.post(&url).body(body).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        let _ = r.bytes().await;
+    }
 
-    // Second call: still under (1000 < 1500) -> allowed, records 1000 more
-    let r2 = client.post(&url).body("{}").send().await.unwrap();
-    assert_eq!(r2.status(), 200);
+    // 3000 recorded: denied before anything reaches the upstream.
+    let r4 = client.post(&url).body(body).send().await.unwrap();
+    assert_eq!(r4.status(), 429);
+    assert!(r4.text().await.unwrap().contains("budget exhausted"));
 
-    // Third call: 2000 >= 1500 -> ADMISSION DENIED before any tokens spent
-    let r3 = client.post(&url).body("{}").send().await.unwrap();
-    assert_eq!(r3.status(), 429);
-    assert!(r3.text().await.unwrap().contains("budget exhausted"));
-
-    // Usage stayed at 2 requests — the third never reached the upstream
     let usage = UsageStore::with_path(usage_path)
         .unwrap()
         .get("test-agent")
         .unwrap();
-    assert_eq!(usage.requests, 2);
-    assert_eq!(usage.total_tokens(), 2000);
+    assert_eq!(usage.requests, 3);
+    assert_eq!(usage.total_tokens(), 3000);
+}
+
+#[tokio::test]
+async fn a_request_whose_own_estimate_exceeds_the_budget_is_denied() {
+    let dir = tempfile::tempdir().unwrap();
+    let (upstream, _h) = mock_upstream().await;
+    let budget = Budget {
+        max_tokens: Some(1000),
+        max_cost_usd: None,
+        max_duration_secs: None,
+        max_tool_calls: None,
+        on_exceed: BudgetAction::Stop,
+    };
+    let broker = start_broker(
+        dir.path().join("usage.json"),
+        vec![policy(&upstream, Some(budget))],
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let url = egress_url(&broker, &upstream, "v1/messages");
+
+    // Nothing spent yet, but asking for up to 5000 output tokens could blow
+    // a 1000-token budget on its own.
+    let r = client
+        .post(&url)
+        .body(r#"{"max_tokens":5000}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 429);
+    let r = client
+        .post(&url)
+        .body(r#"{"max_tokens":500}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
 }
 
 #[tokio::test]
@@ -260,26 +298,129 @@ async fn broker_returns_bad_gateway_when_upstream_is_down() {
     assert_eq!(resp.status(), 502);
 }
 
-#[test]
-fn subdomain_matching_respects_dot_boundary() {
-    let p = AgentPolicy {
-        agent_name: "a".into(),
-        source_ips: vec![],
-        allowed_hosts: vec!["anthropic.com".into()],
-        budget: None,
-        tools_allowed: vec![],
-    };
-    // Exposed via the private allows() — test through the public behavior:
-    // we can't call allows() directly, so mirror the rule here to document it.
-    // api.anthropic.com allowed, evil-anthropic.com not.
-    let allowed = |host: &str| {
-        p.allowed_hosts
-            .iter()
-            .any(|a| a == host || host.ends_with(&format!(".{}", a)))
-    };
-    assert!(allowed("anthropic.com"));
-    assert!(allowed("api.anthropic.com"));
-    assert!(!allowed("evil-anthropic.com"));
+#[tokio::test]
+async fn allowlisted_domains_do_not_admit_lookalike_hosts() {
+    let dir = tempfile::tempdir().unwrap();
+    let broker = start_broker(
+        dir.path().join("usage.json"),
+        vec![AgentPolicy {
+            agent_name: "a".into(),
+            source_ips: vec!["127.0.0.1".into()],
+            allowed_hosts: vec!["anthropic.com".into()],
+            budget: None,
+            tools_allowed: vec![],
+        }],
+    )
+    .await;
+    let client = reqwest::Client::new();
+    for host in [
+        "evil-anthropic.com",
+        "anthropic.com.evil.com",
+        "anthropiccom",
+        "com",
+    ] {
+        let resp = client
+            .post(format!("http://{broker}/egress/{host}/v1/messages"))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403, "{host}");
+        assert!(resp.text().await.unwrap().contains("allowlist"), "{host}");
+    }
+    // Subdomains on a label boundary are allowed (no request is sent here:
+    // these names do not resolve in tests).
+    let allow = ["anthropic.com".to_string()];
+    assert!(qontain::network::broker::host_allowed(
+        &allow,
+        "api.anthropic.com"
+    ));
+    assert!(!qontain::network::broker::host_allowed(
+        &allow,
+        "evil-anthropic.com"
+    ));
+}
+
+#[tokio::test]
+async fn re_registering_an_agent_drops_its_previous_addresses() {
+    let dir = tempfile::tempdir().unwrap();
+    let (upstream, _h) = mock_upstream().await;
+    let usage = UsageStore::with_path(dir.path().join("usage.json")).unwrap();
+    let broker = EgressBroker::new_insecure_for_tests(usage);
+    let mut first = policy(&upstream, None);
+    first.source_ips = vec!["127.0.0.1".into(), "10.9.9.9".into()];
+    broker.try_register(first).await.unwrap();
+    let mut moved = policy(&upstream, None);
+    moved.source_ips = vec!["10.9.9.10".into()];
+    broker.try_register(moved).await.unwrap();
+
+    let (addr, bound) = broker
+        .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = bound.serve().await;
+    });
+    let resp = reqwest::Client::new()
+        .post(egress_url(&addr, &upstream, "v1/messages"))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        403,
+        "the agent's old address is still attributed to it"
+    );
+    assert!(resp.text().await.unwrap().contains("unknown source"));
+}
+
+#[tokio::test]
+async fn an_address_cannot_be_attributed_to_two_agents() {
+    let dir = tempfile::tempdir().unwrap();
+    let (upstream, _h) = mock_upstream().await;
+    let broker = EgressBroker::new_insecure_for_tests(
+        UsageStore::with_path(dir.path().join("u.json")).unwrap(),
+    );
+    broker.try_register(policy(&upstream, None)).await.unwrap();
+    let mut other = policy(&upstream, None);
+    other.agent_name = "impostor".into();
+    let err = broker.try_register(other.clone()).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("already attributed to agent 'test-agent'"),
+        "{err}"
+    );
+
+    // The reserved label for unattributed requests cannot name an agent.
+    other.agent_name = qontain::network::broker::UNKNOWN_AGENT.into();
+    other.source_ips = vec!["10.1.1.1".into()];
+    assert!(broker.try_register(other).await.is_err());
+
+    // The refused registration changed nothing: requests are still the
+    // original agent's.
+    let (addr, bound) = broker
+        .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = bound.serve().await;
+    });
+    let resp = reqwest::Client::new()
+        .post(egress_url(&addr, &upstream, "v1/messages"))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        UsageStore::with_path(dir.path().join("u.json"))
+            .unwrap()
+            .get("test-agent")
+            .unwrap()
+            .requests,
+        1
+    );
 }
 
 #[tokio::test]
@@ -375,11 +516,12 @@ async fn egress_to_a_host_root_is_policy_checked_and_relayed() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 404);
-    let events = std::fs::read_to_string(dir.path().join("usage.json")).unwrap_or_default();
-    assert!(
-        events.contains("test-agent"),
-        "root request was not metered: {events}"
-    );
+    let _ = resp.bytes().await;
+    let usage = UsageStore::with_path(dir.path().join("usage.json"))
+        .unwrap()
+        .get("test-agent")
+        .unwrap();
+    assert_eq!(usage.requests, 1, "root request was not metered");
 }
 
 #[tokio::test]
@@ -405,7 +547,7 @@ async fn requests_during_registration_wait_for_the_agent_policy() {
     assert!(started.elapsed() < std::time::Duration::from_secs(1));
 
     // An agent is starting: its first request waits and is attributed.
-    broker.expect_registration();
+    let guard = broker.expect_registration();
     let late = broker.clone();
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -417,20 +559,64 @@ async fn requests_during_registration_wait_for_the_agent_policy() {
             tools_allowed: vec![],
         })
         .await;
-        late.registration_done();
+        drop(guard);
     });
     let resp = client.post(&url).body("{}").send().await.unwrap();
     assert_eq!(resp.status(), 403);
     assert!(resp.text().await.unwrap().contains("allowlist"));
 
-    // Done more often than expected never underflows.
+    // Ending a registration more often than one was announced never
+    // underflows into a wait: an unknown source is again refused at once.
     broker.registration_done();
     broker.registration_done();
+    broker.unregister("late").await;
+    let started = std::time::Instant::now();
     let resp = client
         .post(format!("http://{addr}/tools/x"))
         .body("{}")
         .send()
         .await
         .unwrap();
-    assert_ne!(resp.status(), 200);
+    assert_eq!(resp.status(), 403);
+    assert!(resp.text().await.unwrap().contains("unknown source"));
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn a_start_that_fails_ends_the_wait_as_soon_as_its_guard_drops() {
+    let dir = tempfile::tempdir().unwrap();
+    let usage = UsageStore::with_path(dir.path().join("usage.json")).unwrap();
+    let broker = std::sync::Arc::new(EgressBroker::new_insecure_for_tests(usage));
+    let (addr, bound) = broker
+        .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = bound.serve().await;
+    });
+
+    let guard = broker.expect_registration();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // The agent never started; nothing is registered.
+        drop(guard);
+    });
+    let started = std::time::Instant::now();
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/egress/example.com/x"))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    let waited = started.elapsed();
+    assert_eq!(resp.status(), 403);
+    assert!(resp.text().await.unwrap().contains("unknown source"));
+    assert!(
+        waited >= std::time::Duration::from_millis(250),
+        "did not wait: {waited:?}"
+    );
+    assert!(
+        waited < std::time::Duration::from_secs(2),
+        "kept waiting after the start was abandoned: {waited:?}"
+    );
 }

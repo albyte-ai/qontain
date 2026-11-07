@@ -1,10 +1,5 @@
-//! Regression: the broker must accept large (>2MB) request bodies — LLM
-//! vision/large-context requests exceed axum's 2MB default and were
-//! rejected with 413 before reaching admission. A configurable ceiling
-//! (QONTAIN_MAX_REQUEST_BYTES, default 32MB) still bounds memory.
-//!
-//! Single sequential test: QONTAIN_MAX_REQUEST_BYTES is process-global, so
-//! the accept-large and enforce-ceiling cases must not run in parallel.
+//! The broker accepts request bodies well past axum's 2 MB default (vision
+//! and long-context requests need it) and still enforces a ceiling.
 use qontain::network::broker::{AgentPolicy, EgressBroker};
 use qontain::state::usage::UsageStore;
 use std::net::SocketAddr;
@@ -26,14 +21,15 @@ async fn echo_upstream() -> SocketAddr {
     a
 }
 
-async fn start_broker(up: SocketAddr) -> SocketAddr {
+async fn post(max_body_bytes: Option<usize>, len: usize) -> (u16, String, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
-    // keep tempdir alive for the process
-    std::mem::forget(dir.path().to_path_buf());
-    let broker = EgressBroker::new_insecure_for_tests(
-        UsageStore::with_path(std::env::temp_dir().join(format!("qbl-{}.json", up.port())))
-            .unwrap(),
+    let up = echo_upstream().await;
+    let mut broker = EgressBroker::new_insecure_for_tests(
+        UsageStore::with_path(dir.path().join("u.json")).unwrap(),
     );
+    if let Some(max) = max_body_bytes {
+        broker = broker.with_max_body_bytes(max);
+    }
     broker
         .register(AgentPolicy {
             agent_name: "a".into(),
@@ -50,11 +46,7 @@ async fn start_broker(up: SocketAddr) -> SocketAddr {
     tokio::spawn(async move {
         let _ = bound.serve().await;
     });
-    addr
-}
-
-async fn post(addr: SocketAddr, up: SocketAddr, len: usize) -> u16 {
-    reqwest::Client::new()
+    let resp = reqwest::Client::new()
         .post(format!(
             "http://{}/egress/127.0.0.1:{}/v1/messages",
             addr,
@@ -63,34 +55,20 @@ async fn post(addr: SocketAddr, up: SocketAddr, len: usize) -> u16 {
         .body("x".repeat(len))
         .send()
         .await
-        .unwrap()
-        .status()
-        .as_u16()
+        .unwrap();
+    let status = resp.status().as_u16();
+    (status, resp.text().await.unwrap(), dir)
 }
 
 #[tokio::test]
-async fn request_body_limit_accepts_large_but_enforces_ceiling() {
-    // --- Default (32MB) ceiling: a 5MB body (> axum's 2MB default) is
-    // accepted and forwarded. ---
-    let up = echo_upstream().await;
-    let addr = start_broker(up).await;
-    assert_eq!(
-        post(addr, up, 5 * 1024 * 1024).await,
-        200,
-        "5MB body rejected under default ceiling"
-    );
+async fn bodies_larger_than_axums_default_are_forwarded_whole() {
+    let (status, body, _dir) = post(None, 5 * 1024 * 1024).await;
+    assert_eq!(status, 200, "5MB body rejected under the default ceiling");
+    assert_eq!(body, format!("got {}", 5 * 1024 * 1024));
+}
 
-    // --- Low ceiling: a body over QONTAIN_MAX_REQUEST_BYTES is rejected
-    // (413), proving the bound is enforced, not unbounded. Set BEFORE the
-    // broker binds so the limit layer picks it up. ---
-    unsafe {
-        std::env::set_var("QONTAIN_MAX_REQUEST_BYTES", "1048576"); // 1 MB
-    }
-    let up2 = echo_upstream().await;
-    let addr2 = start_broker(up2).await;
-    let status = post(addr2, up2, 2 * 1024 * 1024).await;
-    unsafe {
-        std::env::remove_var("QONTAIN_MAX_REQUEST_BYTES");
-    }
-    assert_eq!(status, 413, "2MB body not rejected by 1MB ceiling");
+#[tokio::test]
+async fn bodies_over_the_configured_ceiling_are_refused() {
+    let (status, _, _dir) = post(Some(1024 * 1024), 2 * 1024 * 1024).await;
+    assert_eq!(status, 413, "2MB body not rejected by a 1MB ceiling");
 }
