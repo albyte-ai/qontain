@@ -223,6 +223,39 @@ fn a_read_only_root_rejects_writes() {
     assert!(!fixture.rootfs().join("scratch/probe").exists());
 }
 
+/// As root, images live in `/root/.qontain/images`: directories the
+/// workload's uid cannot search, and namespace root cannot either.
+#[test]
+fn an_image_under_a_directory_the_workload_cannot_search_still_runs() {
+    if !privileged() {
+        return;
+    }
+    let fixture = Fixture::new("private");
+    let private = fixture.base.join("private");
+    std::fs::create_dir(&private).unwrap();
+    std::fs::write(private.join("secret"), "x").unwrap();
+    let rootfs = private.join("images/rootfs");
+    std::fs::create_dir(private.join("images")).unwrap();
+    std::fs::rename(fixture.rootfs(), &rootfs).unwrap();
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut config = fixture.config("root-private", "echo ok > /out/ok");
+    config.root_path = rootfs.display().to_string();
+    for rootfs_mode in [RootfsMode::default(), RootfsMode::ReadOnly] {
+        let options = SandboxOptions {
+            rootfs: rootfs_mode,
+            ..SandboxOptions::default()
+        };
+        let _ = std::fs::remove_file(fixture.out().join("ok"));
+        let mut sandbox = NativeContainer::start_with(&config, &options).unwrap();
+        assert_eq!(sandbox.wait().unwrap(), 0);
+        assert_eq!(fixture.read("ok").trim(), "ok");
+    }
+    // Nothing was changed on the host.
+    let mode = std::fs::metadata(&private).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    assert!(private.join("secret").exists());
+}
+
 #[test]
 fn a_volume_target_behind_an_image_symlink_is_refused() {
     if !privileged() {

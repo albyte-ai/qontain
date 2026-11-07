@@ -35,6 +35,8 @@ pub const MANAGED_LAYER_ROOT: &str = "/run/qontain/layers";
 /// Size of the sandbox's /tmp and /dev/shm.
 pub const TMPFS_OPTIONS: &CStr = c"size=64m";
 const DEV_TMPFS_OPTIONS: &CStr = c"mode=755,size=64k";
+/// The tmpfs covering a host directory above the image root: directories only.
+const SHADOW_TMPFS_OPTIONS: &CStr = c"mode=755,size=64k";
 const DEVPTS_OPTIONS: &CStr = c"newinstance,ptmxmode=0666,mode=0620";
 /// Host device nodes bind-mounted into the sandbox's /dev. Not /dev/tty:
 /// that is the host's controlling terminal.
@@ -206,6 +208,102 @@ pub(crate) struct MountPlan {
     system_mounts: bool,
     volumes: Vec<VolumePlan>,
     proc_dir: CString,
+    shadow: Option<Shadow>,
+}
+
+/// The topmost host directory above the image root that the workload's uid
+/// cannot search (e.g. /root, holding `~/.qontain/images`), and the path
+/// from it down to the root. The workload's uid is an unprivileged host uid
+/// of its own, and the namespace's capabilities do not apply to host-owned
+/// directories, so neither init's pivot nor a VMM could reach the root.
+struct Shadow {
+    ancestor: CString,
+    components: Vec<CString>,
+}
+
+/// The topmost ancestor of `root` (not `/`, not `root` itself) without
+/// search permission for others, and the components from it to `root`.
+fn unsearchable_ancestor(root: &Path) -> Result<Option<(PathBuf, Vec<std::ffi::OsString>)>> {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::fs::canonicalize(root)
+        .map_err(|e| anyhow!("Root filesystem path {}: {e}", root.display()))?;
+    let mut prefix = PathBuf::from("/");
+    let components: Vec<_> = root.components().skip(1).collect();
+    for (i, component) in components
+        .iter()
+        .enumerate()
+        .take(components.len().saturating_sub(1))
+    {
+        prefix.push(component);
+        let mode = std::fs::metadata(&prefix)
+            .map_err(|e| anyhow!("{}: {e}", prefix.display()))?
+            .permissions()
+            .mode();
+        if mode & 0o001 == 0 {
+            let rest = components[i + 1..]
+                .iter()
+                .map(|c| c.as_os_str().to_owned())
+                .collect();
+            return Ok(Some((prefix, rest)));
+        }
+    }
+    Ok(None)
+}
+
+impl Shadow {
+    fn new(root: &Path) -> Result<Option<Self>> {
+        let Some((ancestor, components)) = unsearchable_ancestor(root)? else {
+            return Ok(None);
+        };
+        let cstring = |bytes: &[u8]| {
+            CString::new(bytes).map_err(|_| anyhow!("path contains a NUL byte: {}", root.display()))
+        };
+        Ok(Some(Self {
+            ancestor: cstring(ancestor.as_os_str().as_bytes())?,
+            components: components
+                .iter()
+                .map(|c| cstring(c.as_bytes()))
+                .collect::<Result<_>>()?,
+        }))
+    }
+
+    /// Cover the ancestor with a tmpfs holding only the path down to the
+    /// root, and bind the prepared root (with its submounts) back there: the
+    /// root keeps its path, and the rest of the ancestor, such as the
+    /// user's credentials beside `~/.qontain`, is hidden from the sandbox.
+    /// Runs as host root in the sandbox's private mount namespace.
+    fn mount(&self, root: &OwnedFd) -> Result<(), Fail> {
+        let stage = Stage::HideHostAncestor;
+        let ancestor = open_dir(libc::AT_FDCWD, &self.ancestor, stage)?;
+        mount_at(
+            c"tmpfs",
+            &ancestor,
+            c"tmpfs",
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+            SHADOW_TMPFS_OPTIONS,
+            stage,
+        )?;
+        // Re-open: the old fd still refers to the directory under the tmpfs.
+        let ancestor = open_dir(libc::AT_FDCWD, &self.ancestor, stage)?;
+        let target = open_in_root(&ancestor, &self.components, true)?;
+        let (source, target) = (
+            FdPath::new(root.as_raw_fd()),
+            FdPath::new(target.as_raw_fd()),
+        );
+        check(
+            unsafe {
+                libc::mount(
+                    source.as_ptr(),
+                    target.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_BIND | libc::MS_REC,
+                    std::ptr::null(),
+                )
+            },
+            stage,
+        )
+        .map(|_| ())
+    }
 }
 
 impl MountPlan {
@@ -274,6 +372,7 @@ impl MountPlan {
             system_mounts,
             volumes,
             proc_dir: cstring(&image_root.join("proc"))?,
+            shadow: Shadow::new(image_root)?,
         })
     }
 
@@ -329,6 +428,9 @@ impl MountPlan {
                 },
                 Stage::RemountVolume,
             )?;
+        }
+        if let Some(shadow) = &self.shadow {
+            shadow.mount(&root)?;
         }
         Ok(())
     }
@@ -637,6 +739,30 @@ mod tests {
     fn open_root(dir: &Path) -> OwnedFd {
         let path = CString::new(dir.as_os_str().as_bytes()).unwrap();
         open_dir(libc::AT_FDCWD, &path, Stage::OpenRoot).unwrap()
+    }
+
+    #[test]
+    fn the_topmost_directory_others_cannot_search_is_found_above_the_root() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::fs::canonicalize(temp_root("ancestor")).unwrap();
+        let root = dir.join("home/.qontain/images/x/rootfs");
+        std::fs::create_dir_all(&root).unwrap();
+        let mode = |p: &Path, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+        };
+        assert!(unsearchable_ancestor(&root).unwrap().is_none());
+        // The root itself is not an ancestor: its own mode travels with it.
+        mode(&root, 0o700);
+        assert!(unsearchable_ancestor(&root).unwrap().is_none());
+        mode(&dir.join("home/.qontain"), 0o700);
+        mode(&dir.join("home"), 0o550);
+        let (ancestor, rest) = unsearchable_ancestor(&root).unwrap().unwrap();
+        assert_eq!(ancestor, dir.join("home"));
+        assert_eq!(rest, [".qontain", "images", "x", "rootfs"]);
+        for d in ["home", "home/.qontain"] {
+            mode(&dir.join(d), 0o755);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

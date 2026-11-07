@@ -80,10 +80,11 @@ pub(crate) enum Stage {
     Landlock,
     Seccomp,
     Exec,
+    HideHostAncestor,
 }
 
 impl Stage {
-    const ALL: [Stage; 33] = [
+    const ALL: [Stage; 34] = [
         Stage::UnshareMountNamespace,
         Stage::PrivateMounts,
         Stage::MountOverlay,
@@ -117,6 +118,7 @@ impl Stage {
         Stage::Landlock,
         Stage::Seccomp,
         Stage::Exec,
+        Stage::HideHostAncestor,
     ];
 
     fn from_raw(raw: u32) -> Option<Self> {
@@ -161,6 +163,9 @@ impl Stage {
             Stage::Landlock => "applying the Landlock write policy",
             Stage::Seccomp => "applying the seccomp filter",
             Stage::Exec => "executing the workload",
+            Stage::HideHostAncestor => {
+                "hiding the host directory the workload cannot search above the image root"
+            }
         }
     }
 }
