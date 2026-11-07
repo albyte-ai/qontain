@@ -114,8 +114,8 @@ for pair in "bg-native container" "bg-vm microvm"; do
     failures=$((failures + 1))
   fi
   "$qontain" stop "$1" > /dev/null 2>&1 || true
-  for _ in $(seq 20); do pgrep -f "run $1 --name $1" > /dev/null || break; sleep 1; done
-  if pgrep -f "run $1 --name $1" > /dev/null; then
+  for _ in $(seq 20); do pgrep -f "run --name $1 " > /dev/null || break; sleep 1; done
+  if pgrep -f "run --name $1 " > /dev/null; then
     echo "FAIL $1: background process still alive after stop"
     failures=$((failures + 1))
   else
@@ -174,7 +174,7 @@ for pair in "pub-vm microvm" "pub-native container"; do
     else echo "FAIL $1: host ssh on $target: $(grep "^ssh_$target=" "$log" || echo none)"; failures=$((failures + 1)); fi
   done
   "$qontain" stop "$1" > /dev/null 2>&1 || true
-  for _ in $(seq 20); do pgrep -f "run $1 --name $1" > /dev/null || break; sleep 1; done
+  for _ in $(seq 20); do pgrep -f "run --name $1 " > /dev/null || break; sleep 1; done
 done
 
 # A holder process killed outright leaves its iptables rules behind. The
@@ -184,7 +184,7 @@ sed -i "s|entrypoint: /probe/probe.sh|entrypoint: /probe/trap.sh|" "$work/crash.
 "$qontain" run -d --file "$work/crash.yaml" --name crash crash > "$work/crash.start" 2>&1 || true
 log=$(sed -n 's/.*log \(.*\))$/\1/p' "$work/crash.start")
 for _ in $(seq 30); do grep -q trap-ready "$log" 2>/dev/null && break; sleep 1; done
-pkill -KILL -f "run crash --name crash" || true
+pkill -KILL -f "run --name crash " || true
 for _ in $(seq 20); do ip -br link | grep -q '^qv' || break; sleep 1; done
 stale=$(( $(iptables -S | grep -c 10.200. || true) + $(iptables -t nat -S | grep -c 10.200. || true) ))
 cat > "$work/after.sh" <<'EOF'
