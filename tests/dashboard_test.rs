@@ -77,6 +77,17 @@ async fn dashboard_serves_fleet_state_to_loopback_only() {
             serde_json::json!({ "tool": "lookup", "n": i }),
         );
     }
+    let recorded = EventLog::create("run-bodies").unwrap();
+    recorded.append(
+        qontain::state::events::EventKind::Egress,
+        qontain::state::events::Outcome::Ok,
+        "worker",
+        serde_json::json!({
+            "host": "api.anthropic.com",
+            "response_body": "the model's answer",
+            "request_body": "the prompt",
+        }),
+    );
 
     let snapshot = dashboard::snapshot().await.unwrap();
     assert_eq!(snapshot.agents.len(), 1);
@@ -100,7 +111,13 @@ async fn dashboard_serves_fleet_state_to_loopback_only() {
     );
     assert_eq!(snapshot.runs.len(), 1);
     assert_eq!(snapshot.runs[0].breaker_tripped, Some(true));
-    assert_eq!(snapshot.recordings, vec!["run-feed".to_string()]);
+    assert_eq!(snapshot.recordings.len(), 2);
+    assert!(snapshot.recordings.contains(&"run-feed".to_string()));
+
+    let bodies = dashboard::recent_events("run-bodies", 10).unwrap();
+    assert_eq!(bodies[0].detail["host"], "api.anthropic.com");
+    assert!(bodies[0].detail.get("response_body").is_none());
+    assert!(bodies[0].detail.get("request_body").is_none());
 
     let events = dashboard::recent_events("run-feed", 2).unwrap();
     assert_eq!(
@@ -156,6 +173,14 @@ async fn dashboard_serves_fleet_state_to_loopback_only() {
         .await
         .unwrap();
     assert_eq!(events.as_array().unwrap().len(), 3);
+    let bodies = get(addr, "/api/runs/run-bodies/events", &local)
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(bodies.contains("api.anthropic.com"), "{bodies}");
+    assert!(!bodies.contains("the model's answer"), "{bodies}");
+    assert!(!bodies.contains("the prompt"), "{bodies}");
     assert_eq!(
         get(addr, "/api/runs/..%2Fsecret/events", &local)
             .await
