@@ -1,6 +1,7 @@
 //! Where qontain keeps its per-user state, and how that state is protected.
 //!
-//! Everything lives under `$HOME/.qontain`, which is private to the user
+//! Everything lives under `$HOME/.qontain` (the user's home directory from
+//! the password database when `HOME` is unset), which is private to the user
 //! (0700): usage, run state, event logs and supervisor records reveal what
 //! agents did and how to signal them.
 
@@ -15,7 +16,7 @@ pub const PRIVATE_FILE_MODE: u32 = 0o600;
 
 /// `$HOME/.qontain`, created private to the user if missing.
 pub fn qontain_dir() -> Result<PathBuf> {
-    let dir = qontain_dir_in(std::env::var_os("HOME"))?;
+    let dir = qontain_dir_in(std::env::var_os("HOME"), passwd_home)?;
     create_private_dir(&dir)?;
     fs::set_permissions(&dir, fs::Permissions::from_mode(PRIVATE_DIR_MODE))
         .with_context(|| format!("Failed to restrict {} to its owner", dir.display()))?;
@@ -29,16 +30,33 @@ pub fn qontain_subdir(name: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// The `.qontain` directory for a given `HOME` value. There is no fallback:
-/// a shared directory such as /tmp would let other users read or plant
-/// qontain state.
-pub fn qontain_dir_in(home: Option<OsString>) -> Result<PathBuf> {
-    match home {
-        Some(home) if !home.is_empty() => Ok(PathBuf::from(home).join(".qontain")),
-        _ => anyhow::bail!(
-            "HOME is not set: qontain keeps its state in $HOME/.qontain and will not use a shared directory instead"
-        ),
-    }
+/// The `.qontain` directory for a given `HOME` value, or, when `HOME` is
+/// unset or empty (root under systemd, cron or SSM), for the home directory
+/// `passwd_home` reports for the user. There is no other fallback: a shared
+/// directory such as /tmp would let other users read or plant qontain state.
+pub fn qontain_dir_in(
+    home: Option<OsString>,
+    passwd_home: impl FnOnce() -> Option<PathBuf>,
+) -> Result<PathBuf> {
+    let home = match home {
+        Some(home) if !home.is_empty() => PathBuf::from(home),
+        _ => passwd_home()
+            .filter(|dir| dir.is_absolute() && dir != Path::new("/"))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "HOME is not set and the user has no home directory: qontain keeps its state in $HOME/.qontain and will not use a shared directory instead"
+                )
+            })?,
+    };
+    Ok(home.join(".qontain"))
+}
+
+/// The effective user's home directory from the password database.
+fn passwd_home() -> Option<PathBuf> {
+    nix::unistd::User::from_uid(nix::unistd::geteuid())
+        .ok()
+        .flatten()
+        .map(|user| user.dir)
 }
 
 /// Create `dir` and any missing parents with mode 0700. Existing directories
@@ -66,13 +84,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_missing_or_empty_home_is_an_error_not_a_shared_directory() {
+    fn a_missing_home_falls_back_to_the_users_own_home_never_a_shared_one() {
         for home in [None, Some(OsString::new())] {
-            let err = qontain_dir_in(home).unwrap_err().to_string();
-            assert!(err.contains("HOME is not set"), "{err}");
+            assert_eq!(
+                qontain_dir_in(home.clone(), || Some("/root".into())).unwrap(),
+                PathBuf::from("/root/.qontain")
+            );
+            for passwd in [None, Some("/".into()), Some("relative".into())] {
+                let err = qontain_dir_in(home.clone(), || passwd)
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains("HOME is not set"), "{err}");
+            }
         }
         assert_eq!(
-            qontain_dir_in(Some("/home/u".into())).unwrap(),
+            qontain_dir_in(Some("/home/u".into()), || panic!("HOME is set")).unwrap(),
             PathBuf::from("/home/u/.qontain")
         );
     }
