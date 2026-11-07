@@ -3,9 +3,11 @@
 //! Extraction runs as root on the host, so it never resolves a path through
 //! the host's filesystem. Every operation goes through a directory fd opened
 //! beneath the root one component at a time with `O_NOFOLLOW`. A symlink met
-//! as a *parent* component is followed only when its target is relative and
-//! stays inside the root; absolute targets, and relative ones that climb
-//! above the root, fail the layer. The final component of an entry is never
+//! as a *parent* component resolves as it would inside the guest, the way
+//! Docker and containerd do: an absolute target restarts at the root and
+//! `..` stops at the root, so `var/run -> /run` reaches `<root>/run` and
+//! nothing reaches the host. App layers ([`ExtractOptions::app`]) refuse
+//! such symlinks instead. The final component of an entry is never
 //! followed: an existing entry there is unlinked (or a directory removed
 //! without following anything inside it) and replaced.
 //!
@@ -113,7 +115,10 @@ pub fn extract_rootfs(layer: impl BufRead, target_dir: &Path) -> Result<()> {
 impl Extractor {
     pub fn new(root: &Path, options: ExtractOptions) -> Result<Self> {
         Ok(Self {
-            root: Rootfs::open(root)?,
+            root: Rootfs {
+                confined: !options.external_symlinks,
+                ..Rootfs::open(root)?
+            },
             options,
             bytes: 0,
             entries: 0,
@@ -309,6 +314,9 @@ enum Applied {
 /// symlinks out of it.
 pub struct Rootfs {
     fd: OwnedFd,
+    /// Refuse parent symlinks that are absolute or climb above the root,
+    /// instead of resolving them inside it.
+    confined: bool,
 }
 
 impl Rootfs {
@@ -320,12 +328,15 @@ impl Rootfs {
             Mode::empty(),
         )
         .with_context(|| format!("cannot open {}", path.display()))?;
-        Ok(Self { fd })
+        Ok(Self {
+            fd,
+            confined: false,
+        })
     }
 
     /// Open `path` (relative to the root; a leading `/` means the root) for
-    /// reading. Parent symlinks resolve only inside the root; a symlink as
-    /// the final component is refused.
+    /// reading. Parent symlinks resolve inside the root; a symlink as the
+    /// final component is refused.
     pub fn open_beneath(&self, path: impl AsRef<Path>) -> Result<File> {
         let path = path.as_ref();
         let parts = rooted_parts(path)?;
@@ -369,6 +380,9 @@ impl Rootfs {
 
     /// The directory at `parts` beneath the root, creating missing ones
     /// (0755) when `create`; `None` when one is missing and not `create`.
+    /// Symlinks resolve as they would with this root as `/`: absolute
+    /// targets restart at the root and `..` stops there (unless confined,
+    /// where both are errors).
     fn dir(&self, parts: &[OsString], create: bool) -> Result<Option<OwnedFd>> {
         let mut stack = vec![rustix::fs::openat(
             &self.fd,
@@ -383,10 +397,11 @@ impl Rootfs {
                 continue;
             }
             if name == ".." {
-                if stack.len() == 1 {
+                if stack.len() > 1 {
+                    stack.pop();
+                } else if self.confined {
                     bail!(OciError::Invalid("a symlink leads out of the root".into()));
                 }
-                stack.pop();
                 continue;
             }
             let top = stack.last().expect("root stays on the stack");
@@ -407,13 +422,20 @@ impl Rootfs {
                     let target = rustix::fs::readlinkat(top, name.as_os_str(), Vec::new())?;
                     let target = Path::new(OsStr::from_bytes(target.as_bytes()));
                     if target.is_absolute() {
-                        bail!(OciError::Invalid(format!(
-                            "{name:?} is a symlink to the absolute path {}",
-                            target.display()
-                        )));
+                        if self.confined {
+                            bail!(OciError::Invalid(format!(
+                                "{name:?} is a symlink to the absolute path {}",
+                                target.display()
+                            )));
+                        }
+                        stack.truncate(1);
                     }
-                    for part in target.iter().rev() {
-                        pending.push_front(part.to_os_string());
+                    for component in target.components().rev() {
+                        match component {
+                            Component::Normal(part) => pending.push_front(part.to_os_string()),
+                            Component::ParentDir => pending.push_front("..".into()),
+                            _ => {}
+                        }
                     }
                     continue;
                 }
