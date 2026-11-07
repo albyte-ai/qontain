@@ -53,11 +53,38 @@ fn supervisor_state_lifecycle() {
     assert!(supervisor::read(a).unwrap().is_some());
     assert!(supervisor::read(b).unwrap().is_none());
 
-    // --- corrupt state file reads as None ---
+    // --- a corrupt state file is an error, not "no supervisor" ---
     let c = Path::new("/proj/c/compose.yaml");
     let path = supervisor::state_path(c).unwrap();
     std::fs::write(&path, "definitely not json").unwrap();
-    assert!(supervisor::read(c).unwrap().is_none());
+    let err = supervisor::read(c).unwrap_err().to_string();
+    assert!(err.contains("Corrupt supervisor state"), "{err}");
+    // kill-all still reaches every readable supervisor.
+    assert_eq!(supervisor::list_all().unwrap().len(), 1);
+    std::fs::remove_file(&path).unwrap();
+
+    // --- state file names are a stable hash of the canonical path ---
+    assert_eq!(
+        supervisor::state_path(a).unwrap().file_name().unwrap(),
+        "5fe69c3e8e6f210f.json"
+    );
+    let project = home.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("compose.yaml"), "").unwrap();
+    assert_eq!(
+        supervisor::state_path(&project.join("./compose.yaml")).unwrap(),
+        supervisor::state_path(&project.join("compose.yaml")).unwrap()
+    );
+
+    // --- state is private to the user ---
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = supervisor::state_path(a).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(mode(file.parent().unwrap()), 0o700);
+        assert_eq!(mode(&home.path().join(".qontain")), 0o700);
+    }
 
     // --- list_all + remove_stale (kept in this one sequential test because
     // HOME is process-global; a separate #[test] would race the shared

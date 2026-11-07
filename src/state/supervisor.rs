@@ -1,7 +1,7 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::hash::{Hash, Hasher};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 /// Record of a running compose supervisor (the background process that
@@ -13,40 +13,50 @@ pub struct SupervisorState {
     pub broker_port: Option<u16>,
     pub compose_file: String,
     pub started_at: u64,
-    /// Absolute path of the state file this was loaded from. Populated by
-    /// `list_all`; skipped in (de)serialization since it's derived, not
-    /// stored. Lets the kill switch delete the exact file it found.
+    /// The state file this was loaded from (set by `read` and `list_all`,
+    /// never stored), so the kill switch deletes the exact file it found.
     #[serde(skip)]
     pub state_file: Option<PathBuf>,
 }
 
 fn supervisors_dir() -> Result<PathBuf> {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    let dir = PathBuf::from(home).join(".qontain").join("supervisors");
-    fs::create_dir_all(&dir)?;
-    Ok(dir)
+    super::paths::qontain_subdir("supervisors")
 }
 
-/// State file path for a compose file: one supervisor per compose file.
+/// State file path for a compose file: one supervisor per compose file. The
+/// name is a stable hash of the canonical path, so every qontain build and
+/// every spelling of the same path finds the same file.
 pub fn state_path(compose_file: &Path) -> Result<PathBuf> {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    compose_file.hash(&mut hasher);
-    Ok(supervisors_dir()?.join(format!("{:016x}.json", hasher.finish())))
+    let canonical = fs::canonicalize(compose_file).unwrap_or_else(|_| compose_file.to_path_buf());
+    let hash = fnv1a64(canonical.as_os_str().as_bytes());
+    Ok(supervisors_dir()?.join(format!("{hash:016x}.json")))
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
 }
 
 pub fn write(state: &SupervisorState) -> Result<()> {
     let path = state_path(Path::new(&state.compose_file))?;
-    fs::write(&path, serde_json::to_string_pretty(state)?)?;
-    Ok(())
+    super::store::write_atomic(&path, &serde_json::to_vec_pretty(state)?)
 }
 
+/// The supervisor recorded for a compose file. A file that exists but does
+/// not parse is an error: treating it as "no supervisor" would let a second
+/// one start next to a live run.
 pub fn read(compose_file: &Path) -> Result<Option<SupervisorState>> {
     let path = state_path(compose_file)?;
-    if !path.exists() {
-        return Ok(None);
-    }
-    let content = fs::read_to_string(&path)?;
-    Ok(serde_json::from_str(&content).ok())
+    let content = match fs::read(&path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("Failed to read {}", path.display())),
+    };
+    let mut state: SupervisorState = serde_json::from_slice(&content)
+        .with_context(|| format!("Corrupt supervisor state {}", path.display()))?;
+    state.state_file = Some(path);
+    Ok(Some(state))
 }
 
 pub fn remove(compose_file: &Path) -> Result<()> {
@@ -67,11 +77,17 @@ pub fn list_all() -> Result<Vec<SupervisorState>> {
         if entry.path().extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        if let Ok(content) = fs::read_to_string(entry.path())
-            && let Ok(mut state) = serde_json::from_str::<SupervisorState>(&content)
-        {
-            state.state_file = Some(entry.path());
-            out.push(state);
+        let parsed = fs::read(entry.path())
+            .map_err(anyhow::Error::from)
+            .and_then(|c| Ok(serde_json::from_slice::<SupervisorState>(&c)?));
+        match parsed {
+            Ok(mut state) => {
+                state.state_file = Some(entry.path());
+                out.push(state);
+            }
+            Err(e) => {
+                tracing::warn!(path = %entry.path().display(), error = %e, "Skipping unreadable supervisor state")
+            }
         }
     }
     Ok(out)
