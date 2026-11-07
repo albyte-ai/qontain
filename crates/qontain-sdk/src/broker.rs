@@ -4,6 +4,9 @@ use std::time::Duration;
 
 pub const BROKER_ENV: &str = "QONTAIN_BROKER";
 pub const TOKEN_ENV: &str = "QONTAIN_BROKER_TOKEN";
+/// Carries the broker token, leaving `Authorization` to the agent's own
+/// API keys.
+pub const TOKEN_HEADER: &str = "x-qontain-token";
 const DENIAL_TYPE: &str = "qontain_egress_denied";
 
 /// Why the broker refused or could not complete a request.
@@ -142,6 +145,7 @@ impl Broker {
     }
 
     /// Invoke a host-side tool; counts against the agent's max_tool_calls.
+    /// Pass `&()` for no arguments, which sends JSON `null`.
     pub async fn call_tool(&self, name: &str, args: &impl Serialize) -> Result<Value, BrokerError> {
         self.post(&format!("/tools/{}", encode(name)), args).await
     }
@@ -165,7 +169,7 @@ impl Broker {
             .header("content-type", "application/json")
             .body(body);
         if let Some(token) = &self.token {
-            request = request.bearer_auth(token);
+            request = request.header(TOKEN_HEADER, token);
         }
         let response = request
             .send()
