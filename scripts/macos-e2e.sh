@@ -108,7 +108,7 @@ runtime:
     cpus: 1.0
 model: none
 volumes:
-  - $work:/probe
+  - $work:/probe:ro
 permissions:
   network:
     direct: ["1.1.1.1"]
@@ -202,7 +202,7 @@ agents:
     isolation: microvm
     entrypoint: /probe/agent.sh
     volumes:
-      - $work:/probe
+      - $work:/probe:ro
     tools:
       - lookup
     outbound:
