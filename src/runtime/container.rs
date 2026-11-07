@@ -1003,7 +1003,7 @@ impl ContainerRuntime {
         let (memory_mb, cpus) = match &isolation {
             super::isolation::IsolationBackend::MicroVM(vm) => (vm.memory_mb, vm.vcpus as f32),
             super::isolation::IsolationBackend::Container(c) => (c.memory_mb, c.cpus),
-            super::isolation::IsolationBackend::Wasm(_) => (256, 1.0),
+            super::isolation::IsolationBackend::Wasm => (256, 1.0),
         };
 
         // Pull OCI image and get rootfs
