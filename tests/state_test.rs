@@ -123,19 +123,6 @@ fn state_store_remove() {
 }
 
 #[test]
-fn state_store_is_agent_alive_nonexistent_pid() {
-    let (store, _dir) = test_store();
-    assert!(!store.is_agent_alive(99999999));
-}
-
-#[test]
-fn state_store_is_agent_alive_self() {
-    let (store, _dir) = test_store();
-    let my_pid = std::process::id();
-    assert!(store.is_agent_alive(my_pid));
-}
-
-#[test]
 fn state_store_empty_on_fresh_start() {
     let (store, _dir) = test_store();
     let agents = store.list_agents().unwrap();
@@ -165,47 +152,6 @@ fn state_store_multiple_agents() {
 
     let agents = store.list_agents().unwrap();
     assert_eq!(agents.len(), 5);
-}
-
-#[test]
-fn state_store_cleanup_removes_dead_pids() {
-    let (store, _dir) = test_store();
-
-    store
-        .register_agent(AgentState {
-            id: "dead".into(),
-            name: "dead-agent".into(),
-            image: "img".into(),
-            pid: 99999999, // doesn't exist
-            ports: vec![],
-            started_at: "now".into(),
-            isolation: "native".into(),
-            cgroup_path: None,
-            container_ip: None,
-            ..Default::default()
-        })
-        .unwrap();
-
-    store
-        .register_agent(AgentState {
-            id: "alive".into(),
-            name: "alive-agent".into(),
-            image: "img".into(),
-            pid: std::process::id(),
-            ports: vec![],
-            started_at: "now".into(),
-            isolation: "native".into(),
-            cgroup_path: None,
-            container_ip: None,
-            ..Default::default()
-        })
-        .unwrap();
-
-    store.cleanup_dead_agents().unwrap();
-
-    let agents = store.list_agents().unwrap();
-    assert_eq!(agents.len(), 1);
-    assert_eq!(agents[0].name, "alive-agent");
 }
 
 /// The pid of a process that has exited and been reaped, so it names nothing
@@ -239,29 +185,6 @@ fn concurrent_registrations_and_removals_are_never_lost() {
     }
     let agents = StateStore::with_path(path).unwrap().list_agents().unwrap();
     assert_eq!(agents.len(), 8 * 4);
-}
-
-#[test]
-fn cleanup_running_alongside_registration_keeps_new_agents() {
-    let (_, dir) = test_store();
-    let path = dir.path().join("state.json");
-    let cleaner = {
-        let path = path.clone();
-        std::thread::spawn(move || {
-            let store = StateStore::with_path(path).unwrap();
-            for _ in 0..20 {
-                store.cleanup_dead_agents().unwrap();
-            }
-        })
-    };
-    let store = StateStore::with_path(path).unwrap();
-    for i in 0..20 {
-        store
-            .register_agent(agent(&i.to_string(), std::process::id()))
-            .unwrap();
-    }
-    cleaner.join().unwrap();
-    assert_eq!(store.list_agents().unwrap().len(), 20);
 }
 
 #[test]

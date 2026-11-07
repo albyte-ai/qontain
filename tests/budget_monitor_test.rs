@@ -135,7 +135,7 @@ async fn monitor_pauses_agent_when_action_is_pause() {
 async fn monitor_skips_pid_zero_agents_without_signaling() {
     // Docker-managed agents have pid 0. kill(0, sig) would signal the
     // monitor's own process group — the monitor must never do that. With a
-    // pid-0 agent as the only entry, is_agent_alive(0)=false so it's skipped
+    // pid-0 agent as the only entry, a pid-0 agent is never alive so it's skipped
     // and the monitor exits promptly, never calling kill.
     let (store, _dir) = test_store();
     register(&store, "dockerish", 0);

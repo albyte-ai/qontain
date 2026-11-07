@@ -78,7 +78,8 @@ pub async fn snapshot() -> Result<Snapshot> {
         .list_agents()?
         .into_iter()
         .map(|a| AgentRow {
-            running: state.is_agent_alive(a.pid),
+            // The recorded process itself, not a reused pid or a zombie.
+            running: crate::runtime::process::ProcessIdentity::from_state(&a).is_alive(),
             id: a.id,
             name: a.name,
             image: a.image,
