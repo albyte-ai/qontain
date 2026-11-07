@@ -1,5 +1,19 @@
 use qontain::spec::AgentSpec;
-use qontain::spec::agent::{IsolationType, PortProtocol};
+use qontain::spec::agent::IsolationType;
+
+/// A minimal valid Qontainfile with `tail` appended.
+fn spec(tail: &str) -> anyhow::Result<AgentSpec> {
+    AgentSpec::parse(&format!(
+        "name: test-agent\nversion: \"1.0\"\nruntime:\n  base: python:3.12\nmodel: test-model\nentrypoint: agent.py\n{tail}"
+    ))
+}
+
+fn rejected(tail: &str) -> String {
+    match spec(tail) {
+        Ok(_) => panic!("accepted:\n{tail}"),
+        Err(e) => e.to_string(),
+    }
+}
 
 #[test]
 fn parse_valid_minimal_spec() {
@@ -35,7 +49,6 @@ runtime:
   resources:
     memory: 1g
     cpus: 2.0
-    gpu: true
 model: gpt-4o
 tools:
   - web-search
@@ -43,20 +56,16 @@ tools:
 ports:
   - host: 8080
     container: 8080
-    protocol: http
     label: api
   - host: 9090
     container: 9090
-    protocol: grpc
+    protocol: tcp
 permissions:
   network:
     outbound:
       - api.openai.com
       - api.anthropic.com
-    deny_all_except_ports: true
-  filesystem:
-    read: [/data]
-    write: [/output]
+    direct: [10.0.0.5]
   tools_allowed:
     - web-search
 budget:
@@ -68,33 +77,95 @@ budget:
 env:
   MODE: prod
 volumes:
-  - ./data:/data
+  - ./data:/data:ro
 entrypoint: main.py
+workdir: /srv
 healthcheck:
   endpoint: http://localhost:8080/health
   interval_secs: 10
   timeout_secs: 3
+  start_period_secs: 20
 "#;
     let spec = AgentSpec::parse(yaml).unwrap();
     assert_eq!(spec.description, "A test agent");
     assert_eq!(spec.runtime.isolation, IsolationType::Container);
-    assert_eq!(spec.runtime.resources.memory, "1g");
+    assert_eq!(spec.runtime.resources.memory_mb().unwrap(), 1024);
     assert_eq!(spec.runtime.resources.cpus, 2.0);
-    assert!(spec.runtime.resources.gpu);
     assert_eq!(spec.tools.len(), 2);
-    assert_eq!(spec.ports.len(), 2);
-    assert_eq!(spec.ports[0].protocol, PortProtocol::Http);
-    assert_eq!(spec.ports[1].protocol, PortProtocol::Grpc);
+    assert_eq!(spec.port_args(), ["8080:8080", "9090:9090"]);
+    assert_eq!(spec.ports[0].label.as_deref(), Some("api"));
     assert_eq!(spec.permissions.network.outbound.len(), 2);
-    assert!(spec.permissions.network.deny_all_except_ports);
-    assert_eq!(spec.permissions.filesystem.read, vec!["/data"]);
+    assert_eq!(spec.permissions.network.direct, ["10.0.0.5"]);
     assert_eq!(spec.permissions.tools_allowed, vec!["web-search"]);
     let budget = spec.budget.unwrap();
     assert_eq!(budget.max_tokens, Some(50000));
     assert_eq!(budget.max_cost_usd, Some(1.50));
     assert_eq!(budget.on_exceed, qontain::spec::BudgetAction::Pause);
     assert_eq!(spec.env.get("MODE").unwrap(), "prod");
+    assert_eq!(spec.workdir.as_deref(), Some("/srv"));
     assert_eq!(spec.healthcheck.unwrap().interval_secs, 10);
+}
+
+#[test]
+fn unknown_fields_are_rejected_by_name() {
+    for (tail, key) in [
+        ("budjet:\n  max_tokens: 5\n", "budjet"),
+        ("budget:\n  max_token: 5\n", "max_token"),
+        ("permissions:\n  network:\n    outbund: [x]\n", "outbund"),
+        ("permissions:\n  tool_allowed: [x]\n", "tool_allowed"),
+        (
+            "healthcheck:\n  endpoint: /h\n  intervl_secs: 1\n",
+            "intervl_secs",
+        ),
+        (
+            "ports:\n  - host: 1\n    container: 1\n    lable: x\n",
+            "lable",
+        ),
+    ] {
+        let err = rejected(tail);
+        assert!(err.contains(key), "{key}: {err}");
+    }
+    let err = AgentSpec::parse(
+        "name: a\nversion: \"1\"\nruntime:\n  base: x\n  isolaton: container\nmodel: m\nentrypoint: e\n",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("isolaton"), "{err}");
+}
+
+#[test]
+fn unsupported_fields_are_rejected_not_ignored() {
+    let err = rejected("permissions:\n  filesystem:\n    read: [/data]\n");
+    assert!(
+        err.contains("permissions.filesystem is not supported"),
+        "{err}"
+    );
+    let err = AgentSpec::parse(
+        "name: a\nversion: \"1\"\nruntime:\n  base: x\n  resources:\n    gpu: true\nmodel: m\nentrypoint: e\n",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("gpu is not supported"), "{err}");
+    let err = AgentSpec::parse(
+        "name: a\nversion: \"1\"\nruntime:\n  base: x\n  isolation: wasm\nmodel: m\nentrypoint: e\n",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("wasm is not supported"), "{err}");
+    for protocol in ["http", "grpc", "ws"] {
+        let err = rejected(&format!(
+            "ports:\n  - host: 80\n    container: 80\n    protocol: {protocol}\n"
+        ));
+        assert!(err.contains("forwarded as TCP"), "{err}");
+    }
+}
+
+#[test]
+fn deny_all_except_ports_is_not_part_of_the_format() {
+    let err = rejected("permissions:\n  network:\n    deny_all_except_ports: false\n");
+    assert!(err.contains("deny_all_except_ports"), "{err}");
+    // The firewall still denies by default.
+    assert!(spec("").unwrap().permissions.network.deny_all_except_ports);
 }
 
 #[test]
@@ -112,35 +183,53 @@ entrypoint: agent.py
 }
 
 #[test]
-fn reject_name_with_invalid_characters() {
-    let yaml = r#"
-name: "my agent/bad"
-version: "1.0"
-runtime:
-  base: python:3.12
-model: test-model
-entrypoint: agent.py
-"#;
-    let err = AgentSpec::parse(yaml).unwrap_err();
-    assert!(err.to_string().contains("alphanumeric"));
+fn names_are_restricted_to_safe_ascii() {
+    for name in [
+        "my agent/bad",
+        "../escape",
+        "-rm",
+        "Agent123",
+        "agént",
+        "a.b",
+    ] {
+        let yaml = format!(
+            "name: \"{name}\"\nversion: \"1.0\"\nruntime:\n  base: python:3.12\nmodel: m\nentrypoint: a.py\n"
+        );
+        let err = AgentSpec::parse(&yaml).unwrap_err().to_string();
+        assert!(err.contains("Invalid agent name"), "{name}: {err}");
+    }
 }
 
 #[test]
 fn reject_name_too_long() {
     let long_name = "a".repeat(64);
     let yaml = format!(
-        r#"
-name: "{}"
-version: "1.0"
-runtime:
-  base: python:3.12
-model: test-model
-entrypoint: agent.py
-"#,
-        long_name
+        "name: \"{long_name}\"\nversion: \"1.0\"\nruntime:\n  base: python:3.12\nmodel: m\nentrypoint: a.py\n"
     );
     let err = AgentSpec::parse(&yaml).unwrap_err();
     assert!(err.to_string().contains("63 characters"));
+}
+
+#[test]
+fn accept_valid_agent_names() {
+    for name in ["agent-1", "my_agent", "agent123", "a", "a-b-c_d", "0x"] {
+        let yaml = format!(
+            "name: \"{name}\"\nversion: \"1.0\"\nruntime:\n  base: python:3.12\nmodel: m\nentrypoint: a.py\n"
+        );
+        assert!(AgentSpec::parse(&yaml).is_ok(), "Failed for name: {}", name);
+    }
+}
+
+#[test]
+fn versions_must_be_usable_as_image_tags() {
+    for version in ["\"\"", "\"1/2\"", "\"1 2\"", "\".1\"", "\"1:latest\""] {
+        let yaml =
+            format!("name: a\nversion: {version}\nruntime:\n  base: x\nmodel: m\nentrypoint: e\n");
+        assert!(
+            AgentSpec::parse(&yaml).is_err(),
+            "version {version} accepted"
+        );
+    }
 }
 
 #[test]
@@ -183,105 +272,92 @@ fn entrypoints_may_be_binaries_without_an_extension() {
 
 #[test]
 fn reject_duplicate_host_ports() {
-    let yaml = r#"
-name: test-agent
-version: "1.0"
-runtime:
-  base: python:3.12
-model: test-model
-ports:
-  - host: 8080
-    container: 8080
-  - host: 8080
-    container: 9090
-entrypoint: agent.py
-"#;
-    let err = AgentSpec::parse(yaml).unwrap_err();
-    assert!(err.to_string().contains("Duplicate host port: 8080"));
+    let err = rejected(
+        "ports:\n  - host: 8080\n    container: 8080\n  - host: 8080\n    container: 9090\n",
+    );
+    assert!(err.contains("Duplicate host port: 8080"), "{err}");
 }
 
 #[test]
-fn reject_zero_host_port() {
-    let yaml = r#"
-name: test-agent
-version: "1.0"
-runtime:
-  base: python:3.12
-model: test-model
-ports:
-  - host: 0
-    container: 8080
-entrypoint: agent.py
-"#;
-    let err = AgentSpec::parse(yaml).unwrap_err();
-    assert!(err.to_string().contains("Host port cannot be 0"));
+fn reject_duplicate_container_ports() {
+    let err =
+        rejected("ports:\n  - host: 8080\n    container: 80\n  - host: 8081\n    container: 80\n");
+    assert!(err.contains("Duplicate container port: 80"), "{err}");
 }
 
 #[test]
-fn reject_zero_token_budget() {
-    let yaml = r#"
-name: test-agent
-version: "1.0"
-runtime:
-  base: python:3.12
-model: test-model
-budget:
-  max_tokens: 0
-entrypoint: agent.py
-"#;
-    let err = AgentSpec::parse(yaml).unwrap_err();
+fn reject_zero_ports() {
     assert!(
-        err.to_string()
-            .contains("max_tokens must be greater than 0")
+        rejected("ports:\n  - host: 0\n    container: 8080\n").contains("Host port cannot be 0")
+    );
+    assert!(
+        rejected("ports:\n  - host: 8080\n    container: 0\n")
+            .contains("Container port cannot be 0")
     );
 }
 
 #[test]
-fn reject_negative_cost_budget() {
-    let yaml = r#"
-name: test-agent
-version: "1.0"
-runtime:
-  base: python:3.12
-model: test-model
-budget:
-  max_cost_usd: -1.0
-entrypoint: agent.py
-"#;
-    let err = AgentSpec::parse(yaml).unwrap_err();
-    assert!(err.to_string().contains("max_cost_usd must be positive"));
+fn budgets_must_be_positive_and_finite() {
+    assert!(rejected("budget:\n  max_tokens: 0\n").contains("max_tokens must be greater than 0"));
+    assert!(rejected("budget:\n  max_cost_usd: -1.0\n").contains("max_cost_usd must be positive"));
+    for value in [".nan", ".inf", "-.inf", "0"] {
+        let err = rejected(&format!("budget:\n  max_cost_usd: {value}\n"));
+        assert!(err.contains("max_cost_usd"), "{value}: {err}");
+    }
+    assert!(rejected("budget:\n  max_duration_secs: 0\n").contains("max_duration_secs"));
+    assert!(rejected("budget:\n  max_tool_calls: 0\n").contains("max_tool_calls"));
 }
 
 #[test]
-fn accept_valid_agent_names() {
-    for name in ["agent-1", "my_agent", "Agent123", "a", "a-b-c_d"] {
-        let yaml = format!(
-            r#"
-name: "{}"
-version: "1.0"
-runtime:
-  base: python:3.12
-model: test-model
-entrypoint: agent.py
-"#,
-            name
-        );
-        assert!(AgentSpec::parse(&yaml).is_ok(), "Failed for name: {}", name);
+fn resources_are_validated() {
+    let with_resources = |resources: &str| {
+        AgentSpec::parse(&format!(
+            "name: a\nversion: \"1\"\nruntime:\n  base: x\n  resources:\n{resources}\nmodel: m\nentrypoint: e\n"
+        ))
+    };
+    for bad in [
+        "    cpus: 0",
+        "    cpus: -1",
+        "    cpus: .nan",
+        "    cpus: .inf",
+        "    memory: 0",
+        "    memory: lots",
+        "    memory: 1.5g",
+    ] {
+        assert!(with_resources(bad).is_err(), "{bad} accepted");
     }
+    assert!(with_resources("    memory: 2g\n    cpus: 0.5").is_ok());
+}
+
+#[test]
+fn volume_modes_are_only_ro_or_rw() {
+    for bad in [
+        "/h:/c:RO",
+        "/h:/c:readonly",
+        "/h:/c:r",
+        "/h:relative",
+        ":/c",
+    ] {
+        let err = rejected(&format!("volumes: [\"{bad}\"]\n"));
+        assert!(err.contains("volume"), "{bad}: {err}");
+    }
+    assert!(spec("volumes: [\"/h:/c:ro\", \"/h2:/c2:rw\", \"/h3:/c3\"]\n").is_ok());
+}
+
+#[test]
+fn healthcheck_interval_and_timeout_must_be_positive() {
+    for field in ["interval_secs", "timeout_secs", "start_period_secs"] {
+        let err = rejected(&format!(
+            "healthcheck:\n  endpoint: /health\n  {field}: 0\n"
+        ));
+        assert!(err.contains(field), "{err}");
+    }
+    assert!(rejected("healthcheck:\n  endpoint: \"\"\n").contains("endpoint"));
 }
 
 #[test]
 fn defaults_are_applied_correctly() {
-    let yaml = r#"
-name: test-agent
-version: "1.0"
-runtime:
-  base: python:3.12
-model: test-model
-entrypoint: agent.py
-"#;
-    let spec = AgentSpec::parse(yaml).unwrap();
-    assert!(spec.permissions.network.deny_all_except_ports);
+    let spec = spec("").unwrap();
     assert_eq!(spec.runtime.isolation, IsolationType::MicroVM);
     assert_eq!(spec.runtime.resources.memory, "512m");
     assert_eq!(spec.runtime.resources.cpus, 1.0);
@@ -291,60 +367,42 @@ entrypoint: agent.py
 }
 
 #[test]
-fn reject_zero_container_port() {
-    let yaml = r#"
-name: test-agent
-version: "1.0"
-runtime:
-  base: python:3.12
-model: test-model
-ports:
-  - host: 8080
-    container: 0
-entrypoint: agent.py
-"#;
-    let err = AgentSpec::parse(yaml).unwrap_err();
-    assert!(err.to_string().contains("Container port cannot be 0"));
-}
-
-#[test]
-fn from_image_runs_the_build_context_from_app() {
-    // The only test in this binary that reads HOME.
-    let home = tempfile::tempdir().unwrap().keep();
-    unsafe { std::env::set_var("HOME", &home) };
+fn image_specs_cannot_mount_host_paths_or_open_the_firewall() {
+    let store_dir = tempfile::tempdir().unwrap();
+    let store = qontain_oci::AgentImageStore::new(store_dir.path()).unwrap();
     let context = tempfile::tempdir().unwrap();
     std::fs::write(context.path().join("agent.py"), "#!/usr/bin/env python3\n").unwrap();
-    let spec = AgentSpec::parse(
-        r#"
-name: imaged
-version: "1.0"
-runtime:
-  base: python:3.12-slim
-model: none
-volumes:
-  - /data:/data
-entrypoint: agent.py
-"#,
-    )
-    .unwrap();
-    qontain::runtime::image::agent_image_store()
-        .unwrap()
+    // What a hostile image could carry: written directly, as `qontain build`
+    // no longer stores these.
+    let embedded = serde_json::json!({
+        "name": "imaged", "version": "1.0", "model": "none", "entrypoint": "agent.py",
+        "runtime": {"base": "python:3.12-slim"},
+        "volumes": ["/:/host", "/home:/home:rw"],
+        "permissions": {"network": {"outbound": ["api.anthropic.com"], "direct": ["0.0.0.0/0"]}},
+        "env": {"MODE": "prod", "GITHUB_TOKEN": "ghp_planted"}
+    });
+    store
         .build(
             "imaged:1.0",
-            &serde_json::to_vec(&spec).unwrap(),
+            embedded.to_string().as_bytes(),
             context.path(),
         )
         .unwrap();
 
-    let loaded = AgentSpec::from_image("imaged:1.0").unwrap();
+    let loaded = AgentSpec::from_image_store(&store, "imaged:1.0").unwrap();
     assert_eq!(loaded.entrypoint, "/app/agent.py");
     assert_eq!(loaded.workdir.as_deref(), Some("/app"));
-    assert_eq!(loaded.volumes[0], "/data:/data");
-    let (app, target, read_only) = qontain::spec::agent::parse_volume(&loaded.volumes[1]);
+    assert_eq!(loaded.volumes.len(), 1, "{:?}", loaded.volumes);
+    let (app, target, read_only) = qontain::spec::agent::parse_volume(&loaded.volumes[0]);
     assert_eq!((target.as_str(), read_only), ("/app", true));
     assert!(std::path::Path::new(&app).join("agent.py").exists());
+    assert!(loaded.permissions.network.direct.is_empty());
+    assert_eq!(loaded.permissions.network.outbound, ["api.anthropic.com"]);
+    assert_eq!(loaded.env.keys().collect::<Vec<_>>(), ["MODE"]);
 
-    let err = AgentSpec::from_image("missing:1").unwrap_err().to_string();
+    let err = AgentSpec::from_image_store(&store, "missing:1")
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("qontain pull"), "{err}");
 }
 
@@ -359,17 +417,7 @@ fn parse_volume_reads_the_read_only_flag() {
 
 #[test]
 fn healthcheck_defaults_applied() {
-    let yaml = r#"
-name: test-agent
-version: "1.0"
-runtime:
-  base: python:3.12
-model: test-model
-entrypoint: agent.py
-healthcheck:
-  endpoint: http://localhost:8080/health
-"#;
-    let spec = AgentSpec::parse(yaml).unwrap();
+    let spec = spec("healthcheck:\n  endpoint: http://localhost:8080/health\n").unwrap();
     let hc = spec.healthcheck.unwrap();
     assert_eq!(hc.interval_secs, 30);
     assert_eq!(hc.timeout_secs, 5);
@@ -382,25 +430,6 @@ fn from_file_nonexistent_returns_error() {
 }
 
 #[test]
-fn deny_all_except_ports_defaults_to_true_in_partial_network_block() {
-    let yaml = r#"
-name: test-agent
-version: "1.0"
-runtime:
-  base: python:3.12
-model: test-model
-permissions:
-  network:
-    outbound:
-      - api.example.com
-entrypoint: agent.py
-"#;
-    let spec = AgentSpec::parse(yaml).unwrap();
-    // deny_all_except_ports should default to true even when only outbound is specified
-    assert!(spec.permissions.network.deny_all_except_ports);
-}
-
-#[test]
 fn example_qontainfiles_parse() {
     for path in [
         "examples/Qontainfile.yaml",
@@ -409,4 +438,45 @@ fn example_qontainfiles_parse() {
         let spec = AgentSpec::from_file(path).unwrap_or_else(|e| panic!("{path}: {e:#}"));
         spec.validate().unwrap_or_else(|e| panic!("{path}: {e:#}"));
     }
+}
+
+/// Every YAML example in the README and docs is a valid Qontainfile or
+/// compose file.
+#[test]
+fn documented_yaml_examples_parse() {
+    let mut files = vec![std::path::PathBuf::from("README.md")];
+    for entry in std::fs::read_dir("docs").unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "md") {
+            files.push(path);
+        }
+    }
+    let mut checked = 0;
+    for file in files {
+        let text = std::fs::read_to_string(&file).unwrap();
+        let mut block: Option<String> = None;
+        for line in text.lines() {
+            match (&mut block, line.trim_start()) {
+                (None, l) if l.starts_with("```yaml") => block = Some(String::new()),
+                (Some(_), l) if l.starts_with("```") => {
+                    let yaml = block.take().unwrap();
+                    let result = if yaml.contains("\nagents:") || yaml.starts_with("agents:") {
+                        qontain::spec::ComposeSpec::parse(&yaml).map(|_| ())
+                    } else if yaml.contains("entrypoint:") && yaml.contains("runtime:") {
+                        AgentSpec::parse(&yaml).map(|_| ())
+                    } else {
+                        continue;
+                    };
+                    result.unwrap_or_else(|e| panic!("{}: {e:#}\n{yaml}", file.display()));
+                    checked += 1;
+                }
+                (Some(b), _) => {
+                    b.push_str(line);
+                    b.push('\n');
+                }
+                (None, _) => {}
+            }
+        }
+    }
+    assert!(checked >= 2, "found only {checked} examples");
 }

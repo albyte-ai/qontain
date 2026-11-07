@@ -14,13 +14,11 @@ model: none
 ports:
   - host: 8080
     container: 8080
-    protocol: http
     label: agent-api
 
 permissions:
   network:
-    outbound: []
-    deny_all_except_ports: true
+    outbound: [] # no egress at all
 
 budget:
   max_duration_secs: 300

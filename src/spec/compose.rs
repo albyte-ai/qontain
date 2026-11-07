@@ -1,14 +1,22 @@
 use super::Budget;
-use super::agent::{HealthCheck, IsolationType};
+use super::agent::{
+    AgentSpec, HealthCheck, IsolationType, PortMapping, ResourceLimits, RuntimeConfig, VolumeMount,
+    validate_ports,
+};
+use super::name::{AgentName, parse_wire_source};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ComposeSpec {
     #[serde(default = "default_version")]
     pub version: String,
+    /// Keys are validated with [`AgentName::parse`].
     pub agents: BTreeMap<String, AgentService>,
-    #[serde(default)]
+    /// Not implemented: every agent gets its own isolated network. A
+    /// non-empty map is refused by validation.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub networks: HashMap<String, NetworkConfig>,
     /// Declared agent-to-agent channels: "researcher.findings -> coder".
     /// Messages flow ONLY along declared wires; everything else is denied.
@@ -18,24 +26,62 @@ pub struct ComposeSpec {
 
 /// One wire declaration: `from: researcher.findings` / `to: coder`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WireSpec {
     /// Source as "agent.channel".
     pub from: String,
     /// Destination agent name.
     pub to: String,
-    /// Optional JSON-Schema contract for payloads on this wire. When set,
-    /// the broker rejects non-conforming messages with 422.
+    /// Optional JSON-Schema contract for payloads on this wire (see
+    /// [`super::schema`]). When set, the broker rejects non-conforming
+    /// messages with 422.
     #[serde(default)]
     pub schema: Option<serde_json::Value>,
 }
 
 impl WireSpec {
-    /// Split "agent.channel" into (agent, channel).
+    /// Split "agent.channel" into (agent, channel), both validated.
     pub fn source_parts(&self) -> anyhow::Result<(&str, &str)> {
-        self.from.split_once('.').ok_or_else(|| {
-            anyhow::anyhow!("Wire 'from' must be 'agent.channel', got '{}'", self.from)
-        })
+        parse_wire_source(&self.from)?;
+        self.from
+            .split_once('.')
+            .ok_or_else(|| anyhow::anyhow!("Wire 'from' must be 'agent.channel'"))
     }
+}
+
+/// Validate wires against the declared agents: valid source and channel
+/// names, both ends declared, each `agent.channel` used once, and schemas
+/// that only use supported keywords.
+pub fn validate_wires(wires: &[WireSpec], is_agent: impl Fn(&str) -> bool) -> anyhow::Result<()> {
+    let mut sources = HashSet::new();
+    for wire in wires {
+        let (from_agent, _) = parse_wire_source(&wire.from)?;
+        if !is_agent(from_agent.as_str()) {
+            anyhow::bail!(
+                "Wire '{}' references source agent '{}' which is not defined",
+                wire.from,
+                from_agent
+            );
+        }
+        if !is_agent(&wire.to) {
+            anyhow::bail!(
+                "Wire '{}' references destination agent '{}' which is not defined",
+                wire.from,
+                wire.to
+            );
+        }
+        if !sources.insert(wire.from.as_str()) {
+            anyhow::bail!(
+                "Wire '{}' is declared twice; a channel has one destination",
+                wire.from
+            );
+        }
+        if let Some(schema) = &wire.schema {
+            super::schema::check(schema)
+                .map_err(|e| anyhow::anyhow!("Wire '{}' schema: {e}", wire.from))?;
+        }
+    }
+    Ok(())
 }
 
 fn default_version() -> String {
@@ -43,23 +89,32 @@ fn default_version() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentService {
     pub image: Option<String>,
+    /// Not implemented; refused by validation. Build images with
+    /// `qontain build` and reference them with `image:`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<String>,
+    /// `host:container` mappings; see [`PortMapping::parse`].
     #[serde(default)]
     pub ports: Vec<String>,
     #[serde(default)]
     pub env: HashMap<String, String>,
+    /// Host mounts, `host:container[:ro|rw]`. Relative host paths resolve
+    /// against the compose file's directory.
     #[serde(default)]
     pub volumes: Vec<String>,
     #[serde(default)]
     pub depends_on: Vec<String>,
     #[serde(default)]
     pub tools: Vec<String>,
-    #[serde(default)]
+    /// Not implemented; a non-empty list is refused by validation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub networks: Vec<String>,
     #[serde(default)]
     pub budget: Option<Budget>,
+    /// Only 1 is supported.
     #[serde(default)]
     pub replicas: Option<u32>,
     /// Command to run inside the agent container.
@@ -78,16 +133,154 @@ pub struct AgentService {
     pub isolation: Option<IsolationType>,
 }
 
+/// Accepted only so a non-empty `networks:` can be refused with a clear
+/// message.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NetworkConfig {
-    #[serde(default = "default_driver")]
-    pub driver: String,
+    #[serde(default)]
+    pub driver: Option<String>,
     #[serde(default)]
     pub internal: bool,
 }
 
-fn default_driver() -> String {
-    "bridge".to_string()
+impl AgentService {
+    /// The validated AgentSpec this service runs as. An `image:` naming a
+    /// locally stored agent image (built with `qontain build` or pulled)
+    /// starts from that image's sanitized spec with the compose fields
+    /// applied on top; anything else is a plain OCI image run with the
+    /// compose fields.
+    pub fn to_agent_spec(&self, name: &str) -> anyhow::Result<AgentSpec> {
+        let name = AgentName::parse(name)?;
+        self.validate(name.as_str())?;
+        let image = self
+            .image
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("Agent '{name}' must specify 'image'"))?;
+        let local = crate::runtime::image::agent_image_store()
+            .and_then(|store| store.resolve(&image))
+            .is_ok_and(|found| found.is_some());
+
+        let mut spec = if local {
+            let mut spec = AgentSpec::from_image(&image)?;
+            if let Some(isolation) = &self.isolation {
+                spec.runtime.isolation = isolation.clone();
+            }
+            if let Some(entrypoint) = &self.entrypoint {
+                spec.entrypoint = entrypoint.clone();
+            }
+            if !self.tools.is_empty() {
+                spec.tools = self.tools.clone();
+                spec.permissions.tools_allowed.clear();
+            }
+            if !self.outbound.is_empty() {
+                spec.permissions.network.outbound = self.outbound.clone();
+            }
+            if self.budget.is_some() {
+                spec.budget = self.budget.clone();
+            }
+            if self.healthcheck.is_some() {
+                spec.healthcheck = self.healthcheck.clone();
+            }
+            spec
+        } else {
+            let mut spec = AgentSpec {
+                name: String::new(),
+                version: "1.0".to_string(),
+                description: String::new(),
+                runtime: RuntimeConfig {
+                    base: image,
+                    isolation: self.isolation.clone().unwrap_or(IsolationType::Container),
+                    resources: ResourceLimits::default(),
+                },
+                model: "none".to_string(),
+                tools: self.tools.clone(),
+                ports: Vec::new(),
+                permissions: Default::default(),
+                budget: self.budget.clone(),
+                env: Default::default(),
+                volumes: Vec::new(),
+                // Empty entrypoint = defer to the image's own CMD/ENTRYPOINT.
+                entrypoint: self.entrypoint.clone().unwrap_or_default(),
+                workdir: None,
+                healthcheck: self.healthcheck.clone(),
+            };
+            spec.permissions.network.outbound = self.outbound.clone();
+            spec
+        };
+        spec.name = name.to_string();
+        spec.volumes.extend(self.volumes.iter().cloned());
+        spec.ports = self
+            .ports
+            .iter()
+            .map(|p| PortMapping::parse(p))
+            .collect::<anyhow::Result<_>>()?;
+        spec.validate_runnable()
+            .map_err(|e| anyhow::anyhow!("Agent '{name}': {e}"))?;
+        Ok(spec)
+    }
+
+    /// Checks that need only this service.
+    fn validate(&self, name: &str) -> anyhow::Result<()> {
+        let context = |e: anyhow::Error| anyhow::anyhow!("Agent '{name}': {e}");
+        match (&self.image, &self.build) {
+            (_, Some(_)) => anyhow::bail!(
+                "Agent '{name}' uses 'build:', which compose does not support; build the image \
+                 with `qontain build` and reference it with 'image:'"
+            ),
+            (None, None) => anyhow::bail!("Agent '{name}' must specify 'image'"),
+            (Some(image), None) if image.trim().is_empty() => {
+                anyhow::bail!("Agent '{name}' has an empty 'image'")
+            }
+            _ => {}
+        }
+        match self.replicas {
+            Some(0) => anyhow::bail!("Agent '{name}' sets replicas=0; remove the agent instead"),
+            Some(n) if n > 1 => anyhow::bail!(
+                "Agent '{name}' sets replicas={n} but multi-replica is not yet supported; \
+                 use separate agents instead"
+            ),
+            _ => {}
+        }
+        if !self.networks.is_empty() {
+            anyhow::bail!(
+                "Agent '{name}' sets 'networks', which is not supported yet: every agent gets its \
+                 own isolated network and talks to others over declared wires"
+            );
+        }
+        if let Some(isolation) = &self.isolation {
+            isolation.validate().map_err(context)?;
+        }
+        if self
+            .entrypoint
+            .as_deref()
+            .is_some_and(|e| e.trim().is_empty())
+        {
+            anyhow::bail!("Agent '{name}' has an empty 'entrypoint'; omit it to use the image's");
+        }
+        let ports = self
+            .ports
+            .iter()
+            .map(|p| PortMapping::parse(p))
+            .collect::<anyhow::Result<Vec<_>>>()
+            .map_err(context)?;
+        validate_ports(&ports).map_err(context)?;
+        for volume in &self.volumes {
+            VolumeMount::parse(volume).map_err(context)?;
+        }
+        if let Some(budget) = &self.budget {
+            budget.validate().map_err(context)?;
+        }
+        if let Some(healthcheck) = &self.healthcheck {
+            healthcheck.validate().map_err(context)?;
+        }
+        for key in self.env.keys() {
+            if key.is_empty() || key.contains('=') {
+                anyhow::bail!("Agent '{name}': invalid env name {key:?}");
+            }
+        }
+        Ok(())
+    }
 }
 
 impl ComposeSpec {
@@ -95,7 +288,8 @@ impl ComposeSpec {
     /// directory, as in docker compose, not the caller's working directory.
     pub fn from_file(path: &str) -> anyhow::Result<Self> {
         let content = std::fs::read_to_string(path)?;
-        let mut spec = Self::parse(&content)?;
+        let mut spec: ComposeSpec =
+            serde_yaml::from_str(&content).map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
         let base = std::path::Path::new(path)
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -103,23 +297,11 @@ impl ComposeSpec {
         let base = std::fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
         for service in spec.agents.values_mut() {
             for volume in &mut service.volumes {
-                let (host, rest) = volume.split_once(':').unwrap_or((volume.as_str(), ""));
-                if std::path::Path::new(host).is_absolute() {
-                    continue;
-                }
-                let resolved: std::path::PathBuf = base
-                    .join(host)
-                    .components()
-                    .filter(|c| !matches!(c, std::path::Component::CurDir))
-                    .collect();
-                let resolved = resolved.to_string_lossy();
-                *volume = if rest.is_empty() {
-                    resolved.to_string()
-                } else {
-                    format!("{resolved}:{rest}")
-                };
+                *volume = resolve_volume(volume, &base);
             }
         }
+        spec.validate()
+            .map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
         Ok(spec)
     }
 
@@ -129,101 +311,44 @@ impl ComposeSpec {
         Ok(spec)
     }
 
-    fn validate(&self) -> anyhow::Result<()> {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.version != "1" {
+            anyhow::bail!(
+                "unsupported compose version {:?}; only \"1\" exists",
+                self.version
+            );
+        }
         if self.agents.is_empty() {
             anyhow::bail!("At least one agent must be defined");
         }
+        if !self.networks.is_empty() {
+            anyhow::bail!(
+                "'networks' is not supported yet: every agent gets its own isolated network and \
+                 talks to others over declared wires"
+            );
+        }
 
-        let mut all_host_ports: HashSet<String> = HashSet::new();
-
+        let mut all_host_ports: HashMap<u16, &str> = HashMap::new();
         for (name, service) in &self.agents {
-            if service.image.is_none() && service.build.is_none() {
-                anyhow::bail!("Agent '{}' must specify either 'image' or 'build'", name);
-            }
-            // `replicas` is accepted in the schema but not yet implemented
-            // (multi-replica needs per-replica names, ports, and networks).
-            // Reject >1 loudly rather than silently starting a single agent
-            // and misleading the operator into thinking N are running.
-            if let Some(replicas) = service.replicas
-                && replicas > 1
-            {
-                anyhow::bail!(
-                    "Agent '{}' sets replicas={} but multi-replica is not yet supported; \
-                     use separate agents instead",
-                    name,
-                    replicas
-                );
-            }
+            AgentName::parse(name).map_err(|e| anyhow::anyhow!("Agent '{name}': {e}"))?;
+            service.validate(name)?;
             for dep in &service.depends_on {
-                if !self.agents.contains_key(dep) {
-                    anyhow::bail!("Agent '{}' depends on '{}' which is not defined", name, dep);
-                }
                 if dep == name {
                     anyhow::bail!("Agent '{}' cannot depend on itself", name);
                 }
-            }
-            for network in &service.networks {
-                if !self.networks.contains_key(network) {
-                    anyhow::bail!(
-                        "Agent '{}' references network '{}' which is not defined",
-                        name,
-                        network
-                    );
+                if !self.agents.contains_key(dep) {
+                    anyhow::bail!("Agent '{}' depends on '{}' which is not defined", name, dep);
                 }
             }
-            for port_str in &service.ports {
-                let parts: Vec<&str> = port_str.split(':').collect();
-                if parts.len() != 2 {
-                    anyhow::bail!(
-                        "Invalid port mapping '{}' in agent '{}' (expected format 'host:container')",
-                        port_str,
-                        name
-                    );
-                }
-                let host_port = parts[0];
-                let container_port = parts[1];
-                if host_port.parse::<u16>().is_err() {
-                    anyhow::bail!(
-                        "Invalid host port '{}' in agent '{}' (must be a number 1-65535)",
-                        host_port,
-                        name
-                    );
-                }
-                if container_port.parse::<u16>().is_err() {
-                    anyhow::bail!(
-                        "Invalid container port '{}' in agent '{}' (must be a number 1-65535)",
-                        container_port,
-                        name
-                    );
-                }
-                if !all_host_ports.insert(host_port.to_string()) {
-                    anyhow::bail!("Duplicate host port '{}' in agent '{}'", host_port, name);
+            for port in &service.ports {
+                let host = PortMapping::parse(port)?.host;
+                if let Some(other) = all_host_ports.insert(host, name) {
+                    anyhow::bail!("Duplicate host port '{host}' in agents '{other}' and '{name}'");
                 }
             }
         }
 
-        for wire in &self.wires {
-            let (from_agent, channel) = wire.source_parts()?;
-            if !self.agents.contains_key(from_agent) {
-                anyhow::bail!(
-                    "Wire '{}' references source agent '{}' which is not defined",
-                    wire.from,
-                    from_agent
-                );
-            }
-            if !self.agents.contains_key(&wire.to) {
-                anyhow::bail!(
-                    "Wire '{}' references destination agent '{}' which is not defined",
-                    wire.from,
-                    wire.to
-                );
-            }
-            if channel.is_empty() {
-                anyhow::bail!("Wire '{}' has an empty channel name", wire.from);
-            }
-        }
-
-        Ok(())
+        validate_wires(&self.wires, |agent| self.agents.contains_key(agent))
     }
 
     pub fn startup_order(&self) -> anyhow::Result<Vec<String>> {
@@ -261,6 +386,25 @@ impl ComposeSpec {
         state.insert(name, VisitState::Done);
         order.push(name.to_string());
         Ok(())
+    }
+}
+
+/// Resolve a volume's relative host path against `base`.
+fn resolve_volume(volume: &str, base: &std::path::Path) -> String {
+    let (host, rest) = volume.split_once(':').unwrap_or((volume, ""));
+    if host.is_empty() || std::path::Path::new(host).is_absolute() {
+        return volume.to_string();
+    }
+    let resolved: std::path::PathBuf = base
+        .join(host)
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect();
+    let resolved = resolved.to_string_lossy();
+    if rest.is_empty() {
+        resolved.to_string()
+    } else {
+        format!("{resolved}:{rest}")
     }
 }
 
