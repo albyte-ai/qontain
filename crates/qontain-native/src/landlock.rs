@@ -120,10 +120,14 @@ impl WritePolicy {
         child::check(ruleset, Stage::Landlock)?;
         let result = (|| {
             for (path, is_dir) in &self.paths {
-                let fd = child::check(
-                    unsafe { libc::open(path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) },
-                    Stage::Landlock,
-                )?;
+                let fd = unsafe { libc::open(path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+                // A path the VMM cannot reach (hidden by the sandbox's mounts
+                // or not searchable by its uid) it cannot write either:
+                // leaving out its rule only narrows the policy.
+                if fd < 0 && matches!(child::errno(), libc::ENOENT | libc::EACCES) {
+                    continue;
+                }
+                let fd = child::check(fd, Stage::Landlock)?;
                 let rule = PathBeneathAttr {
                     allowed_access: if *is_dir {
                         handled_rights(self.abi)
