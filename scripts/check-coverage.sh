@@ -22,10 +22,14 @@ MODULES=(
     "spec/agent.rs"
     "spec/budget.rs"
     "spec/compose.rs"
-    "network/firewall.rs"
-    "network/proxy.rs"
-    "network/mod.rs"
+    "spec/name.rs"
+    "network/metering.rs"
+    "network/broker/admission.rs"
+    "network/broker/attribution.rs"
     "runtime/isolation.rs"
+    "runtime/healthcheck.rs"
+    "runtime/broker_session.rs"
+    "state/paths.rs"
 )
 
 for module in "${MODULES[@]}"; do
@@ -44,7 +48,7 @@ for module in "${MODULES[@]}"; do
 done
 
 echo ""
-echo "Note: CLI and runtime stub modules are excluded (0% expected — they are unimplemented)."
+echo "Note: backends that need root, KVM or docker (runtime/backend/*) are covered by the e2e scripts, not here."
 echo ""
 
 if [ "$FAILED" -eq 0 ]; then
