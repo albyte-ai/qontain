@@ -1,29 +1,48 @@
-//! Minimal, dependency-free Prometheus metrics for the egress broker.
-//!
-//! A full metrics crate (prometheus/opentelemetry) would pull a large
-//! dependency tree; the broker's needs are a handful of monotonic counters
-//! and gauges, so we implement the Prometheus text exposition format
-//! directly. Everything is atomic so it can be updated from concurrent
-//! request handlers without locking.
+//! Prometheus metrics for the egress broker, rendered in the text
+//! exposition format. Every counter is an atomic so request handlers update
+//! them without locking.
 
+use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Cost is tracked in micro-dollars (u64) so it can live in an atomic;
-/// rendered back to dollars in the exposition output.
+/// Cost is counted in micro-dollars so it fits an atomic integer.
 const MICRO: f64 = 1_000_000.0;
+
+/// Which broker surface a request arrived on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Surface {
+    Egress,
+    Channel,
+    Tool,
+}
+
+#[derive(Default)]
+struct SurfaceCounters {
+    admitted: AtomicU64,
+    denied: AtomicU64,
+    upstream_errors: AtomicU64,
+}
 
 #[derive(Default)]
 pub struct BrokerMetrics {
-    pub egress_total: AtomicU64,
-    pub egress_denied_total: AtomicU64,
-    pub egress_upstream_errors_total: AtomicU64,
-    pub channel_messages_total: AtomicU64,
-    pub channel_denied_total: AtomicU64,
-    pub tool_calls_total: AtomicU64,
-    pub tool_denied_total: AtomicU64,
-    pub prompt_tokens_total: AtomicU64,
-    pub completion_tokens_total: AtomicU64,
-    pub cost_micros_total: AtomicU64,
+    egress: SurfaceCounters,
+    channel: SurfaceCounters,
+    tool: SurfaceCounters,
+    prompt_tokens: AtomicU64,
+    completion_tokens: AtomicU64,
+    cost_micros: AtomicU64,
+    metering_failures: AtomicU64,
+}
+
+fn saturating_add(counter: &AtomicU64, n: u64) {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let next = current.saturating_add(n);
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(actual) => current = actual,
+        }
+    }
 }
 
 impl BrokerMetrics {
@@ -31,113 +50,97 @@ impl BrokerMetrics {
         Self::default()
     }
 
-    pub fn inc_egress(&self) {
-        self.egress_total.fetch_add(1, Ordering::Relaxed);
+    fn surface(&self, surface: Surface) -> &SurfaceCounters {
+        match surface {
+            Surface::Egress => &self.egress,
+            Surface::Channel => &self.channel,
+            Surface::Tool => &self.tool,
+        }
     }
-    pub fn inc_egress_denied(&self) {
-        self.egress_denied_total.fetch_add(1, Ordering::Relaxed);
+
+    /// A request that passed every check and was sent on.
+    pub fn admitted(&self, surface: Surface) {
+        saturating_add(&self.surface(surface).admitted, 1);
     }
-    pub fn inc_upstream_error(&self) {
-        self.egress_upstream_errors_total
-            .fetch_add(1, Ordering::Relaxed);
+
+    /// A request refused by the broker, for any reason.
+    pub fn denied(&self, surface: Surface) {
+        saturating_add(&self.surface(surface).denied, 1);
     }
-    pub fn inc_channel(&self) {
-        self.channel_messages_total.fetch_add(1, Ordering::Relaxed);
+
+    /// An admitted request whose upstream, tool backend or destination agent
+    /// could not be reached or read.
+    pub fn upstream_error(&self, surface: Surface) {
+        saturating_add(&self.surface(surface).upstream_errors, 1);
     }
-    pub fn inc_channel_denied(&self) {
-        self.channel_denied_total.fetch_add(1, Ordering::Relaxed);
-    }
-    pub fn inc_tool_call(&self) {
-        self.tool_calls_total.fetch_add(1, Ordering::Relaxed);
-    }
-    pub fn inc_tool_denied(&self) {
-        self.tool_denied_total.fetch_add(1, Ordering::Relaxed);
+
+    pub fn metering_failed(&self) {
+        saturating_add(&self.metering_failures, 1);
     }
 
     /// Record token/cost usage observed on a completed egress response.
     pub fn add_usage(&self, prompt: u64, completion: u64, cost_usd: f64) {
-        self.prompt_tokens_total
-            .fetch_add(prompt, Ordering::Relaxed);
-        self.completion_tokens_total
-            .fetch_add(completion, Ordering::Relaxed);
-        let micros = (cost_usd * MICRO).round() as u64;
-        self.cost_micros_total.fetch_add(micros, Ordering::Relaxed);
+        saturating_add(&self.prompt_tokens, prompt);
+        saturating_add(&self.completion_tokens, completion);
+        // `as` saturates, and maps NaN to 0.
+        saturating_add(&self.cost_micros, (cost_usd * MICRO).round() as u64);
     }
 
     /// Render all metrics in Prometheus text exposition format.
     pub fn render_prometheus(&self) -> String {
         let g = |a: &AtomicU64| a.load(Ordering::Relaxed);
         let mut out = String::new();
-
-        let counter = |out: &mut String, name: &str, help: &str, val: u64| {
-            out.push_str(&format!("# HELP {name} {help}\n"));
-            out.push_str(&format!("# TYPE {name} counter\n"));
-            out.push_str(&format!("{name} {val}\n"));
+        let mut counter = |name: &str, help: &str, val: String| {
+            let _ = writeln!(out, "# HELP {name} {help}");
+            let _ = writeln!(out, "# TYPE {name} counter");
+            let _ = writeln!(out, "{name} {val}");
         };
-
+        for (prefix, what, s) in [
+            ("egress", "Egress requests", &self.egress),
+            ("channel", "Channel messages", &self.channel),
+            ("tool", "Tool calls", &self.tool),
+        ] {
+            let admitted = match prefix {
+                "egress" => "qontain_egress_requests_total",
+                "channel" => "qontain_channel_messages_total",
+                _ => "qontain_tool_calls_total",
+            };
+            counter(
+                admitted,
+                &format!("{what} admitted and sent on."),
+                g(&s.admitted).to_string(),
+            );
+            counter(
+                &format!("qontain_{prefix}_denied_total"),
+                &format!("{what} refused (breaker, auth, attribution, policy or budget)."),
+                g(&s.denied).to_string(),
+            );
+            counter(
+                &format!("qontain_{prefix}_upstream_errors_total"),
+                &format!("{what} admitted but failed reaching their destination."),
+                g(&s.upstream_errors).to_string(),
+            );
+        }
         counter(
-            &mut out,
-            "qontain_egress_requests_total",
-            "Egress requests that passed admission and were forwarded.",
-            g(&self.egress_total),
-        );
-        counter(
-            &mut out,
-            "qontain_egress_denied_total",
-            "Egress requests denied (unknown source, allowlist, or budget).",
-            g(&self.egress_denied_total),
-        );
-        counter(
-            &mut out,
-            "qontain_egress_upstream_errors_total",
-            "Egress requests that failed talking to the upstream.",
-            g(&self.egress_upstream_errors_total),
-        );
-        counter(
-            &mut out,
-            "qontain_channel_messages_total",
-            "Agent-to-agent channel messages delivered.",
-            g(&self.channel_messages_total),
-        );
-        counter(
-            &mut out,
-            "qontain_channel_denied_total",
-            "Channel messages denied (no wire or schema violation).",
-            g(&self.channel_denied_total),
-        );
-        counter(
-            &mut out,
-            "qontain_tool_calls_total",
-            "Tool calls admitted and dispatched.",
-            g(&self.tool_calls_total),
-        );
-        counter(
-            &mut out,
-            "qontain_tool_denied_total",
-            "Tool calls denied (not allowed or budget).",
-            g(&self.tool_denied_total),
-        );
-        counter(
-            &mut out,
             "qontain_prompt_tokens_total",
             "Prompt (input) tokens metered across all agents.",
-            g(&self.prompt_tokens_total),
+            g(&self.prompt_tokens).to_string(),
         );
         counter(
-            &mut out,
             "qontain_completion_tokens_total",
             "Completion (output) tokens metered across all agents.",
-            g(&self.completion_tokens_total),
+            g(&self.completion_tokens).to_string(),
         );
-
-        // Cost is a counter but rendered as a float (dollars).
-        let cost = g(&self.cost_micros_total) as f64 / MICRO;
-        out.push_str(
-            "# HELP qontain_cost_usd_total Estimated USD spend metered across all agents.\n",
+        counter(
+            "qontain_metering_failures_total",
+            "LLM responses whose usage could not be read; charged at their estimate.",
+            g(&self.metering_failures).to_string(),
         );
-        out.push_str("# TYPE qontain_cost_usd_total counter\n");
-        out.push_str(&format!("qontain_cost_usd_total {cost:.6}\n"));
-
+        counter(
+            "qontain_cost_usd_total",
+            "Estimated USD spend metered across all agents.",
+            format!("{:.6}", g(&self.cost_micros) as f64 / MICRO),
+        );
         out
     }
 }
@@ -149,36 +152,42 @@ mod tests {
     #[test]
     fn render_is_valid_prometheus_text() {
         let m = BrokerMetrics::new();
-        m.inc_egress();
-        m.inc_egress();
-        m.inc_egress_denied();
-        m.inc_tool_call();
+        m.admitted(Surface::Egress);
+        m.admitted(Surface::Egress);
+        m.denied(Surface::Egress);
+        m.admitted(Surface::Tool);
+        m.denied(Surface::Channel);
+        m.upstream_error(Surface::Tool);
+        m.metering_failed();
         m.add_usage(600, 400, 0.0105);
 
         let text = m.render_prometheus();
-        // Every metric has HELP + TYPE + a sample line.
-        assert!(text.contains("# TYPE qontain_egress_requests_total counter"));
-        assert!(text.contains("qontain_egress_requests_total 2"));
-        assert!(text.contains("qontain_egress_denied_total 1"));
-        assert!(text.contains("qontain_tool_calls_total 1"));
-        assert!(text.contains("qontain_prompt_tokens_total 600"));
-        assert!(text.contains("qontain_completion_tokens_total 400"));
-        // Cost rendered as dollars with fixed precision.
-        assert!(
-            text.contains("qontain_cost_usd_total 0.010500"),
-            "text: {text}"
-        );
+        for line in [
+            "# TYPE qontain_egress_requests_total counter",
+            "qontain_egress_requests_total 2",
+            "qontain_egress_denied_total 1",
+            "qontain_tool_calls_total 1",
+            "qontain_channel_denied_total 1",
+            "qontain_tool_upstream_errors_total 1",
+            "qontain_metering_failures_total 1",
+            "qontain_prompt_tokens_total 600",
+            "qontain_completion_tokens_total 400",
+            "qontain_cost_usd_total 0.010500",
+        ] {
+            assert!(
+                text.lines().any(|l| l == line),
+                "missing {line:?} in {text}"
+            );
+        }
     }
 
     #[test]
-    fn counters_are_monotonic_under_repeated_increment() {
+    fn counters_saturate_instead_of_wrapping() {
         let m = BrokerMetrics::new();
-        for _ in 0..1000 {
-            m.inc_egress();
-        }
-        assert!(
-            m.render_prometheus()
-                .contains("qontain_egress_requests_total 1000")
-        );
+        m.add_usage(u64::MAX, u64::MAX, f64::INFINITY);
+        m.add_usage(10, 10, 1.0);
+        let text = m.render_prometheus();
+        assert!(text.contains(&format!("qontain_prompt_tokens_total {}", u64::MAX)));
+        assert!(text.contains(&format!("qontain_completion_tokens_total {}", u64::MAX)));
     }
 }

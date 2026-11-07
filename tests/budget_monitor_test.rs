@@ -209,9 +209,7 @@ async fn monitor_leaves_agent_alone_when_under_budget() {
 
 #[tokio::test]
 async fn monitor_enforces_token_budget_from_usage_store() {
-    // Regression: the monitor previously built an all-zero UsageTracker and
-    // could only ever trip max_duration_secs. It must now load real usage
-    // (keyed by agent NAME) and kill on a token overage.
+    // Token budgets are enforced from recorded usage, keyed by agent name.
     use qontain::state::usage::UsageStore;
     let (store, _d1) = test_store();
     let usage_dir = tempfile::tempdir().unwrap();

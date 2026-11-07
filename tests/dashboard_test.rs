@@ -71,7 +71,8 @@ async fn dashboard_serves_fleet_state_to_loopback_only() {
     let log = EventLog::create("run-feed").unwrap();
     for i in 0..5 {
         log.append(
-            "tool_call",
+            qontain::state::events::EventKind::ToolCall,
+            qontain::state::events::Outcome::Ok,
             "worker",
             serde_json::json!({ "tool": "lookup", "n": i }),
         );

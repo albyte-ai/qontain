@@ -1,4 +1,4 @@
-use qontain::state::events::{Event, EventLog, kind};
+use qontain::state::events::{Event, EventKind, EventLog, Outcome};
 
 #[test]
 fn append_and_read_roundtrip() {
@@ -9,23 +9,27 @@ fn append_and_read_roundtrip() {
     assert_eq!(log.run_id(), "run-x");
 
     log.append(
-        kind::EGRESS,
+        EventKind::Egress,
+        Outcome::Ok,
         "researcher",
         serde_json::json!({"host": "api.anthropic.com", "status": 200}),
     );
     log.append(
-        kind::TOOL_CALL,
+        EventKind::ToolCall,
+        Outcome::DeniedNotAllowed,
         "coder",
-        serde_json::json!({"tool": "web-search", "outcome": "ok"}),
+        serde_json::json!({"tool": "web-search"}),
     );
 
     let events = EventLog::read_at(&path).unwrap();
     assert_eq!(events.len(), 2);
     assert_eq!(events[0].seq, 0);
     assert_eq!(events[1].seq, 1);
-    assert_eq!(events[0].kind, kind::EGRESS);
+    assert_eq!(events[0].kind, EventKind::Egress);
     assert_eq!(events[0].agent, "researcher");
-    assert_eq!(events[1].kind, kind::TOOL_CALL);
+    assert_eq!(events[1].kind, EventKind::ToolCall);
+    assert_eq!(events[1].outcome(), Some(Outcome::DeniedNotAllowed));
+    assert_eq!(events[1].detail["outcome"], "denied_not_allowed");
     assert_eq!(
         events[0].detail.get("host").and_then(|v| v.as_str()),
         Some("api.anthropic.com")
@@ -38,7 +42,7 @@ fn corrupt_lines_are_skipped_not_fatal() {
     let path = dir.path().join("run-y.jsonl");
 
     let log = EventLog::create_at("run-y", path.clone()).unwrap();
-    log.append(kind::EGRESS, "a", serde_json::json!({}));
+    log.append(EventKind::Egress, Outcome::Ok, "a", serde_json::json!({}));
     drop(log);
 
     // Simulate a crash mid-write: append a truncated line
@@ -68,7 +72,12 @@ fn sequence_numbers_are_monotonic() {
     let log = EventLog::create_at("run-z", path.clone()).unwrap();
 
     for _ in 0..50 {
-        log.append(kind::CHANNEL_MESSAGE, "a", serde_json::json!({}));
+        log.append(
+            EventKind::ChannelMessage,
+            Outcome::Ok,
+            "a",
+            serde_json::json!({}),
+        );
     }
 
     let events = EventLog::read_at(&path).unwrap();
@@ -79,18 +88,83 @@ fn sequence_numbers_are_monotonic() {
 }
 
 #[test]
+fn reopening_a_log_continues_its_sequence_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("run-r.jsonl");
+    let log = EventLog::create_at("run-r", path.clone()).unwrap();
+    log.append(EventKind::Egress, Outcome::Ok, "a", serde_json::json!({}));
+    log.append(EventKind::Egress, Outcome::Ok, "a", serde_json::json!({}));
+    drop(log);
+
+    let reopened = EventLog::create_at("run-r", path.clone()).unwrap();
+    reopened.append(EventKind::Egress, Outcome::Ok, "a", serde_json::json!({}));
+    let seqs: Vec<u64> = EventLog::read_at(&path)
+        .unwrap()
+        .iter()
+        .map(|e| e.seq)
+        .collect();
+    assert_eq!(seqs, [0, 1, 2], "a reopened log restarted its sequence");
+}
+
+#[test]
+fn concurrent_appends_are_never_dropped_or_interleaved() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("run-c.jsonl");
+    let log = std::sync::Arc::new(EventLog::create_at("run-c", path.clone()).unwrap());
+    let handles: Vec<_> = (0..8)
+        .map(|t| {
+            let log = log.clone();
+            std::thread::spawn(move || {
+                for i in 0..100 {
+                    log.append(
+                        EventKind::ToolCall,
+                        Outcome::Ok,
+                        "a",
+                        serde_json::json!({"t": t, "i": i, "pad": "x".repeat(4096)}),
+                    );
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    let events = EventLog::read_at(&path).unwrap();
+    assert_eq!(events.len(), 800);
+    let mut seqs: Vec<u64> = events.iter().map(|e| e.seq).collect();
+    seqs.sort_unstable();
+    assert_eq!(seqs, (0..800).collect::<Vec<_>>());
+}
+
+#[test]
+fn event_logs_are_private_to_the_user() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events/run-p.jsonl");
+    EventLog::create_at("run-p", path.clone()).unwrap();
+    let file_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    let dir_mode = std::fs::metadata(path.parent().unwrap())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!((file_mode, dir_mode), (0o600, 0o700));
+}
+
+#[test]
 fn event_serde_roundtrip() {
     let event = Event {
         seq: 7,
         ts_ms: 1234567890,
-        kind: kind::EGRESS_DENIED.into(),
+        kind: EventKind::EgressDenied,
         agent: "rogue".into(),
         detail: serde_json::json!({"reason": "not_in_allowlist"}),
     };
     let json = serde_json::to_string(&event).unwrap();
     let back: Event = serde_json::from_str(&json).unwrap();
     assert_eq!(back.seq, 7);
-    assert_eq!(back.kind, "egress_denied");
+    assert_eq!(back.kind, EventKind::EgressDenied);
+    assert!(json.contains(r#""kind":"egress_denied""#), "{json}");
     assert_eq!(back.agent, "rogue");
 }
 

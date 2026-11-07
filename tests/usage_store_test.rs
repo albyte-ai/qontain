@@ -69,19 +69,97 @@ fn usage_persists_across_store_instances() {
 }
 
 #[test]
-fn corrupt_usage_file_errors() {
+fn a_corrupt_usage_file_is_reported_once_then_moved_aside() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("usage.json");
     std::fs::write(&path, "not json {{{").unwrap();
 
-    let store = UsageStore::with_path(path).unwrap();
+    let store = UsageStore::with_path(path.clone()).unwrap();
     assert!(store.get("anyone").is_err());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("usage.json.corrupt")).unwrap(),
+        "not json {{{"
+    );
+    // Later requests work again instead of failing forever.
+    assert_eq!(store.get("anyone").unwrap().total_tokens(), 0);
+    store.record("anyone", 1, 1, 0.0, 0, 0).unwrap();
+    store.flush().unwrap();
+    assert!(std::fs::read_to_string(&path).unwrap().contains("anyone"));
+}
+
+#[test]
+fn changes_merge_with_what_other_processes_wrote() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usage.json");
+    let store = UsageStore::with_path(path.clone()).unwrap();
+    store.record("mine", 10, 0, 0.0, 0, 0).unwrap();
+    store.flush().unwrap();
+
+    // Another process (sharing only the file) adds to "mine" and records
+    // "theirs" in the meantime.
+    std::fs::write(
+        &path,
+        r#"{"agents":{"mine":{"prompt_tokens":15,"completion_tokens":0,"cost_usd":0.0,"requests":2,"bytes_in":0,"bytes_out":0},
+                      "theirs":{"prompt_tokens":7,"completion_tokens":0,"cost_usd":0.0,"requests":1,"bytes_in":0,"bytes_out":0}}}"#,
+    )
+    .unwrap();
+    store.record("mine", 1, 0, 0.0, 0, 0).unwrap();
+    store.flush().unwrap();
+
+    let reread = UsageStore::with_path(path).unwrap();
+    assert_eq!(reread.get("mine").unwrap().prompt_tokens, 16);
+    assert_eq!(reread.get("mine").unwrap().requests, 3);
+    assert_eq!(reread.get("theirs").unwrap().prompt_tokens, 7);
+    assert_eq!(reread.all().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn recorded_usage_reaches_the_file_without_an_explicit_flush() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usage.json");
+    let store = UsageStore::with_path(path.clone()).unwrap();
+    store.record("bg", 3, 4, 0.0, 0, 0).unwrap();
+    // Readers in other processes see only the file.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if std::fs::read_to_string(&path).is_ok_and(|c| c.contains("\"bg\"")) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "usage never persisted"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[test]
+fn reset_is_on_disk_when_it_returns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usage.json");
+    let store = UsageStore::with_path(path.clone()).unwrap();
+    store.record("a", 5, 0, 0.0, 0, 0).unwrap();
+    store.flush().unwrap();
+    store.reset("a").unwrap();
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("\"a\""));
+    assert!(store.all().unwrap().is_empty());
+}
+
+#[test]
+fn the_usage_file_is_private_to_the_user() {
+    use std::os::unix::fs::PermissionsExt;
+    let (store, dir) = store();
+    store.record("a", 1, 0, 0.0, 0, 0).unwrap();
+    store.flush().unwrap();
+    let mode = std::fs::metadata(dir.path().join("usage.json"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn concurrent_records_do_not_lose_updates() {
-    // Reproduces the race found in aggressive e2e testing: 50 concurrent
-    // read-modify-write increments previously recorded only ~20.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("usage.json");
 
@@ -137,9 +215,8 @@ async fn concurrent_tool_calls_do_not_lose_updates() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn concurrent_tool_reservations_never_exceed_budget() {
-    // The budget-admission race found in aggressive e2e testing: 20 parallel
-    // tool calls against max_tool_calls=3 admitted 12 (check-then-increment
-    // was not atomic). try_reserve_tool_call must admit at most `max`.
+    // Check-and-reserve is one step: concurrent calls never pass the check
+    // together.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("usage.json");
 
@@ -153,8 +230,9 @@ async fn concurrent_tool_reservations_never_exceed_budget() {
         let a = admitted.clone();
         handles.push(tokio::task::spawn_blocking(move || {
             let store = UsageStore::with_path(p).unwrap();
-            if store.try_reserve_tool_call("agent", Some(max)).unwrap() {
+            if let Some(id) = store.try_reserve_tool_call("agent", Some(max)).unwrap() {
                 a.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                store.commit_tool_call("agent", id);
             }
         }));
     }
@@ -182,7 +260,22 @@ fn reserve_with_no_max_always_admits() {
     let dir = tempfile::tempdir().unwrap();
     let store = UsageStore::with_path(dir.path().join("usage.json")).unwrap();
     for _ in 0..5 {
-        assert!(store.try_reserve_tool_call("a", None).unwrap());
+        let id = store.try_reserve_tool_call("a", None).unwrap().unwrap();
+        store.commit_tool_call("a", id);
     }
     assert_eq!(store.get("a").unwrap().tool_calls, 5);
+}
+
+#[test]
+fn a_released_tool_reservation_neither_counts_nor_holds_budget() {
+    let (store, _dir) = store();
+    let id = store.try_reserve_tool_call("a", Some(1)).unwrap().unwrap();
+    // While in flight it holds the only call the budget allows.
+    assert!(store.try_reserve_tool_call("a", Some(1)).unwrap().is_none());
+    store.release_tool_call("a", id);
+    assert_eq!(store.get("a").unwrap().tool_calls, 0);
+    let id = store.try_reserve_tool_call("a", Some(1)).unwrap().unwrap();
+    store.commit_tool_call("a", id);
+    assert_eq!(store.get("a").unwrap().tool_calls, 1);
+    assert!(store.try_reserve_tool_call("a", Some(1)).unwrap().is_none());
 }

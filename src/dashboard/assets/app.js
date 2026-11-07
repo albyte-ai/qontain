@@ -146,12 +146,23 @@ function eventDetail(e) {
   return parts.join(" · ") || "—";
 }
 
-const DENIED = new Set(["egress_denied", "channel_denied", "tool_denied"]);
+// Kinds and outcomes the broker records (state::events::{EventKind, Outcome}).
+const REFUSED = new Set([
+  "denied_unknown_source", "denied_invalid_host", "denied_not_in_allowlist", "denied_budget",
+  "denied_not_allowed", "denied_no_wire", "rejected_schema", "rejected_not_json",
+]);
+const FAILED = new Set(["no_backend", "backend_failed", "delivery_failed"]);
 
 function kindCell(e) {
-  const denied = DENIED.has(e.kind) || (e.detail && String(e.detail.outcome || "").startsWith("denied"));
-  if (!denied) return status("", e.kind);
-  return status("critical", e.kind.endsWith("_denied") ? e.kind : `${e.kind} (denied)`);
+  const d = e.detail || {};
+  const outcome = String(d.outcome || "");
+  if (e.kind === "egress_denied" || REFUSED.has(outcome)) {
+    return status("critical", e.kind === "egress_denied" ? e.kind : `${e.kind} (${outcome})`);
+  }
+  if (FAILED.has(outcome)) return status("critical", `${e.kind} (${outcome})`);
+  if (outcome === "allowed_over_budget") return status("warning", `${e.kind} (over budget)`);
+  if (d.metering === "failed") return status("warning", `${e.kind} (unmetered)`);
+  return status("", e.kind);
 }
 
 async function renderEvents() {

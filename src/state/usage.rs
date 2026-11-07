@@ -1,92 +1,28 @@
+//! Per-agent usage (tokens, cost, requests, tool calls) and budget
+//! reservations.
+//!
+//! The broker's admission checks run on every request, so they work on an
+//! in-memory ledger: one per usage file per process, shared by every
+//! `UsageStore` opened on that file. Changes are kept as per-agent deltas
+//! and written to the file in the background, merged into whatever other
+//! processes wrote, so readers elsewhere (`qontain top`, the dashboard, a
+//! budget monitor) see a recent snapshot and concurrent writers in different
+//! processes add up rather than overwrite each other.
+//!
+//! Reservations are process-local: an in-flight request belongs to the
+//! broker serving it, and dies with it.
+
+use super::store::JsonFileStore;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-
-/// Process-global registry of per-path locks. Every `UsageStore` for the
-/// same file shares one mutex, so concurrent read-modify-write from many
-/// tokio tasks in this process is serialized (the observed 50-writes ->
-/// 20-recorded lost-update race). Cross-process safety is added on top via
-/// an advisory flock in `with_lock`.
-fn path_lock(path: &Path) -> &'static Mutex<()> {
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>> = OnceLock::new();
-    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = map.lock().unwrap();
-    guard
-        .entry(path.to_path_buf())
-        .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
-}
-
-/// One in-flight egress reservation. Recorded usage only reflects
-/// *completed* requests; without also counting the tokens/cost of requests
-/// currently in flight, a concurrent burst all passes the admission check
-/// before any of them records, overshooting the budget by the burst size
-/// (measured: 50x a 1000-token budget).
-///
-/// Each reservation is an individual, timestamped, uniquely-identified entry
-/// (not a per-agent running sum) so that:
-///  - `release` can target a specific reservation, making double-release or
-///    a lost release a safe no-op rather than corrupting a shared counter;
-///  - a reservation whose request hung or whose meter task died is not held
-///    forever (which would silently shrink the budget with zero real spend)
-///    — stale entries past a TTL are swept on the next admission.
-///
-/// Reservations are process-local: "in flight" is inherently per-broker.
-/// On a broker crash they vanish, which is correct — those requests' TCP
-/// connections died with the process, and the authoritative recorded usage
-/// on disk survives. We never resurrect dead in-flight counts.
-#[derive(Clone, Copy)]
-struct Reservation {
-    tokens: u64,
-    cost: f64,
-    created_ms: u64,
-}
-
-/// A reservation older than this is presumed dead (hung request or a meter
-/// task that never released) and is swept so it stops counting against the
-/// budget. Generous enough to cover a slow long-context/streaming response.
-const RESERVATION_TTL_MS: u64 = 10 * 60 * 1000; // 10 minutes
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-/// Opaque handle returned by a reserve call; pass it back to `release_egress`
-/// to free exactly that reservation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReservationId(u64);
-
-/// Per-(usage-file, agent) map of live reservations, keyed by id.
-type ResMap = HashMap<(PathBuf, String), HashMap<u64, Reservation>>;
-
-fn reservations() -> &'static Mutex<ResMap> {
-    static R: OnceLock<Mutex<ResMap>> = OnceLock::new();
-    R.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn next_reservation_id() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-    SEQ.fetch_add(1, Ordering::Relaxed)
-}
-
-/// Sum a bucket's live reservations, dropping any past the TTL. Mutates the
-/// bucket in place (sweep) and returns the surviving (tokens, cost) totals.
-fn live_totals(bucket: &mut HashMap<u64, Reservation>, now: u64) -> (u64, f64) {
-    bucket.retain(|_, r| now.saturating_sub(r.created_ms) < RESERVATION_TTL_MS);
-    let tokens = bucket.values().map(|r| r.tokens).sum();
-    let cost = bucket.values().map(|r| r.cost).sum();
-    (tokens, cost)
-}
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 /// Per-agent accumulated usage, persisted to disk so every qontain process
 /// (broker, monitor, inspect) sees the same numbers.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AgentUsage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
@@ -100,8 +36,28 @@ pub struct AgentUsage {
 
 impl AgentUsage {
     pub fn total_tokens(&self) -> u64 {
-        self.prompt_tokens + self.completion_tokens
+        self.prompt_tokens.saturating_add(self.completion_tokens)
     }
+
+    /// Add `other`, saturating: a crafted usage report must never wrap a
+    /// counter back below its budget.
+    fn add(&mut self, other: &AgentUsage) {
+        self.prompt_tokens = self.prompt_tokens.saturating_add(other.prompt_tokens);
+        self.completion_tokens = self
+            .completion_tokens
+            .saturating_add(other.completion_tokens);
+        self.cost_usd = add_cost(self.cost_usd, other.cost_usd);
+        self.requests = self.requests.saturating_add(other.requests);
+        self.bytes_in = self.bytes_in.saturating_add(other.bytes_in);
+        self.bytes_out = self.bytes_out.saturating_add(other.bytes_out);
+        self.tool_calls = self.tool_calls.saturating_add(other.tool_calls);
+    }
+}
+
+/// Costs only grow, and never become NaN or infinite.
+fn add_cost(a: f64, b: f64) -> f64 {
+    let b = if b.is_nan() || b < 0.0 { 0.0 } else { b };
+    (a + b).min(f64::MAX)
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -109,52 +65,255 @@ struct UsageFile {
     agents: HashMap<String, AgentUsage>,
 }
 
-/// File-backed usage store with atomic writes (same pattern as StateStore).
+/// Changes to one agent not yet written: optionally a reset, then additions.
+#[derive(Debug, Clone, Default)]
+struct Delta {
+    reset: bool,
+    add: AgentUsage,
+}
+
+impl Delta {
+    fn apply(&self, usage: &mut AgentUsage) {
+        if self.reset {
+            *usage = AgentUsage::default();
+        }
+        usage.add(&self.add);
+    }
+
+    /// `self` followed by `later`.
+    fn then(mut self, later: Delta) -> Delta {
+        if later.reset {
+            return later;
+        }
+        self.add.add(&later.add);
+        self
+    }
+}
+
+/// One in-flight egress reservation: the estimate of a request admitted but
+/// not yet metered, counted against the budget so a concurrent burst cannot
+/// all pass admission on the same pre-burst usage.
+#[derive(Clone, Copy)]
+struct Reservation {
+    tokens: u64,
+    cost: f64,
+    created_ms: u64,
+}
+
+/// A reservation older than this is presumed dead (hung request or a meter
+/// task that never released) and stops counting against the budget.
+/// Generous enough to cover a slow long-context/streaming response.
+const RESERVATION_TTL_MS: u64 = 10 * 60 * 1000;
+
+/// Handle for one reservation; release or commit exactly that one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReservationId(u64);
+
+#[derive(Default)]
+struct LedgerState {
+    loaded: bool,
+    /// Usage as last read from or written to the file.
+    base: HashMap<String, AgentUsage>,
+    /// Changes being written right now.
+    inflight: HashMap<String, Delta>,
+    /// Changes not yet written.
+    pending: HashMap<String, Delta>,
+    egress: HashMap<String, HashMap<u64, Reservation>>,
+    tools: HashMap<String, HashMap<u64, u64>>,
+}
+
+impl LedgerState {
+    fn view(&self, agent: &str) -> AgentUsage {
+        let mut usage = self.base.get(agent).cloned().unwrap_or_default();
+        for delta in [self.inflight.get(agent), self.pending.get(agent)]
+            .into_iter()
+            .flatten()
+        {
+            delta.apply(&mut usage);
+        }
+        usage
+    }
+
+    fn pending_mut(&mut self, agent: &str) -> &mut Delta {
+        self.pending.entry(agent.to_string()).or_default()
+    }
+
+    /// Recorded usage plus live reservations, after sweeping expired ones.
+    fn projected(&mut self, agent: &str, now: u64) -> (u64, f64) {
+        let recorded = self.view(agent);
+        let bucket = self.egress.entry(agent.to_string()).or_default();
+        bucket.retain(|_, r| now.saturating_sub(r.created_ms) < RESERVATION_TTL_MS);
+        let held_tokens = bucket
+            .values()
+            .fold(0u64, |sum, r| sum.saturating_add(r.tokens));
+        let held_cost = bucket.values().fold(0.0, |sum, r| add_cost(sum, r.cost));
+        (
+            recorded.total_tokens().saturating_add(held_tokens),
+            add_cost(recorded.cost_usd, held_cost),
+        )
+    }
+
+    fn live_tool_reservations(&mut self, agent: &str, now: u64) -> u64 {
+        let bucket = self.tools.entry(agent.to_string()).or_default();
+        bucket.retain(|_, created| now.saturating_sub(*created) < RESERVATION_TTL_MS);
+        bucket.len() as u64
+    }
+}
+
+struct Ledger {
+    file: JsonFileStore<UsageFile>,
+    state: Mutex<LedgerState>,
+    /// Serializes this process's reads and writes of the file.
+    io: Mutex<()>,
+    flush_scheduled: AtomicBool,
+}
+
+impl Ledger {
+    fn state(&self) -> MutexGuard<'_, LedgerState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn io(&self) -> MutexGuard<'_, ()> {
+        self.io.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Re-read the file so changes from other processes become visible.
+    fn refresh(&self) -> Result<()> {
+        let _io = self.io();
+        let loaded = self.file.load();
+        let mut state = self.state();
+        state.loaded = true;
+        state.base = loaded?.agents;
+        Ok(())
+    }
+
+    fn ensure_loaded(&self) -> Result<()> {
+        if self.state().loaded {
+            return Ok(());
+        }
+        self.refresh()
+    }
+
+    /// Write pending changes, merged into the file's current content.
+    fn flush(&self) -> Result<()> {
+        let _io = self.io();
+        let batch = {
+            let mut state = self.state();
+            if state.pending.is_empty() {
+                return Ok(());
+            }
+            let batch = std::mem::take(&mut state.pending);
+            state.inflight = batch.clone();
+            batch
+        };
+        let written = self.file.update(|file| {
+            for (agent, delta) in &batch {
+                let usage = file.agents.entry(agent.clone()).or_default();
+                delta.apply(usage);
+                if *usage == AgentUsage::default() {
+                    file.agents.remove(agent);
+                }
+            }
+            file.agents.clone()
+        });
+        let mut state = self.state();
+        let inflight = std::mem::take(&mut state.inflight);
+        match written {
+            Ok(agents) => {
+                state.loaded = true;
+                state.base = agents;
+                Ok(())
+            }
+            Err(e) => {
+                for (agent, delta) in inflight {
+                    let merged = match state.pending.remove(&agent) {
+                        Some(later) => delta.then(later),
+                        None => delta,
+                    };
+                    state.pending.insert(agent, merged);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn schedule_flush(self: &Arc<Self>) {
+        if self.flush_scheduled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let ledger = self.clone();
+        let run = move || {
+            ledger.flush_scheduled.store(false, Ordering::Release);
+            if let Err(e) = ledger.flush() {
+                tracing::error!(path = %ledger.file.path().display(), error = %e, "Failed to persist usage");
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn_blocking(run);
+            }
+            Err(_) => run(),
+        }
+    }
+}
+
+fn ledger_for(path: &Path) -> Result<Arc<Ledger>> {
+    static LEDGERS: OnceLock<Mutex<HashMap<PathBuf, Arc<Ledger>>>> = OnceLock::new();
+    let mut ledgers = LEDGERS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(ledger) = ledgers.get(path) {
+        return Ok(ledger.clone());
+    }
+    let ledger = Arc::new(Ledger {
+        file: JsonFileStore::new(path.to_path_buf())?,
+        state: Mutex::default(),
+        io: Mutex::default(),
+        flush_scheduled: AtomicBool::new(false),
+    });
+    ledgers.insert(path.to_path_buf(), ledger.clone());
+    Ok(ledger)
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn next_reservation_id() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Usage of every agent, stored at `~/.qontain/usage.json` by default.
 pub struct UsageStore {
-    path: PathBuf,
+    ledger: Arc<Ledger>,
 }
 
 impl UsageStore {
     pub fn new() -> Result<Self> {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-        let path = PathBuf::from(home).join(".qontain").join("usage.json");
-        Self::with_path(path)
+        Self::with_path(super::paths::qontain_dir()?.join("usage.json"))
     }
 
     pub fn with_path(path: PathBuf) -> Result<Self> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        Ok(Self { path })
+        Ok(Self {
+            ledger: ledger_for(&path)?,
+        })
     }
 
-    /// Run `f` as an atomic read-modify-write over the usage file, holding
-    /// both the in-process per-path mutex and a cross-process advisory file
-    /// lock so concurrent increments can never lose updates.
-    fn with_lock<F>(&self, f: F) -> Result<()>
-    where
-        F: FnOnce(&mut UsageFile),
-    {
-        let _guard = path_lock(&self.path).lock().unwrap();
-
-        // Advisory lock file next to the data file guards against other
-        // qontain processes racing the same store. The Flock guard releases
-        // the lock on drop (including on early return / panic).
-        let lock_path = self.path.with_extension("lock");
-        let lock_file = fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)?;
-        let _flock = nix::fcntl::Flock::lock(lock_file, nix::fcntl::FlockArg::LockExclusive)
-            .map_err(|(_, e)| anyhow::anyhow!("Failed to acquire usage file lock: {}", e))?;
-
-        let mut file = self.load()?;
-        f(&mut file);
-        self.save(&file)
+    /// Load the file now, so later admission checks never wait on disk.
+    pub fn preload(&self) -> Result<()> {
+        self.ledger.ensure_loaded()
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Write pending changes to the file now.
+    pub fn flush(&self) -> Result<()> {
+        self.ledger.flush()
+    }
+
     pub fn record(
         &self,
         agent: &str,
@@ -164,57 +323,89 @@ impl UsageStore {
         bytes_in: u64,
         bytes_out: u64,
     ) -> Result<()> {
-        self.with_lock(|file| {
-            let usage = file.agents.entry(agent.to_string()).or_default();
-            usage.prompt_tokens += prompt_tokens;
-            usage.completion_tokens += completion_tokens;
-            usage.cost_usd += cost_usd;
-            usage.requests += 1;
-            usage.bytes_in += bytes_in;
-            usage.bytes_out += bytes_out;
-        })
+        self.ledger.state().pending_mut(agent).add.add(&AgentUsage {
+            prompt_tokens,
+            completion_tokens,
+            cost_usd,
+            requests: 1,
+            bytes_in,
+            bytes_out,
+            tool_calls: 0,
+        });
+        self.ledger.schedule_flush();
+        Ok(())
     }
 
     pub fn record_tool_call(&self, agent: &str) -> Result<()> {
-        self.with_lock(|file| {
-            file.agents.entry(agent.to_string()).or_default().tool_calls += 1;
-        })
+        let mut state = self.ledger.state();
+        let calls = &mut state.pending_mut(agent).add.tool_calls;
+        *calls = calls.saturating_add(1);
+        drop(state);
+        self.ledger.schedule_flush();
+        Ok(())
     }
 
-    /// Atomically reserve one tool call against `max_calls` (if set): under
-    /// the store lock, check the current count and increment only if still
-    /// under budget. Returns true if the call is admitted. This closes the
-    /// check-then-increment race where concurrent requests all pass the
-    /// check before any of them records (observed: 20 concurrent calls
-    /// admitting 12 against a budget of 3).
-    pub fn try_reserve_tool_call(&self, agent: &str, max_calls: Option<u64>) -> Result<bool> {
-        let mut admitted = false;
-        self.with_lock(|file| {
-            let usage = file.agents.entry(agent.to_string()).or_default();
-            if let Some(max) = max_calls
-                && usage.tool_calls >= max
-            {
-                admitted = false;
-                return;
-            }
-            usage.tool_calls += 1;
-            admitted = true;
-        })?;
-        Ok(admitted)
+    /// Reserve one tool call against `max_calls` (if set), counting recorded
+    /// calls and calls still in flight. Pass the id to `commit_tool_call`
+    /// once the call was dispatched, or `release_tool_call` if it never was.
+    pub fn try_reserve_tool_call(
+        &self,
+        agent: &str,
+        max_calls: Option<u64>,
+    ) -> Result<Option<ReservationId>> {
+        self.ledger.ensure_loaded()?;
+        let now = now_ms();
+        let mut state = self.ledger.state();
+        let used = state
+            .view(agent)
+            .tool_calls
+            .saturating_add(state.live_tool_reservations(agent, now));
+        if max_calls.is_some_and(|max| used >= max) {
+            return Ok(None);
+        }
+        let id = next_reservation_id();
+        state
+            .tools
+            .entry(agent.to_string())
+            .or_default()
+            .insert(id, now);
+        Ok(Some(ReservationId(id)))
     }
 
+    /// The reserved call happened: count it.
+    pub fn commit_tool_call(&self, agent: &str, id: ReservationId) {
+        let mut state = self.ledger.state();
+        if let Some(bucket) = state.tools.get_mut(agent) {
+            bucket.remove(&id.0);
+        }
+        let calls = &mut state.pending_mut(agent).add.tool_calls;
+        *calls = calls.saturating_add(1);
+        drop(state);
+        self.ledger.schedule_flush();
+    }
+
+    /// The reserved call never reached a backend: free it without counting.
+    pub fn release_tool_call(&self, agent: &str, id: ReservationId) {
+        if let Some(bucket) = self.ledger.state().tools.get_mut(agent) {
+            bucket.remove(&id.0);
+        }
+    }
+
+    /// Recorded usage of `agent`, including changes from other processes.
     pub fn get(&self, agent: &str) -> Result<AgentUsage> {
-        Ok(self.load()?.agents.get(agent).cloned().unwrap_or_default())
+        self.ledger.refresh()?;
+        Ok(self.ledger.state().view(agent))
     }
 
-    /// Atomically admit an egress request against token/cost ceilings,
-    /// counting BOTH recorded usage and currently in-flight reservations.
-    /// On success an `est_tokens`/`est_cost` reservation is held until
-    /// `release_egress` is called (after the response), closing the
-    /// concurrent-burst overshoot. Returns true if admitted.
-    ///
-    /// The check is done under the same per-path lock as writes so it is
-    /// atomic with respect to `record` and other reservations.
+    /// This process's view of `agent`, without touching the file.
+    pub fn current(&self, agent: &str) -> AgentUsage {
+        self.ledger.state().view(agent)
+    }
+
+    /// Admit an egress request against hard token/cost ceilings: the request
+    /// is admitted only if recorded usage, live reservations and its own
+    /// estimate together stay within each ceiling. On success the estimate
+    /// stays reserved until `release_egress`.
     pub fn try_reserve_egress(
         &self,
         agent: &str,
@@ -223,103 +414,53 @@ impl UsageStore {
         est_tokens: u64,
         est_cost: f64,
     ) -> Result<Option<ReservationId>> {
-        let _guard = path_lock(&self.path).lock().unwrap();
-
-        let recorded = self.load()?.agents.get(agent).cloned().unwrap_or_default();
-
-        let key = (self.path.clone(), agent.to_string());
+        self.ledger.ensure_loaded()?;
+        let est_tokens = est_tokens.max(1);
         let now = now_ms();
-        let mut res_map = reservations().lock().unwrap();
-        let bucket = res_map.entry(key).or_default();
-        // Sweep dead reservations before summing, so a hung/leaked request
-        // can't keep counting against the budget forever.
-        let (held_tokens, held_cost) = live_totals(bucket, now);
-
-        // If already at/over budget on recorded+reserved, deny. Otherwise
-        // admit this request and add its estimate to the in-flight tally.
-        // The estimate makes admission pessimistic: a request may reserve
-        // more than it ends up using, which is reconciled on release.
-        let projected_tokens = recorded.total_tokens() + held_tokens;
-        let projected_cost = recorded.cost_usd + held_cost;
-
-        if max_tokens.is_some_and(|m| projected_tokens >= m)
-            || max_cost.is_some_and(|m| projected_cost >= m)
+        let mut state = self.ledger.state();
+        let (tokens, cost) = state.projected(agent, now);
+        if max_tokens.is_some_and(|max| tokens.saturating_add(est_tokens) > max)
+            || max_cost.is_some_and(|max| add_cost(cost, est_cost) > max)
         {
             return Ok(None);
         }
-
-        let id = next_reservation_id();
-        bucket.insert(
-            id,
-            Reservation {
-                tokens: est_tokens.max(1), // never reserve zero
-                cost: est_cost,
-                created_ms: now,
-            },
-        );
-        Ok(Some(ReservationId(id)))
+        Ok(Some(insert_reservation(
+            &mut state, agent, est_tokens, est_cost, now,
+        )))
     }
 
-    /// Unconditionally hold an egress reservation without a budget check.
-    /// Used for `on_exceed: warn`, where an over-budget request is allowed
-    /// through (soft limit) but must still be counted so accounting and the
-    /// eventual `release_egress` stay balanced.
+    /// Hold an egress reservation without a budget check, for requests let
+    /// through over budget (`on_exceed: warn`) so they are still counted.
     pub fn force_reserve_egress(
         &self,
         agent: &str,
         est_tokens: u64,
         est_cost: f64,
     ) -> ReservationId {
-        let key = (self.path.clone(), agent.to_string());
-        let id = next_reservation_id();
-        reservations()
-            .lock()
-            .unwrap()
-            .entry(key)
-            .or_default()
-            .insert(
-                id,
-                Reservation {
-                    tokens: est_tokens.max(1),
-                    cost: est_cost,
-                    created_ms: now_ms(),
-                },
-            );
-        ReservationId(id)
+        let mut state = self.ledger.state();
+        insert_reservation(&mut state, agent, est_tokens.max(1), est_cost, now_ms())
     }
 
-    /// Release a specific reservation (call once per admitted request, after
-    /// the response is metered). Targeting the exact id makes a double
-    /// release or a never-arriving release a safe no-op — no shared counter
-    /// to corrupt.
+    /// Release a specific reservation. Releasing twice, or releasing one that
+    /// expired, does nothing.
     pub fn release_egress(&self, agent: &str, id: ReservationId) {
-        let key = (self.path.clone(), agent.to_string());
-        let mut res_map = reservations().lock().unwrap();
-        if let Some(bucket) = res_map.get_mut(&key) {
+        let mut state = self.ledger.state();
+        if let Some(bucket) = state.egress.get_mut(agent) {
             bucket.remove(&id.0);
             if bucket.is_empty() {
-                res_map.remove(&key);
+                state.egress.remove(agent);
             }
         }
     }
 
-    /// Number of live reservations currently held for an agent (test/inspect).
+    /// Number of live egress reservations held for an agent.
     pub fn reservation_count(&self, agent: &str) -> usize {
-        let key = (self.path.clone(), agent.to_string());
-        reservations()
-            .lock()
-            .unwrap()
-            .get(&key)
-            .map(|b| b.len())
-            .unwrap_or(0)
+        self.ledger.state().egress.get(agent).map_or(0, |b| b.len())
     }
 
-    /// Test-only: backdate every live reservation for an agent so it appears
-    /// older than the TTL, simulating a hung request / leaked reservation.
     #[cfg(test)]
-    pub fn age_reservations_for_test(&self, agent: &str) {
-        let key = (self.path.clone(), agent.to_string());
-        if let Some(bucket) = reservations().lock().unwrap().get_mut(&key) {
+    fn age_reservations_for_test(&self, agent: &str) {
+        if let Some(bucket) = self.ledger.state().egress.get_mut(agent) {
             for r in bucket.values_mut() {
                 r.created_ms = r.created_ms.saturating_sub(RESERVATION_TTL_MS + 1000);
             }
@@ -328,36 +469,54 @@ impl UsageStore {
 
     /// Recorded usage of every agent.
     pub fn all(&self) -> Result<HashMap<String, AgentUsage>> {
-        Ok(self.load()?.agents)
+        self.ledger.refresh()?;
+        let state = self.ledger.state();
+        let mut agents: Vec<&String> = state.base.keys().collect();
+        agents.extend(state.inflight.keys());
+        agents.extend(state.pending.keys());
+        Ok(agents
+            .into_iter()
+            .map(|a| (a.clone(), state.view(a)))
+            .filter(|(_, usage)| *usage != AgentUsage::default())
+            .collect())
     }
 
+    /// Forget an agent's usage, on disk before returning: a new run must not
+    /// start from the previous run's spend.
     pub fn reset(&self, agent: &str) -> Result<()> {
-        self.with_lock(|file| {
-            file.agents.remove(agent);
-        })
+        *self.ledger.state().pending_mut(agent) = Delta {
+            reset: true,
+            add: AgentUsage::default(),
+        };
+        self.ledger.flush()
     }
+}
 
-    fn load(&self) -> Result<UsageFile> {
-        if !self.path.exists() {
-            return Ok(UsageFile::default());
+fn insert_reservation(
+    state: &mut LedgerState,
+    agent: &str,
+    tokens: u64,
+    cost: f64,
+    created_ms: u64,
+) -> ReservationId {
+    let id = next_reservation_id();
+    state.egress.entry(agent.to_string()).or_default().insert(
+        id,
+        Reservation {
+            tokens,
+            cost,
+            created_ms,
+        },
+    );
+    ReservationId(id)
+}
+
+impl Drop for UsageStore {
+    fn drop(&mut self) {
+        let pending = !self.ledger.state().pending.is_empty();
+        if pending && let Err(e) = self.ledger.flush() {
+            tracing::error!(path = %self.ledger.file.path().display(), error = %e, "Failed to persist usage");
         }
-        let content = fs::read_to_string(&self.path)?;
-        serde_json::from_str(&content).map_err(|e| anyhow::anyhow!("Corrupt usage file: {}", e))
-    }
-
-    fn save(&self, file: &UsageFile) -> Result<()> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
-
-        let content = serde_json::to_string_pretty(file)?;
-        let tmp = self.path.with_extension(format!(
-            "tmp.{}.{}",
-            std::process::id(),
-            WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::write(&tmp, &content)?;
-        fs::rename(&tmp, &self.path)?;
-        Ok(())
     }
 }
 
@@ -373,83 +532,116 @@ mod reservation_tests {
 
     #[test]
     fn leaked_reservation_is_swept_after_ttl_freeing_budget() {
-        // A request reserves a big estimate against a tight budget, then its
-        // release never arrives (hung request / dead meter task). Before the
-        // TTL sweep this would block the budget forever with zero real spend.
         let (s, _d) = store();
         let agent = "leaky";
-
-        // Budget 1000 tokens; reserve ~4096 (a request's max_tokens estimate).
         let first = s
-            .try_reserve_egress(agent, Some(1000), None, 4096, 0.0)
+            .try_reserve_egress(agent, Some(1000), None, 800, 0.0)
             .unwrap();
         assert!(first.is_some(), "first request admitted");
-        // A second request is now correctly denied (in-flight reservation
-        // already projects over budget).
         assert!(
-            s.try_reserve_egress(agent, Some(1000), None, 4096, 0.0)
+            s.try_reserve_egress(agent, Some(1000), None, 800, 0.0)
                 .unwrap()
                 .is_none(),
             "second request denied while first is in flight"
         );
         assert_eq!(s.reservation_count(agent), 1);
 
-        // Simulate the first request hanging past the TTL (release lost).
         s.age_reservations_for_test(agent);
 
-        // Next admission sweeps the stale reservation and succeeds again —
-        // the budget is not permanently consumed by a dead request.
-        let recovered = s
-            .try_reserve_egress(agent, Some(1000), None, 4096, 0.0)
-            .unwrap();
         assert!(
-            recovered.is_some(),
-            "stale reservation not swept — budget leaked"
+            s.try_reserve_egress(agent, Some(1000), None, 800, 0.0)
+                .unwrap()
+                .is_some(),
+            "stale reservation not swept, budget leaked"
         );
-        assert_eq!(
-            s.reservation_count(agent),
-            1,
-            "only the fresh reservation remains"
+        assert_eq!(s.reservation_count(agent), 1);
+    }
+
+    #[test]
+    fn a_request_whose_estimate_alone_exceeds_the_budget_is_denied() {
+        let (s, _d) = store();
+        assert!(
+            s.try_reserve_egress("a", Some(1000), None, 1001, 0.0)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            s.try_reserve_egress("a", Some(1000), None, 1000, 0.0)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            s.try_reserve_egress("b", None, Some(1.0), 1, 1.5)
+                .unwrap()
+                .is_none()
         );
     }
 
     #[test]
     fn double_and_lost_release_are_safe_noops() {
         let (s, _d) = store();
-        let agent = "a";
         let id = s
-            .try_reserve_egress(agent, Some(100_000), None, 10, 0.0)
+            .try_reserve_egress("a", Some(100_000), None, 10, 0.0)
             .unwrap()
             .unwrap();
-        assert_eq!(s.reservation_count(agent), 1);
-
-        s.release_egress(agent, id);
-        assert_eq!(s.reservation_count(agent), 0);
-        // Double release: no panic, no underflow, still zero.
-        s.release_egress(agent, id);
-        assert_eq!(s.reservation_count(agent), 0);
+        s.release_egress("a", id);
+        s.release_egress("a", id);
+        assert_eq!(s.reservation_count("a"), 0);
     }
 
     #[test]
     fn independent_reservations_release_individually() {
-        // Two concurrent requests hold separate ids; releasing one must not
-        // free the other (the old shared-counter design could over-release).
         let (s, _d) = store();
-        let agent = "a";
         let id1 = s
-            .try_reserve_egress(agent, Some(100_000), None, 10, 0.0)
+            .try_reserve_egress("a", Some(100_000), None, 10, 0.0)
             .unwrap()
             .unwrap();
         let _id2 = s
-            .try_reserve_egress(agent, Some(100_000), None, 10, 0.0)
+            .try_reserve_egress("a", Some(100_000), None, 10, 0.0)
             .unwrap()
             .unwrap();
-        assert_eq!(s.reservation_count(agent), 2);
-        s.release_egress(agent, id1);
-        assert_eq!(
-            s.reservation_count(agent),
-            1,
-            "releasing one freed the other"
+        s.release_egress("a", id1);
+        assert_eq!(s.reservation_count("a"), 1);
+    }
+
+    #[test]
+    fn huge_reported_usage_saturates_instead_of_wrapping_under_the_budget() {
+        let (s, _d) = store();
+        s.record("a", u64::MAX, u64::MAX, f64::INFINITY, u64::MAX, 0)
+            .unwrap();
+        s.record("a", u64::MAX, 5, 1.0, u64::MAX, 0).unwrap();
+        let usage = s.current("a");
+        assert_eq!(usage.total_tokens(), u64::MAX);
+        assert_eq!(usage.bytes_in, u64::MAX);
+        assert!(usage.cost_usd.is_finite());
+        assert!(
+            s.try_reserve_egress("a", Some(u64::MAX - 1), None, u64::MAX, 0.0)
+                .unwrap()
+                .is_none()
         );
+        assert!(
+            s.try_reserve_egress("a", None, Some(1e300), 1, 0.0)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_changes_for_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("u.json");
+        let s = UsageStore::with_path(path.clone()).unwrap();
+        // A directory where the file should be: every write fails.
+        std::fs::create_dir(&path).unwrap();
+        s.record("a", 1, 2, 0.5, 0, 0).unwrap();
+        assert!(s.flush().is_err());
+        s.record("a", 10, 0, 0.0, 0, 0).unwrap();
+        assert_eq!(s.current("a").prompt_tokens, 11);
+
+        std::fs::remove_dir(&path).unwrap();
+        s.flush().unwrap();
+        let on_disk: UsageFile = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(on_disk.agents["a"].prompt_tokens, 11);
+        assert_eq!(on_disk.agents["a"].requests, 2);
     }
 }
