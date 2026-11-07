@@ -139,7 +139,7 @@ pub fn wire_targets(compose: &ComposeSpec) -> Result<Vec<Wire>> {
                 .agents
                 .get(&wire.to)
                 .with_context(|| format!("wire {} goes to unknown agent {}", wire.from, wire.to))?;
-            let port = crate::runtime::ports::first_host_port(&target.ports)
+            let port = crate::runtime::healthcheck::first_host_port(target)
                 .with_context(|| format!("wire {} -> {}", wire.from, wire.to))?
                 .with_context(|| {
                     format!(

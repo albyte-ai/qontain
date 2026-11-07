@@ -393,9 +393,9 @@ fn image_specs_cannot_mount_host_paths_or_open_the_firewall() {
     assert_eq!(loaded.entrypoint, "/app/agent.py");
     assert_eq!(loaded.workdir.as_deref(), Some("/app"));
     assert_eq!(loaded.volumes.len(), 1, "{:?}", loaded.volumes);
-    let (app, target, read_only) = qontain::spec::agent::parse_volume(&loaded.volumes[0]);
-    assert_eq!((target.as_str(), read_only), ("/app", true));
-    assert!(std::path::Path::new(&app).join("agent.py").exists());
+    let app = qontain::spec::agent::VolumeMount::parse(&loaded.volumes[0]).unwrap();
+    assert_eq!((app.container.as_str(), app.read_only), ("/app", true));
+    assert!(std::path::Path::new(&app.host).join("agent.py").exists());
     assert!(loaded.permissions.network.direct.is_empty());
     assert_eq!(loaded.permissions.network.outbound, ["api.anthropic.com"]);
     assert_eq!(loaded.env.keys().collect::<Vec<_>>(), ["MODE"]);
@@ -404,15 +404,6 @@ fn image_specs_cannot_mount_host_paths_or_open_the_firewall() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("qontain pull"), "{err}");
-}
-
-#[test]
-fn parse_volume_reads_the_read_only_flag() {
-    use qontain::spec::agent::parse_volume;
-    assert_eq!(parse_volume("/h:/c"), ("/h".into(), "/c".into(), false));
-    assert_eq!(parse_volume("/h:/c:ro"), ("/h".into(), "/c".into(), true));
-    assert_eq!(parse_volume("/h:/c:rw"), ("/h".into(), "/c".into(), false));
-    assert_eq!(parse_volume("/h"), ("/h".into(), "/h".into(), false));
 }
 
 #[test]

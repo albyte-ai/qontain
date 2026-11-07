@@ -120,11 +120,14 @@ impl ResourceLimits {
         if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
             return Err(invalid());
         }
+        // All digits, so parsing fails only on overflow; the size is in u64
+        // so that a multiplied u32 cannot wrap.
         let mb = digits
-            .parse::<u32>()
+            .parse::<u64>()
             .ok()
             .and_then(|n| n.checked_mul(scale))
-            .ok_or_else(invalid)?;
+            .and_then(|mb| u32::try_from(mb).ok())
+            .ok_or_else(|| anyhow::anyhow!("resources.memory {:?} is too large", self.memory))?;
         if mb == 0 {
             anyhow::bail!("resources.memory must be greater than 0");
         }
@@ -221,6 +224,21 @@ impl PortMapping {
     pub fn to_arg(&self) -> String {
         format!("{}:{}", self.host, self.container)
     }
+
+    pub fn pair(&self) -> (u16, u16) {
+        (self.host, self.container)
+    }
+}
+
+/// `host:container` arguments (the CLI's `-p`, a compose service's
+/// `ports`, a `StartConfig`), each parsed and validated as a set.
+pub fn parse_port_args(args: &[String]) -> anyhow::Result<Vec<PortMapping>> {
+    let ports = args
+        .iter()
+        .map(|arg| PortMapping::parse(arg))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    validate_ports(&ports)?;
+    Ok(ports)
 }
 
 /// Each mapping valid, and no host or container port used twice.
@@ -389,21 +407,6 @@ fn default_start_period() -> u64 {
 
 /// Where an image's build context is mounted inside the sandbox.
 pub const APP_DIR: &str = "/app";
-
-/// `host:container[:ro|:rw]` -> (host, container, read_only), for callers
-/// that have not moved to [`VolumeMount`]. Validated specs only hold valid
-/// volumes; anything else is mounted read-only rather than guessed writable.
-pub fn parse_volume(volume: &str) -> (String, String, bool) {
-    match VolumeMount::parse(volume) {
-        Ok(m) => (m.host, m.container, m.read_only),
-        Err(_) => {
-            let mut parts = volume.splitn(3, ':');
-            let host = parts.next().unwrap_or_default().to_string();
-            let container = parts.next().map_or_else(|| host.clone(), str::to_string);
-            (host, container, true)
-        }
-    }
-}
 
 /// Whether an environment variable name looks like it holds a credential:
 /// one of its `_`-separated words is KEY, TOKEN, SECRET, PASSWORD, ... .
@@ -583,6 +586,24 @@ impl AgentSpec {
 mod tests {
     use super::*;
 
+    #[test]
+    fn port_args_are_parsed_and_validated_as_a_set() {
+        let ports = parse_port_args(&["8080:80".into(), "9000:9000".into()]).unwrap();
+        let pairs: Vec<_> = ports.iter().map(PortMapping::pair).collect();
+        assert_eq!(pairs, [(8080, 80), (9000, 9000)]);
+        assert!(parse_port_args(&[]).unwrap().is_empty());
+        for bad in [
+            "8080", "abc:80", "80:xyz", "0:80", "80:0", "70000:80", "1:2:3", ":80", "",
+        ] {
+            assert!(parse_port_args(&[bad.into()]).is_err(), "{bad:?} accepted");
+        }
+        for twice in [["8080:80", "8080:81"], ["8080:80", "8081:80"]] {
+            let args: Vec<String> = twice.iter().map(|s| s.to_string()).collect();
+            let err = parse_port_args(&args).unwrap_err().to_string();
+            assert!(err.contains("Duplicate"), "{twice:?}: {err}");
+        }
+    }
+
     #[cfg(native_sandbox)]
     #[test]
     fn direct_takes_ipv4_addresses_and_cidrs_only() {
@@ -622,12 +643,6 @@ mod tests {
     }
 
     #[test]
-    fn unvalidated_volumes_fall_back_to_read_only() {
-        assert_eq!(parse_volume("/h:/c:RO"), ("/h".into(), "/c".into(), true));
-        assert_eq!(parse_volume("/h:/c:rw"), ("/h".into(), "/c".into(), false));
-    }
-
-    #[test]
     fn ports_parse_numerically() {
         assert_eq!(PortMapping::parse("080:80").unwrap().host, 80);
         for bad in ["0:80", "80:0", "70000:80", "80", "a:80", "80:80:80", ":80"] {
@@ -657,7 +672,11 @@ mod tests {
         assert_eq!(mb("512m").unwrap(), 512);
         assert_eq!(mb("2G").unwrap(), 2048);
         assert_eq!(mb("256").unwrap(), 256);
-        for bad in ["0", "0g", "1.5g", "-1m", "lots", "", "512mb", "9999999g"] {
+        assert_eq!(mb("  512m  ").unwrap(), 512);
+        // 4194304g is 2^32 MiB, which used to wrap to a limit of 0.
+        for bad in [
+            "0", "0m", "0g", "1.5g", "-1m", "lots", "", "m", "512mb", "9999999g", "4194304g",
+        ] {
             assert!(mb(bad).is_err(), "{bad} accepted");
         }
     }

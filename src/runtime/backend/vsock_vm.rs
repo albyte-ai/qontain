@@ -7,11 +7,11 @@ use super::vsock_plan::{self, Volume};
 use crate::runtime::microvm;
 use crate::runtime::paths::RuntimePaths;
 use crate::runtime::port_forward::{PortForwarder, Target};
-use crate::runtime::ports::PortMapping;
 use crate::runtime::rootfs::AgentRoot;
 use crate::runtime::sandbox_registry::{BlockingDrop, ChildProcess, Sandbox, release};
 use crate::runtime::{AbortOnDrop, StartConfig, agent_env};
 use crate::spec::AgentSpec;
+use crate::spec::agent::PortMapping;
 use crate::state::AgentState;
 use anyhow::{Context, Result};
 use std::net::SocketAddr;
@@ -67,14 +67,14 @@ pub(crate) async fn start(
         .volumes
         .iter()
         .map(|v| {
-            let (host, guest, read_only) = crate::spec::agent::parse_volume(v);
-            Volume {
-                host,
-                guest,
-                read_only,
-            }
+            let mount = crate::spec::agent::VolumeMount::parse(v)?;
+            Ok(Volume {
+                host: mount.host,
+                guest: mount.container,
+                read_only: mount.read_only,
+            })
         })
-        .collect();
+        .collect::<Result<_>>()?;
     let plan = vsock_plan::plan(
         &run_dir,
         config.broker.is_some(),

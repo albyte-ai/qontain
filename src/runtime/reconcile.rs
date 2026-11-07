@@ -130,7 +130,7 @@ mod tests {
         let me = crate::runtime::process::ProcessIdentity::capture(std::process::id());
         let _claim = NameReservation::create(
             run.path(),
-            &crate::runtime::AgentName::parse("starting").unwrap(),
+            &crate::spec::AgentName::parse("starting").unwrap(),
             &crate::runtime::names::Claim {
                 pid: me.pid,
                 start_time: me.start_time,

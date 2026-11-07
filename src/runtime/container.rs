@@ -12,12 +12,14 @@ pub use super::types::{
 pub use super::{BrokerHandle, Runtime, StartConfig};
 
 use super::backend::{self, Backend};
-use super::names::{AgentName, Claim, NameReservation, NamesLock};
+use super::names::{Claim, NameReservation, NamesLock};
 use super::paths::RuntimePaths;
 use super::process::{ProcessIdentity, cgroup};
+use super::reconcile;
 use super::sandbox_registry::{SandboxRegistry, release};
-use super::{ports, reconcile};
+use crate::spec::AgentName;
 use crate::spec::AgentSpec;
+use crate::spec::agent::{PortMapping, parse_port_args};
 use crate::state::{AgentState, StateStore};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -65,7 +67,7 @@ impl Runtime for ContainerRuntime {
     async fn start_agent(&self, spec: &AgentSpec, config: &StartConfig) -> Result<String> {
         let name = AgentName::parse(&config.name)?;
         tracing::info!(agent = %name, "Starting agent");
-        if super::testing::mock_mode() {
+        if crate::mode::mock_runtime() {
             let id = uuid::Uuid::new_v4().to_string();
             tracing::info!("Mock start: name={name} id={id}");
             return Ok(id);
@@ -82,7 +84,7 @@ impl Runtime for ContainerRuntime {
                 backend::ALLOW_DOWNGRADE_ENV
             );
         }
-        let ports = ports::parse_ports(&config.ports)?;
+        let ports = parse_port_args(&config.ports)?;
         let instance_id = uuid::Uuid::new_v4().simple().to_string();
         let attribution = attribution_for(choice.backend, &name);
         let reservation = self
@@ -91,7 +93,7 @@ impl Runtime for ContainerRuntime {
         let template = AgentState {
             name: name.to_string(),
             image: spec.runtime.base.clone(),
-            ports: ports::pairs(&ports),
+            ports: ports.iter().map(PortMapping::pair).collect(),
             started_at: super::now_secs().to_string(),
             budget: spec.budget.clone(),
             instance_id: Some(instance_id),
@@ -400,7 +402,7 @@ impl ContainerRuntime {
         backend: Backend,
         spec: &AgentSpec,
         config: &StartConfig,
-        ports: &[ports::PortMapping],
+        ports: &[PortMapping],
         attribution: Option<std::net::SocketAddr>,
         template: AgentState,
     ) -> Result<String> {
@@ -939,7 +941,7 @@ mod tests {
             };
             let err = runtime.start_agent(&spec, &config).await.unwrap_err();
             assert!(
-                err.to_string().contains("invalid agent name"),
+                err.to_string().to_lowercase().contains("agent name"),
                 "{bad}: {err}"
             );
         }

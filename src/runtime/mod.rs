@@ -16,7 +16,6 @@ mod names;
 pub mod orchestrator;
 pub mod paths;
 pub mod port_forward;
-pub mod ports;
 pub mod process;
 mod reconcile;
 mod rootfs;
@@ -27,7 +26,6 @@ pub mod testing;
 pub mod types;
 
 pub use container::ContainerRuntime;
-pub use names::AgentName;
 pub use paths::RuntimePaths;
 pub use types::{
     AgentInspectInfo, AgentInstance, NetworkStats, PortInfo, TokenUsage, ToolCallRecord,

@@ -6,43 +6,10 @@
 //! Two agents with one name would share all of those: starting the second
 //! removed the first's firewall and took over its network.
 
+use crate::spec::AgentName;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-
-/// A validated agent name: `[a-z0-9][a-z0-9_-]{0,62}`.
-///
-/// The spec is getting its own `AgentName` type, validated at parse time;
-/// once it lands this one should be replaced by it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct AgentName(String);
-
-impl AgentName {
-    pub fn parse(name: &str) -> Result<Self> {
-        let mut chars = name.chars();
-        let first_ok = chars
-            .next()
-            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
-        let rest_ok =
-            chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
-        anyhow::ensure!(
-            first_ok && rest_ok && name.len() <= 63,
-            "invalid agent name {name:?}: use 1-63 lowercase letters, digits, '-' or '_', \
-             starting with a letter or digit"
-        );
-        Ok(Self(name.to_string()))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Display for AgentName {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
 
 /// Exclusive `flock` on `run/.names.lock`, held while a start checks and
 /// claims a name and while reconcile decides what is orphaned, across every
@@ -169,35 +136,6 @@ pub(crate) fn ensure_unique_attribution<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn plain_identifiers_are_valid_names() {
-        for good in ["a", "worker", "worker-2", "w_1", "0agent", &"a".repeat(63)] {
-            assert!(AgentName::parse(good).is_ok(), "{good}");
-        }
-    }
-
-    #[test]
-    fn names_that_escape_or_confuse_paths_and_tools_are_rejected() {
-        for bad in [
-            "",
-            "-rf",
-            "_x",
-            "../etc",
-            "..",
-            "a/b",
-            "/abs",
-            "Worker",
-            "a b",
-            "a.b",
-            "a:b",
-            "naïve",
-            &"a".repeat(64),
-        ] {
-            let err = AgentName::parse(bad).unwrap_err().to_string();
-            assert!(err.contains("invalid agent name"), "{bad}: {err}");
-        }
-    }
 
     #[test]
     fn a_claim_lasts_while_its_owner_lives() {
