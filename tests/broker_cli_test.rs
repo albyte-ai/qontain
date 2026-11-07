@@ -31,6 +31,8 @@ agents:
   - name: a
     source_ips: ["127.0.0.1"]
     outbound: ["api.anthropic.com"]
+  - name: b
+    source_ips: ["127.0.0.2"]
 wires:
   - from: a.findings
     to: b

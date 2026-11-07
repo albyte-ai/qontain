@@ -200,21 +200,64 @@ fn compose_replay_missing_run_errors() {
 }
 
 #[test]
-fn events_list_run_roundtrip_via_eventlog_create() {
-    // Cover EventLog::create + list_runs + read (the HOME-based paths)
+fn events_list_json_is_machine_readable() {
     let home = tempfile::tempdir().unwrap();
-    unsafe {
-        std::env::set_var("HOME", home.path());
+    seed_events(home.path(), "run-one");
+    let output = qontain_bin()
+        .env("HOME", home.path())
+        .args(["events", "--list", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let runs: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(runs, serde_json::json!([{"run_id": "run-one"}]));
+}
+
+#[test]
+fn events_kind_must_be_a_known_kind() {
+    let home = tempfile::tempdir().unwrap();
+    seed_events(home.path(), "run-k2");
+    let output = qontain_bin()
+        .env("HOME", home.path())
+        .args(["events", "run-k2", "--kind", "egres"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("egress_denied"),
+        "lists the valid kinds: {stderr}"
+    );
+}
+
+#[test]
+fn events_escape_terminal_control_characters() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".qontain").join("events");
+    std::fs::create_dir_all(&dir).unwrap();
+    // An agent controls its name in some paths, the hosts it asks for and
+    // the tool names it sends: all are printed.
+    std::fs::write(
+        dir.join("run-esc.jsonl"),
+        concat!(
+            r#"{"seq":0,"ts_ms":1,"kind":"egress_denied","agent":"evil\u001b]0;pwned\u0007","detail":{"host":"x\u001b[2J.com","reason":"r\rfake"}}"#,
+            "\n",
+            r#"{"seq":1,"ts_ms":2,"kind":"tool_call\u001b[31m","agent":"a","detail":{"tool":"t\u202egnp.exe","outcome":"ok"}}"#,
+        ),
+    )
+    .unwrap();
+    let output = qontain_bin()
+        .env("HOME", home.path())
+        .args(["events", "run-esc"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    for raw in ['\x1b', '\x07', '\r', '\u{202e}'] {
+        assert!(!stdout.contains(raw), "{raw:?} printed raw: {stdout:?}");
     }
-
-    let log = qontain::state::events::EventLog::create("run-home").unwrap();
-    log.append("egress", "a", serde_json::json!({"host": "x"}));
-
-    let runs = qontain::state::events::EventLog::list_runs().unwrap();
-    assert!(runs.contains(&"run-home".to_string()));
-
-    let events = qontain::state::events::EventLog::read("run-home").unwrap();
-    assert_eq!(events.len(), 1);
+    assert!(stdout.contains("x\\u{1b}[2J.com"), "{stdout}");
+    assert!(stdout.contains("evil\\u{1b}]0;pwned\\u{7}"), "{stdout}");
 }
 
 #[test]
@@ -399,9 +442,9 @@ agents:
 }
 
 #[test]
-fn top_without_compose_file_uses_state_store() {
+fn top_with_an_explicit_missing_compose_file_errors() {
     let home = tempfile::tempdir().unwrap();
-    let dir = tempfile::tempdir().unwrap(); // no compose file here
+    let dir = tempfile::tempdir().unwrap();
 
     let output = qontain_bin()
         .env("HOME", home.path())
@@ -409,10 +452,123 @@ fn top_without_compose_file_uses_state_store() {
         .current_dir(dir.path())
         .output()
         .unwrap();
+    assert!(!output.status.success());
 
-    let stdout = String::from_utf8(output.stdout).unwrap();
+    let output = qontain_bin()
+        .env("HOME", home.path())
+        .arg("top")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
     assert!(output.status.success());
-    assert!(stdout.contains("(no agents)"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("(no agents)"));
+}
+
+#[test]
+fn compose_up_detach_reports_a_supervisor_that_fails_to_start() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    // A local image whose embedded spec is not a spec: the supervisor
+    // fails building the agent, after this process has handed off.
+    let store =
+        qontain_oci::AgentImageStore::new(&home.path().join(".qontain/agent-images")).unwrap();
+    store.build("broken:1", b"{}", dir.path()).unwrap();
+    std::fs::write(
+        dir.path().join("compose.yaml"),
+        "agents:\n  solo:\n    image: broken:1\n",
+    )
+    .unwrap();
+
+    let output = qontain_bin()
+        .env("HOME", home.path())
+        .env("QONTAIN_MOCK_RUNTIME", "1")
+        .env("QONTAIN_FORCE_SUPERVISOR", "1")
+        .args(["compose", "up", "-d", "--file", "compose.yaml"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stdout}");
+    assert!(!stdout.contains("All agents started"), "{stdout}");
+    assert!(
+        stderr.contains("supervisor exited during startup"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("invalid agent spec"),
+        "log tail relayed: {stderr}"
+    );
+}
+
+#[test]
+fn compose_replay_detach_checks_the_run_before_spawning() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("compose.yaml"),
+        "agents:\n  a:\n    image: a:latest\n",
+    )
+    .unwrap();
+    for run_id in ["run-missing", "../../etc/passwd"] {
+        let output = qontain_bin()
+            .env("HOME", home.path())
+            .env("QONTAIN_MOCK_RUNTIME", "1")
+            .env("QONTAIN_FORCE_SUPERVISOR", "1")
+            .args(["compose", "replay", run_id, "-d", "--file", "compose.yaml"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!stdout.contains("Supervisor started"), "{run_id}: {stdout}");
+    }
+    assert!(
+        !home.path().join(".qontain/logs").exists() || {
+            std::fs::read_dir(home.path().join(".qontain/logs"))
+                .unwrap()
+                .next()
+                .is_none()
+        }
+    );
+}
+
+#[test]
+fn supervisor_logs_of_same_named_compose_files_do_not_collide() {
+    let home = tempfile::tempdir().unwrap();
+    let mut logs = Vec::new();
+    for _ in 0..2 {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("qontain-compose.yaml"),
+            "agents:\n  solo:\n    image: solo:latest\n",
+        )
+        .unwrap();
+        let output = qontain_bin()
+            .env("HOME", home.path())
+            .env("QONTAIN_MOCK_RUNTIME", "1")
+            .env("QONTAIN_FORCE_SUPERVISOR", "1")
+            .args(["compose", "up", "-d"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(output.status.success(), "{stdout}");
+        let log = stdout
+            .split("log ")
+            .nth(1)
+            .and_then(|rest| rest.split(')').next())
+            .unwrap()
+            .to_string();
+        logs.push(log);
+    }
+    assert_ne!(logs[0], logs[1]);
+    assert!(
+        logs[0].contains("supervisor-qontain-compose-"),
+        "{}",
+        logs[0]
+    );
 }
 
 #[test]

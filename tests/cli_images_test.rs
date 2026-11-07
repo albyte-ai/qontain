@@ -46,12 +46,21 @@ fn build_lists_the_image_and_push_pull_report_registry_errors() {
         "{text}"
     );
 
-    // Nothing listens on port 1, so both fail before any registry call succeeds.
+    // Nothing listens on port 1: both get as far as contacting that
+    // registry, and say so.
     let (ok, text) =
         run(qontain(home.path()).args(["push", "imaged:2.0", "localhost:1/team/imaged:2.0"]));
     assert!(!ok, "{text}");
+    assert!(
+        text.contains("localhost:1"),
+        "push names the registry: {text}"
+    );
     let (ok, text) = run(qontain(home.path()).args(["pull", "localhost:1/team/imaged:2.0"]));
     assert!(!ok, "{text}");
+    assert!(
+        text.contains("localhost:1"),
+        "pull names the registry: {text}"
+    );
 
     let (ok, text) = run(qontain(home.path()).args(["push", "never-built:1"]));
     assert!(!ok);
