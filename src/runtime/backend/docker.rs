@@ -8,9 +8,9 @@
 pub(crate) mod host_firewall;
 
 use crate::runtime::port_forward::PortForwarder;
-use crate::runtime::ports::{self, PortMapping};
 use crate::runtime::{AbortOnDrop, StartConfig, agent_env};
 use crate::spec::AgentSpec;
+use crate::spec::agent::PortMapping;
 use crate::state::AgentState;
 use anyhow::Result;
 use async_trait::async_trait;
@@ -193,14 +193,14 @@ async fn start_guarded(
         .volumes
         .iter()
         .map(|v| {
-            let (host_path, container_path, read_only) = crate::spec::agent::parse_volume(v);
-            qontain_docker::VolumeMount {
-                host_path,
-                container_path,
-                read_only,
-            }
+            let mount = crate::spec::agent::VolumeMount::parse(v)?;
+            Ok(qontain_docker::VolumeMount {
+                host_path: mount.host,
+                container_path: mount.container,
+                read_only: mount.read_only,
+            })
         })
-        .collect();
+        .collect::<Result<_>>()?;
 
     let network_mode = match egress {
         Egress::Unbrokered => config.network.clone(),
@@ -305,8 +305,11 @@ async fn start_guarded(
     guard.parts.container = Some(container.id.clone());
     let info = docker.inspect_container(&container.id).await?;
     if egress == Egress::Lockdown && !ports.is_empty() {
-        let forwarder =
-            PortForwarder::start(info.ip_address.parse()?, &ports::pairs(ports)).await?;
+        let forwarder = PortForwarder::start(
+            info.ip_address.parse()?,
+            &ports.iter().map(PortMapping::pair).collect::<Vec<_>>(),
+        )
+        .await?;
         guard.parts.ports = Some(Box::new(forwarder));
     }
 

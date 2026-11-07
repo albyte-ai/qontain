@@ -35,19 +35,27 @@ pub async fn wait_for_port(
     }
 }
 
-pub async fn wait_for_healthy(endpoint: &str, timeout_secs: u64, interval_secs: u64) -> Result<()> {
+/// Poll `endpoint` every `interval_secs` until it answers 2xx, giving up
+/// after `start_period_secs`. Each request may take `request_timeout_secs`
+/// (the healthcheck's `timeout_secs`).
+pub async fn wait_for_healthy(
+    endpoint: &str,
+    start_period_secs: u64,
+    interval_secs: u64,
+    request_timeout_secs: u64,
+) -> Result<()> {
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(interval_secs))
+        .timeout(Duration::from_secs(request_timeout_secs))
         .build()
         .map_err(|e| anyhow::anyhow!("Failed to create HTTP client: {}", e))?;
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(start_period_secs);
 
     loop {
         if tokio::time::Instant::now() > deadline {
             anyhow::bail!(
                 "Health check timed out after {}s waiting for {}",
-                timeout_secs,
+                start_period_secs,
                 endpoint
             );
         }
@@ -87,7 +95,13 @@ pub async fn wait_ready(
     if let Some(hc) = &service.healthcheck {
         println!("  Waiting for {name} to become healthy ...");
         let endpoint = health_url(&hc.endpoint, first_host_port(service)?)?;
-        wait_for_healthy(&endpoint, hc.start_period_secs, hc.interval_secs).await?;
+        wait_for_healthy(
+            &endpoint,
+            hc.start_period_secs,
+            hc.interval_secs,
+            hc.timeout_secs,
+        )
+        .await?;
     } else if depended_upon.contains(name)
         && let Some(port) = first_host_port(service)?
     {
@@ -105,7 +119,12 @@ pub async fn wait_ready(
 
 /// First declared host port of a service, if any.
 pub fn first_host_port(service: &AgentService) -> Result<Option<u16>> {
-    crate::runtime::ports::first_host_port(&service.ports)
+    Ok(service
+        .ports
+        .first()
+        .map(|p| crate::spec::agent::PortMapping::parse(p))
+        .transpose()?
+        .map(|p| p.host))
 }
 
 /// A healthcheck endpoint may be a full URL or a path on the agent's first

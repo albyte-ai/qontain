@@ -3,11 +3,10 @@
 
 use crate::runtime::paths::RuntimePaths;
 use crate::runtime::port_forward::PortForwarder;
-use crate::runtime::ports::{self, PortMapping};
 use crate::runtime::sandbox_registry::{Sandbox, release};
 use crate::runtime::{StartConfig, agent_env};
 use crate::spec::AgentSpec;
-use crate::spec::agent::VolumeMount;
+use crate::spec::agent::{PortMapping, VolumeMount};
 use crate::state::AgentState;
 use anyhow::Result;
 
@@ -27,9 +26,6 @@ pub(crate) async fn start(
     let (memory_mb, cpus) = match crate::runtime::isolation::IsolationBackend::from_spec(spec)? {
         crate::runtime::isolation::IsolationBackend::MicroVM(vm) => (vm.memory_mb, vm.vcpus as f32),
         crate::runtime::isolation::IsolationBackend::Container(c) => (c.memory_mb, c.cpus),
-        crate::runtime::isolation::IsolationBackend::Wasm => {
-            anyhow::bail!("the native sandbox cannot run wasm agents")
-        }
     };
 
     let image_store = qontain_oci::ImageStore::new(&paths.images())?;
@@ -51,7 +47,7 @@ pub(crate) async fn start(
         .map(|v| VolumeMount::parse(v))
         .collect::<Result<Vec<_>>>()?;
     let root_path = rootfs.to_string_lossy().into_owned();
-    let pairs = ports::pairs(ports);
+    let pairs: Vec<(u16, u16)> = ports.iter().map(PortMapping::pair).collect();
     let vmm = vmm_launch(use_vm, &root_path, spec, memory_mb, &env, &pairs)?;
     let cgroup_memory_mb = if vmm.is_some() {
         memory_mb + super::VMM_MEMORY_OVERHEAD_MB

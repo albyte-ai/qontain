@@ -1,7 +1,6 @@
 //! Compose resolving an image built with `qontain build`. Its own test
 //! binary, because it points HOME at a temporary image store.
 
-use qontain::runtime::orchestrator::Orchestrator;
 use qontain::spec::ComposeSpec;
 use qontain::spec::agent::IsolationType;
 
@@ -41,7 +40,9 @@ fn compose_starts_from_a_local_agent_image_and_applies_its_own_fields() {
     )
     .unwrap();
 
-    let spec = Orchestrator::build_agent_spec("from-image", &compose.agents["from-image"]).unwrap();
+    let spec = compose.agents["from-image"]
+        .to_agent_spec("from-image")
+        .unwrap();
     assert_eq!(spec.name, "from-image");
     assert_eq!(spec.runtime.isolation, IsolationType::MicroVM);
     assert_eq!(spec.entrypoint, "/app/agent.py");
@@ -54,13 +55,15 @@ fn compose_starts_from_a_local_agent_image_and_applies_its_own_fields() {
     assert_eq!(spec.permissions.network.outbound, vec!["api.anthropic.com"]);
     assert_eq!(spec.budget.unwrap().max_tool_calls, Some(1));
 
-    let spec = Orchestrator::build_agent_spec("overridden", &compose.agents["overridden"]).unwrap();
+    let spec = compose.agents["overridden"]
+        .to_agent_spec("overridden")
+        .unwrap();
     assert_eq!(spec.runtime.isolation, IsolationType::Container);
     assert_eq!(spec.broker_tools(), vec!["calc"]);
     assert_eq!(spec.permissions.network.outbound, vec!["api.openai.com"]);
     assert_eq!(spec.budget.unwrap().max_tool_calls, Some(5));
 
-    let spec = Orchestrator::build_agent_spec("plain", &compose.agents["plain"]).unwrap();
+    let spec = compose.agents["plain"].to_agent_spec("plain").unwrap();
     assert_eq!(spec.runtime.base, "python:3.12-slim");
     assert_eq!(spec.runtime.isolation, IsolationType::Container);
     assert!(spec.volumes.is_empty());

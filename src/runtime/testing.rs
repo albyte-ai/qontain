@@ -12,12 +12,6 @@ use anyhow::Result;
 use async_trait::async_trait;
 use std::sync::Mutex;
 
-/// Whether `QONTAIN_MOCK_RUNTIME=1` asks for a runtime that starts nothing.
-/// The one place that reads it.
-pub fn mock_mode() -> bool {
-    std::env::var("QONTAIN_MOCK_RUNTIME").is_ok_and(|v| v == "1")
-}
-
 /// Canned answers for the CLI's display paths.
 pub struct MockRuntime {
     pub agents: Vec<AgentInstance>,

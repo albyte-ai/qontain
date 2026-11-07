@@ -3,9 +3,7 @@ use crate::runtime::broker_session::{self, BrokerSession};
 use crate::runtime::budget_monitor::{self, BudgetMonitor, MonitoredAgent};
 use crate::runtime::signals::StopSignals;
 use crate::runtime::{ContainerRuntime, Runtime, RuntimeControl, StartConfig, healthcheck};
-use crate::spec::agent::{IsolationType, ResourceLimits, RuntimeConfig};
-use crate::spec::compose::AgentService;
-use crate::spec::{AgentSpec, ComposeSpec};
+use crate::spec::ComposeSpec;
 use crate::state::usage::UsageStore;
 use anyhow::Result;
 use std::collections::HashSet;
@@ -56,7 +54,7 @@ impl Orchestrator {
     pub async fn new() -> Result<Self> {
         Ok(Self {
             runtime: Arc::new(ContainerRuntime::new().await?),
-            offline: crate::runtime::testing::mock_mode(),
+            offline: crate::mode::mock_runtime(),
         })
     }
 
@@ -66,79 +64,6 @@ impl Orchestrator {
             runtime,
             offline: true,
         }
-    }
-
-    /// Build the AgentSpec for a compose service. An `image:` naming a
-    /// locally stored agent image (built with `qontain build` or pulled)
-    /// starts from that image's spec, with the compose fields applied on
-    /// top; anything else is a plain OCI image run with the compose fields.
-    pub fn build_agent_spec(name: &str, service: &AgentService) -> Result<AgentSpec> {
-        let is_local = |image: &str| {
-            crate::runtime::image::agent_image_store()
-                .and_then(|store| store.resolve(image))
-                .is_ok_and(|found| found.is_some())
-        };
-        let mut spec = match service.image.as_deref() {
-            Some(image) if is_local(image) => AgentSpec::from_image(image)?,
-            _ => return Ok(Self::oci_agent_spec(name, service)),
-        };
-        spec.name = name.to_string();
-        if let Some(isolation) = &service.isolation {
-            spec.runtime.isolation = isolation.clone();
-        }
-        if let Some(entrypoint) = &service.entrypoint {
-            spec.entrypoint = entrypoint.clone();
-        }
-        spec.volumes.extend(service.volumes.iter().cloned());
-        if !service.tools.is_empty() {
-            spec.tools = service.tools.clone();
-            spec.permissions.tools_allowed.clear();
-        }
-        if !service.outbound.is_empty() {
-            spec.permissions.network.outbound = service.outbound.clone();
-        }
-        if service.budget.is_some() {
-            spec.budget = service.budget.clone();
-        }
-        if service.healthcheck.is_some() {
-            spec.healthcheck = service.healthcheck.clone();
-        }
-        Ok(spec)
-    }
-
-    fn oci_agent_spec(name: &str, service: &AgentService) -> AgentSpec {
-        let image = service
-            .image
-            .clone()
-            .or_else(|| service.build.clone())
-            .unwrap_or_else(|| "scratch".to_string());
-
-        let mut spec = AgentSpec {
-            name: name.to_string(),
-            version: "1.0".to_string(),
-            description: String::new(),
-            runtime: RuntimeConfig {
-                base: image,
-                isolation: service
-                    .isolation
-                    .clone()
-                    .unwrap_or(IsolationType::Container),
-                resources: ResourceLimits::default(),
-            },
-            model: "none".to_string(),
-            tools: service.tools.clone(),
-            ports: Vec::new(),
-            permissions: Default::default(),
-            budget: service.budget.clone(),
-            env: Default::default(),
-            volumes: service.volumes.clone(),
-            // Empty entrypoint = defer to the image's own CMD/ENTRYPOINT.
-            entrypoint: service.entrypoint.clone().unwrap_or_default(),
-            workdir: None,
-            healthcheck: service.healthcheck.clone(),
-        };
-        spec.permissions.network.outbound = service.outbound.clone();
-        spec
     }
 
     pub async fn up(&self, compose: &ComposeSpec, detach: bool) -> Result<()> {
@@ -313,7 +238,7 @@ impl Orchestrator {
             let service = &compose.agents[agent_name];
             println!("  Starting {agent_name} ...");
 
-            let spec = Self::build_agent_spec(agent_name, service)?;
+            let spec = service.to_agent_spec(agent_name)?;
             let config = StartConfig {
                 name: agent_name.clone(),
                 ports: service.ports.clone(),
@@ -322,7 +247,7 @@ impl Orchestrator {
                     .iter()
                     .map(|(k, v)| format!("{k}={v}"))
                     .collect(),
-                network: service.networks.first().cloned(),
+                network: None,
                 broker: session.as_ref().map(BrokerSession::handle),
             };
 
@@ -436,7 +361,7 @@ impl Orchestrator {
         let running = self.runtime.list_agents(false).await?;
 
         for (name, service) in &compose.agents {
-            let image = service.image.as_deref().unwrap_or("(local build)");
+            let image = service.image.as_deref().unwrap_or_default();
             let ports = service.ports.join(", ");
             let status = if running.iter().any(|a| a.name == *name) {
                 "running"

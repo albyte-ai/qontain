@@ -60,7 +60,7 @@ async fn wait_for_healthy_succeeds_on_200() {
     });
 
     let endpoint = format!("http://127.0.0.1:{port}/health");
-    let result = wait_for_healthy(&endpoint, 5, 1).await;
+    let result = wait_for_healthy(&endpoint, 5, 1, 1).await;
     assert!(result.is_ok());
     server.abort();
 }
@@ -72,7 +72,7 @@ async fn wait_for_healthy_times_out_on_unreachable_endpoint() {
     drop(listener);
 
     let endpoint = format!("http://127.0.0.1:{port}/health");
-    let result = wait_for_healthy(&endpoint, 1, 1).await;
+    let result = wait_for_healthy(&endpoint, 1, 1, 1).await;
     assert!(result.is_err());
     assert!(result.unwrap_err().to_string().contains("timed out"));
 }
@@ -106,8 +106,32 @@ async fn wait_for_healthy_retries_past_500_responses() {
     });
 
     let endpoint = format!("http://127.0.0.1:{port}/health");
-    let result = wait_for_healthy(&endpoint, 10, 1).await;
+    let result = wait_for_healthy(&endpoint, 10, 1, 1).await;
     assert!(result.is_ok());
     assert!(hits.load(Ordering::SeqCst) >= 3);
+    server.abort();
+}
+
+/// A slow endpoint is healthy as long as it answers within `timeout_secs`,
+/// however short the polling interval.
+#[tokio::test]
+async fn each_health_request_gets_the_healthcheck_timeout() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let app = axum::Router::new().route(
+            "/health",
+            axum::routing::get(|| async {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                "ok"
+            }),
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+    let endpoint = format!("http://127.0.0.1:{port}/health");
+
+    assert!(wait_for_healthy(&endpoint, 4, 1, 3).await.is_ok());
+    let err = wait_for_healthy(&endpoint, 3, 1, 1).await.unwrap_err();
+    assert!(err.to_string().contains("timed out"), "{err}");
     server.abort();
 }

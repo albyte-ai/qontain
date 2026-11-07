@@ -4,7 +4,7 @@
 //! build, not just where libkrun links.
 #![cfg_attr(not(krun_any), allow(dead_code))]
 
-use crate::runtime::ports::PortMapping;
+use crate::spec::agent::PortMapping;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
@@ -157,14 +157,8 @@ mod tests {
     fn two_host_ports_for_one_guest_port_get_their_own_sockets() {
         let run = Path::new("/r");
         let ports = [
-            PortMapping {
-                host: 8080,
-                container: 80,
-            },
-            PortMapping {
-                host: 8081,
-                container: 80,
-            },
+            PortMapping::parse("8080:80").unwrap(),
+            PortMapping::parse("8081:80").unwrap(),
         ];
         let plan = plan(run, false, &[], &ports, "a");
         let sockets: Vec<&PathBuf> = plan.forwards.iter().map(|(_, s)| s).collect();

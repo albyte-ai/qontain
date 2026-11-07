@@ -93,6 +93,7 @@ pub(crate) fn choose(
             downgraded: false,
         })
     };
+    isolation.validate()?;
     match isolation {
         IsolationType::Container if caps.docker => chosen(Backend::Docker),
         IsolationType::Container if caps.native => chosen(Backend::Native { vm: false }),
@@ -109,7 +110,7 @@ pub(crate) fn choose(
              refusing to run with weaker namespace isolation. Set {ALLOW_DOWNGRADE_ENV}=1 to \
              allow that"
         ),
-        IsolationType::Wasm => anyhow::bail!("isolation: wasm is not supported yet"),
+        IsolationType::Wasm => unreachable!("refused by IsolationType::validate"),
         _ => anyhow::bail!(
             "this build has no backend for isolation {isolation:?}: native and microVM need \
              Linux, and on macOS qontain runs agents with `--features docker`"

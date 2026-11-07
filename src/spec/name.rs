@@ -147,6 +147,9 @@ mod tests {
             "agent name",
             "agént",
             "a.b",
+            "..",
+            "/abs",
+            "a:b",
             &"a".repeat(64),
         ] {
             assert!(AgentName::parse(bad).is_err(), "{bad:?} accepted");

@@ -11,7 +11,7 @@ impl ImageBuilder {
     pub async fn build(&self, spec: &AgentSpec, tag: &str, _no_cache: bool) -> Result<String> {
         tracing::info!(tag, "Building agent image");
 
-        if crate::runtime::testing::mock_mode() {
+        if crate::mode::mock_runtime() {
             let image_id = uuid::Uuid::new_v4().to_string();
             tracing::info!("Mock build: tag={} id={}", tag, image_id);
             return Ok(image_id);

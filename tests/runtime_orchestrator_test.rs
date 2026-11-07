@@ -118,7 +118,7 @@ async fn the_mock_orchestrator_is_constructible() {
 }
 
 #[test]
-fn build_agent_spec_carries_service_config_through() {
+fn compose_agent_spec_carries_service_config_through() {
     isolated_home();
     let compose = ComposeSpec::parse(
         r#"
@@ -141,7 +141,7 @@ agents:
     .unwrap();
 
     let service = &compose.agents["worker"];
-    let spec = Orchestrator::build_agent_spec("worker", service).unwrap();
+    let spec = service.to_agent_spec("worker").unwrap();
 
     assert_eq!(spec.name, "worker");
     assert_eq!(spec.runtime.base, "worker:v2");
@@ -159,10 +159,10 @@ agents:
 }
 
 #[test]
-fn build_agent_spec_defaults_when_service_is_minimal() {
+fn compose_agent_spec_defaults_when_service_is_minimal() {
     isolated_home();
     let compose = ComposeSpec::parse("agents:\n  minimal:\n    image: minimal:latest\n").unwrap();
-    let spec = Orchestrator::build_agent_spec("minimal", &compose.agents["minimal"]).unwrap();
+    let spec = compose.agents["minimal"].to_agent_spec("minimal").unwrap();
     // Empty entrypoint defers to the image's own CMD/ENTRYPOINT
     assert_eq!(spec.entrypoint, "");
     assert!(spec.budget.is_none());
@@ -179,15 +179,17 @@ fn compose_build_never_reaches_the_orchestrator() {
 }
 
 #[test]
-fn build_agent_spec_honours_compose_isolation() {
+fn compose_agent_spec_honours_compose_isolation() {
     isolated_home();
     let compose = ComposeSpec::parse(
         "agents:\n  sandboxed:\n    image: alpine:3.22\n    isolation: microvm\n  plain:\n    image: alpine:3.22\n",
     )
     .unwrap();
-    let vm = Orchestrator::build_agent_spec("sandboxed", &compose.agents["sandboxed"]).unwrap();
+    let vm = compose.agents["sandboxed"]
+        .to_agent_spec("sandboxed")
+        .unwrap();
     assert_eq!(vm.runtime.isolation, IsolationType::MicroVM);
-    let plain = Orchestrator::build_agent_spec("plain", &compose.agents["plain"]).unwrap();
+    let plain = compose.agents["plain"].to_agent_spec("plain").unwrap();
     assert_eq!(plain.runtime.isolation, IsolationType::Container);
 }
 

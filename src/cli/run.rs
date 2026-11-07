@@ -5,7 +5,7 @@ use qontain::runtime::broker_session::{self, BrokerSession};
 use qontain::runtime::budget_monitor::MonitoredAgent;
 use qontain::runtime::orchestrator::Orchestrator;
 use qontain::runtime::signals::StopSignals;
-use qontain::spec::agent::{PortMapping, VolumeMount, validate_ports};
+use qontain::spec::agent::{PortMapping, VolumeMount, parse_port_args};
 use qontain::spec::{AgentName, AgentSpec, Budget};
 use std::ffi::OsString;
 
@@ -194,13 +194,10 @@ fn prepare(args: &RunArgs) -> anyhow::Result<Prepared> {
     let ports = if args.port.is_empty() {
         spec.port_args()
     } else {
-        let mappings = args
-            .port
+        parse_port_args(&args.port)?
             .iter()
-            .map(|p| PortMapping::parse(p))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        validate_ports(&mappings)?;
-        mappings.iter().map(PortMapping::to_arg).collect()
+            .map(PortMapping::to_arg)
+            .collect()
     };
     for env in &args.env {
         match env.split_once('=') {
