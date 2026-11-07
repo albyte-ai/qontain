@@ -213,45 +213,38 @@ impl Orchestrator {
                 network: service.networks.first().cloned(),
                 detach: true,
                 broker_port: broker.as_ref().map(|(_, port)| *port),
+                broker: broker
+                    .as_ref()
+                    .map(|(b, _)| crate::runtime::container::BrokerHandle(b.clone())),
             };
 
-            // A vsock-only microVM reaches the broker on its own Unix socket,
-            // which must exist before the agent's first request.
-            #[cfg(krun_any)]
-            if let Some((broker, _)) = &broker
-                && spec.runtime.isolation == IsolationType::MicroVM
-                && crate::runtime::microvm::uses_vsock_network()
-            {
-                let listener = broker
-                    .bind_unix(
-                        &crate::runtime::microvm::broker_socket(agent_name),
-                        crate::runtime::microvm::attribution_addr(agent_name),
-                    )
-                    .await?;
-                tokio::spawn(async move {
-                    if let Err(e) = listener.serve().await {
-                        tracing::error!(error = %e, "Egress broker unix listener exited");
-                    }
-                });
+            if let Some((broker, _)) = &broker {
+                Self::prepare_agent_broker(broker, agent_name, &spec).await?;
             }
 
-            let agent_id = self.runtime.start_agent(&spec, &config).await?;
+            let agent_id = match self.runtime.start_agent(&spec, &config).await {
+                Ok(id) => id,
+                Err(e) => {
+                    if let Some((broker, _)) = &broker {
+                        broker.registration_done();
+                    }
+                    return Err(e);
+                }
+            };
 
-            // Register the agent's egress policy, keyed by its container IP
-            // so the broker can attribute every request to this agent.
-            if let Some((broker, _)) = &broker
-                && let Ok(Some(agent_state)) = self.runtime.agent_state(&agent_id)
-                && let Some(ip) = agent_state.container_ip
-            {
-                broker
-                    .register(AgentPolicy {
+            if let Some((broker, _)) = &broker {
+                Self::register_agent_policy(
+                    broker,
+                    self.runtime.agent_state(&agent_id).ok().flatten(),
+                    AgentPolicy {
                         agent_name: agent_name.clone(),
-                        source_ips: vec![ip],
+                        source_ips: vec![],
                         allowed_hosts: service.outbound.clone(),
                         budget: service.budget.clone(),
                         tools_allowed: service.tools.clone(),
-                    })
-                    .await;
+                    },
+                )
+                .await;
             }
 
             // Readiness gate: dependents must not start until this agent is
@@ -275,12 +268,80 @@ impl Orchestrator {
         }
 
         if !budgets.is_empty() {
-            let monitor = BudgetMonitor::new(crate::state::StateStore::new()?)?;
-            tokio::spawn(async move { monitor.run(budgets).await });
+            Self::spawn_budget_monitor(budgets)?;
             println!("  Budget monitor running");
         }
 
         Ok(broker.map(|(_, port)| port))
+    }
+
+    /// A vsock-only microVM reaches the broker on its own Unix socket, which
+    /// must exist before the agent's first request.
+    ///
+    /// Also tells the broker a registration is coming, so the agent's first
+    /// requests wait for `register_agent_policy` instead of being refused.
+    pub async fn prepare_agent_broker(
+        _broker: &std::sync::Arc<EgressBroker>,
+        _agent_name: &str,
+        _spec: &AgentSpec,
+    ) -> Result<()> {
+        _broker.expect_registration();
+        #[cfg(krun_any)]
+        if _spec.runtime.isolation == IsolationType::MicroVM
+            && crate::runtime::microvm::uses_vsock_network()
+        {
+            let listener = _broker
+                .bind_unix(
+                    &crate::runtime::microvm::broker_socket(_agent_name),
+                    crate::runtime::microvm::attribution_addr(_agent_name),
+                )
+                .await?;
+            tokio::spawn(async move {
+                if let Err(e) = listener.serve().await {
+                    tracing::error!(error = %e, "Egress broker unix listener exited");
+                }
+            });
+        }
+        Ok(())
+    }
+
+    /// Register an agent's egress policy, keyed by its sandbox address so the
+    /// broker can attribute every request to it.
+    pub async fn register_agent_policy(
+        broker: &EgressBroker,
+        agent_state: Option<crate::state::AgentState>,
+        mut policy: AgentPolicy,
+    ) {
+        if let Some(ip) = agent_state.and_then(|s| s.container_ip) {
+            policy.source_ips = vec![ip];
+            broker.register(policy).await;
+        }
+        broker.registration_done();
+    }
+
+    /// The broker for a single `qontain run` agent: a flight recorder and
+    /// no wires.
+    pub async fn start_run_broker() -> Result<(std::sync::Arc<EgressBroker>, u16)> {
+        let compose = ComposeSpec {
+            version: "1".into(),
+            agents: Default::default(),
+            networks: Default::default(),
+            wires: Vec::new(),
+        };
+        Self::start_broker(&compose, None).await
+    }
+
+    /// Enforce budgets for the given agents in the background.
+    pub fn spawn_budget_monitor(
+        budgets: Vec<(String, String, crate::spec::Budget, u64)>,
+    ) -> Result<()> {
+        let monitor = BudgetMonitor::new(crate::state::StateStore::new()?)?;
+        tokio::spawn(async move { monitor.run(budgets).await });
+        Ok(())
+    }
+
+    pub fn now_secs() -> u64 {
+        now_secs()
     }
 
     /// Clear the recorded usage of each agent so a new run starts its

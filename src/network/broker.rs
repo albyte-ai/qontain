@@ -137,6 +137,8 @@ pub struct EgressBroker {
     /// Circuit breaker: when tripped, ALL protected requests are denied with
     /// 503. Set by the aggregate cost/error breaker or a manual kill switch.
     tripped: Arc<std::sync::atomic::AtomicBool>,
+    /// Agents being started whose policy is not registered yet.
+    pending: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Recorded egress responses from a prior run, keyed per-agent in original
@@ -190,9 +192,30 @@ struct BrokerState {
     auth_token: Option<Arc<String>>,
     metrics_auth: bool,
     tripped: Arc<std::sync::atomic::AtomicBool>,
+    pending: Arc<std::sync::atomic::AtomicUsize>,
 }
 
+/// How long a request from an unknown address waits for a pending agent's
+/// registration: the agent can call the broker before its start returns.
+const REGISTRATION_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl BrokerState {
+    /// The policy for a source address. While an agent is being started, an
+    /// unknown address may be that agent, so wait for its registration.
+    async fn policy_for(&self, source_ip: &str) -> Option<AgentPolicy> {
+        use std::sync::atomic::Ordering;
+        let deadline = tokio::time::Instant::now() + REGISTRATION_GRACE;
+        loop {
+            if let Some(policy) = self.policies.read().await.get(source_ip) {
+                return Some(policy.clone());
+            }
+            if self.pending.load(Ordering::SeqCst) == 0 || tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+
     /// Check the bearer token when auth is enabled. Uses a constant-time
     /// comparison so the token can't be recovered by timing. Returns Ok(())
     /// when auth is disabled or the token matches.
@@ -284,6 +307,7 @@ impl EgressBroker {
             auth_token: None,
             metrics_auth: false,
             tripped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -335,6 +359,28 @@ impl EgressBroker {
         let mut policies = self.policies.write().await;
         for ip in &policy.source_ips {
             policies.insert(ip.clone(), policy.clone());
+        }
+    }
+
+    /// Call before starting an agent whose policy is registered once its
+    /// address is known; requests from unknown addresses then wait for it.
+    /// Pair with `registration_done`, whether or not the start succeeds.
+    pub fn expect_registration(&self) {
+        self.pending
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn registration_done(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut current = self.pending.load(SeqCst);
+        while current > 0 {
+            match self
+                .pending
+                .compare_exchange(current, current - 1, SeqCst, SeqCst)
+            {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
         }
     }
 
@@ -393,6 +439,7 @@ impl EgressBroker {
             auth_token: self.auth_token.clone(),
             metrics_auth: self.metrics_auth,
             tripped: self.tripped.clone(),
+            pending: self.pending.clone(),
         };
 
         axum::Router::new()
@@ -596,10 +643,7 @@ async fn handle_egress(
     }
 
     // --- 1. Attribution: which agent is this? ---
-    let policy = {
-        let policies = state.policies.read().await;
-        policies.get(&source_ip).cloned()
-    };
+    let policy = state.policy_for(&source_ip).await;
     let Some(policy) = policy else {
         tracing::warn!(%req_id, %source_ip, %host, "Egress denied: unknown source");
         state.metrics.inc_egress_denied();
@@ -937,10 +981,7 @@ async fn handle_channel(
         return *resp;
     }
 
-    let policy = {
-        let policies = state.policies.read().await;
-        policies.get(&source_ip).cloned()
-    };
+    let policy = state.policy_for(&source_ip).await;
     let Some(policy) = policy else {
         return deny(
             StatusCode::FORBIDDEN,
@@ -1068,10 +1109,7 @@ async fn handle_tool(
         return *resp;
     }
 
-    let policy = {
-        let policies = state.policies.read().await;
-        policies.get(&source_ip).cloned()
-    };
+    let policy = state.policy_for(&source_ip).await;
     let Some(policy) = policy else {
         return deny(
             StatusCode::FORBIDDEN,

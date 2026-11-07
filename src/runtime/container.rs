@@ -14,6 +14,18 @@ pub struct StartConfig {
     /// traffic to the broker virtual IP is redirected here, and standard
     /// LLM SDK base-URL env vars are injected so SDKs route through it.
     pub broker_port: Option<u16>,
+    /// The broker itself, for backends that must open a listener where only
+    /// the agent can reach it (docker on Linux: the agent network's gateway).
+    pub broker: Option<BrokerHandle>,
+}
+
+#[derive(Clone)]
+pub struct BrokerHandle(pub std::sync::Arc<crate::network::broker::EgressBroker>);
+
+impl std::fmt::Debug for BrokerHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BrokerHandle")
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -183,6 +195,11 @@ pub struct ContainerRuntime {
     /// the agent is stopped.
     #[cfg(any(native_sandbox, krun_any))]
     sandboxes: std::sync::Mutex<std::collections::HashMap<String, Sandbox>>,
+    /// Published ports of docker agents on internal networks, which docker
+    /// itself cannot publish. Dropping one closes its listeners.
+    #[cfg(feature = "docker")]
+    docker_ports:
+        std::sync::Mutex<std::collections::HashMap<String, super::port_forward::PortForwarder>>,
 }
 
 /// A live native or microVM agent plus the loopback listeners that publish
@@ -320,6 +337,7 @@ impl Runtime for ContainerRuntime {
                         let _ = docker.stop(&agent.id, _timeout as i64).await;
                     }
                     let _ = docker.remove(&agent.id, true).await;
+                    self.docker_ports.lock().unwrap().remove(&agent.id);
                     // Tear down the per-agent isolation network (created in
                     // start_docker_agent as "qontain-<name>").
                     let _ = docker
@@ -528,7 +546,18 @@ impl Runtime for ContainerRuntime {
     }
 
     async fn attach(&self, container_id: &str) -> Result<()> {
-        println!("(attached - press Ctrl+C to detach)");
+        println!("(attached - press Ctrl+C to stop)");
+        // Native and microVM agents write to this terminal directly; a docker
+        // agent's output has to be fetched from the daemon.
+        #[cfg(feature = "docker")]
+        if let Some(docker) = &self.docker
+            && let Ok(Some(agent)) = self.state.get_agent(container_id)
+            && agent.pid == 0
+        {
+            let docker = docker.clone();
+            let id = container_id.to_string();
+            tokio::spawn(async move { docker.stream_logs(&id).await });
+        }
         let mut sigterm =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         let ctrl_c = tokio::signal::ctrl_c();
@@ -612,6 +641,7 @@ impl ContainerRuntime {
                 state,
                 #[cfg(any(native_sandbox, krun_any))]
                 sandboxes: Default::default(),
+                docker_ports: Default::default(),
             })
         }
 
@@ -658,11 +688,41 @@ impl ContainerRuntime {
             env.push(format!("{}={}", k, v));
         }
 
-        // Point standard LLM SDKs at the egress broker. Docker containers
-        // reach the host via host.docker.internal (mapped to host-gateway).
+        // On Linux a brokered agent gets an internal network: no route out,
+        // and the broker listens on the network's gateway, the one host
+        // address the agent can reach. Docker does not publish ports on
+        // internal networks, so qontain publishes them itself. Docker
+        // Desktop runs containers in a VM, so macOS keeps the default route.
+        let lockdown = cfg!(target_os = "linux") && config.broker_port.is_some();
+        let network_mode = if config.broker_port.is_some() {
+            Some(docker.create_agent_network(&config.name, lockdown).await?)
+        } else {
+            config.network.clone()
+        };
+        let mut broker_host = "host.docker.internal".to_string();
+        if lockdown
+            && let (Some(network), Some(port), Some(broker)) =
+                (&network_mode, config.broker_port, &config.broker)
+        {
+            let gateway = docker
+                .network_gateway(network)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("network {network} has no gateway"))?;
+            let ip: std::net::IpAddr = gateway.parse()?;
+            let (_, listener) = broker.0.bind(std::net::SocketAddr::new(ip, port)).await?;
+            tokio::spawn(async move {
+                if let Err(e) = listener.serve().await {
+                    tracing::error!(error = %e, "Egress broker listener exited");
+                }
+            });
+            broker_host = gateway;
+        }
+        let ports = if lockdown { Vec::new() } else { ports };
+
+        // Point standard LLM SDKs at the egress broker.
         let mut extra_hosts = Vec::new();
         if let Some(broker_port) = config.broker_port {
-            let base = format!("http://host.docker.internal:{}", broker_port);
+            let base = format!("http://{broker_host}:{broker_port}");
             env.push(format!(
                 "ANTHROPIC_BASE_URL={}/egress/api.anthropic.com",
                 base
@@ -670,7 +730,9 @@ impl ContainerRuntime {
             env.push(format!("OPENAI_BASE_URL={}/egress/api.openai.com/v1", base));
             env.push(format!("QONTAIN_EGRESS={}/egress", base));
             env.push(format!("QONTAIN_BROKER={}", base));
-            extra_hosts.push("host.docker.internal:host-gateway".to_string());
+            if !lockdown {
+                extra_hosts.push("host.docker.internal:host-gateway".to_string());
+            }
         }
 
         let isolation = super::isolation::IsolationBackend::from_spec(spec)?;
@@ -687,18 +749,6 @@ impl ContainerRuntime {
             vec![]
         } else {
             vec![spec.entrypoint.clone()]
-        };
-
-        // Isolate each agent on its own bridge network so agents cannot
-        // reach each other by container IP (the "only declared ports"
-        // guarantee). NOT internal: the agent still needs the host gateway
-        // to reach the egress broker; direct internet is instead cut off by
-        // the broker allowlist. When brokered egress is disabled (broker_port
-        // is None) we leave the default network so the agent still works.
-        let network_mode = if config.broker_port.is_some() {
-            Some(docker.create_agent_network(&config.name, false).await?)
-        } else {
-            config.network.clone()
         };
 
         let docker_config = qontain_docker::DockerContainerConfig {
@@ -720,6 +770,17 @@ impl ContainerRuntime {
         // container IP for broker policy registration, and so ps/inspect/
         // stop see docker agents uniformly with native ones.
         let info = docker.inspect_container(&container.id).await?;
+        if lockdown && !config.ports.is_empty() {
+            let forwarder = super::port_forward::PortForwarder::start(
+                info.ip_address.parse()?,
+                &parse_port_pairs(&config.ports)?,
+            )
+            .await?;
+            self.docker_ports
+                .lock()
+                .unwrap()
+                .insert(container.id.clone(), forwarder);
+        }
         self.state.register_agent(crate::state::AgentState {
             id: container.id.clone(),
             name: config.name.clone(),
@@ -934,8 +995,7 @@ impl ContainerRuntime {
             .map(|v| crate::spec::agent::parse_volume(v))
             .collect();
 
-        // Allowed outbound from permissions
-        let allowed_outbound = spec.permissions.network.outbound.clone();
+        let allowed_outbound = spec.permissions.network.direct.clone();
 
         let root_path = rootfs_path.to_string_lossy().to_string();
         #[cfg(krun_sandbox)]

@@ -1,7 +1,8 @@
 use clap::Args;
-use qontain::runtime::container::{Runtime, StartConfig};
-use qontain::spec::AgentSpec;
-use qontain::spec::agent::IsolationType;
+use qontain::network::broker::AgentPolicy;
+use qontain::runtime::container::{BrokerHandle, Runtime, StartConfig};
+use qontain::runtime::orchestrator::Orchestrator;
+use qontain::spec::{AgentSpec, Budget};
 
 #[derive(Args)]
 pub struct RunArgs {
@@ -53,7 +54,7 @@ pub async fn execute(args: RunArgs, runtime: &dyn Runtime) -> anyhow::Result<()>
         .clone()
         .unwrap_or_else(|| format!("{}-{}", spec.name, &uuid::Uuid::new_v4().to_string()[..8]));
 
-    if args.detach && needs_background_supervisor(&spec) {
+    if args.detach && needs_background_supervisor() {
         return spawn_background_run(&args, &instance_name);
     }
 
@@ -61,36 +62,105 @@ pub async fn execute(args: RunArgs, runtime: &dyn Runtime) -> anyhow::Result<()>
     println!("  Image: {}", args.image);
     println!("  Ports: {:?}", args.port);
 
+    let budget = effective_budget(&spec, &args);
+    let mock = std::env::var("QONTAIN_MOCK_RUNTIME").is_ok_and(|v| v == "1");
+    let broker = if mock {
+        None
+    } else {
+        // Budgets are per run, as in compose.
+        qontain::state::usage::UsageStore::new()?.reset(&instance_name)?;
+        let (broker, port) = Orchestrator::start_run_broker().await?;
+        Orchestrator::prepare_agent_broker(&broker, &instance_name, &spec).await?;
+        Some((broker, port))
+    };
+
     let config = StartConfig {
         name: instance_name.clone(),
         ports: args.port.clone(),
         env: args.env.clone(),
         network: args.network.clone(),
         detach: args.detach,
-        broker_port: None,
+        broker_port: broker.as_ref().map(|(_, port)| *port),
+        broker: broker.as_ref().map(|(b, _)| BrokerHandle(b.clone())),
     };
 
     let container_id = runtime.start_agent(&spec, &config).await?;
+
+    if let Some((broker, _)) = &broker {
+        let state = qontain::state::StateStore::new()?;
+        Orchestrator::register_agent_policy(
+            broker,
+            state.get_agent(&container_id)?,
+            AgentPolicy {
+                agent_name: instance_name.clone(),
+                source_ips: vec![],
+                allowed_hosts: spec.permissions.network.outbound.clone(),
+                budget: budget.clone(),
+                tools_allowed: allowed_tools(&spec),
+            },
+        )
+        .await;
+        if let Some(budget) = budget {
+            Orchestrator::spawn_budget_monitor(vec![(
+                container_id.clone(),
+                instance_name.clone(),
+                budget,
+                Orchestrator::now_secs(),
+            )])?;
+        }
+    }
 
     let short_id = &container_id[..container_id.len().min(12)];
     if config.detach {
         println!("Agent started in background: {}", short_id);
     } else {
         println!("Agent running: {}", short_id);
-        runtime.attach(&container_id).await?;
+        let attached = runtime.attach(&container_id).await;
+        // The broker lives in this process, so the agent stops with it.
+        let _ = runtime.stop_agent(&container_id, false, 3).await;
+        attached?;
     }
 
     Ok(())
 }
 
-/// Native and microVM sandboxes are torn down when the process holding them
-/// exits, so a detached agent needs a background qontain process to hold it.
-/// Docker-managed agents live in the docker daemon instead.
-fn needs_background_supervisor(spec: &AgentSpec) -> bool {
-    let mock = std::env::var("QONTAIN_MOCK_RUNTIME").is_ok_and(|v| v == "1");
-    let docker_managed =
-        cfg!(feature = "docker") && spec.runtime.isolation == IsolationType::Container;
-    !mock && !docker_managed
+/// The Qontainfile's budget, with --budget-tokens and --budget-cost
+/// overriding it.
+fn effective_budget(spec: &AgentSpec, args: &RunArgs) -> Option<Budget> {
+    let mut budget = spec.budget.clone();
+    if args.budget_tokens.is_some() || args.budget_cost.is_some() {
+        let b = budget.get_or_insert_with(|| Budget {
+            max_tokens: None,
+            max_cost_usd: None,
+            max_duration_secs: None,
+            max_tool_calls: None,
+            on_exceed: Default::default(),
+        });
+        if let Some(tokens) = args.budget_tokens {
+            b.max_tokens = Some(tokens);
+        }
+        if let Some(cost) = args.budget_cost {
+            b.max_cost_usd = Some(cost);
+        }
+    }
+    budget
+}
+
+fn allowed_tools(spec: &AgentSpec) -> Vec<String> {
+    let mut tools = spec.tools.clone();
+    for tool in &spec.permissions.tools_allowed {
+        if !tools.contains(tool) {
+            tools.push(tool.clone());
+        }
+    }
+    tools
+}
+
+/// A detached agent needs a background qontain process to hold its broker,
+/// and for native and microVM agents also the sandbox, which is torn down
+/// when the process holding it exits.
+fn needs_background_supervisor() -> bool {
+    !std::env::var("QONTAIN_MOCK_RUNTIME").is_ok_and(|v| v == "1")
 }
 
 fn foreground_args(args: &RunArgs, instance_name: &str) -> anyhow::Result<Vec<String>> {
@@ -186,19 +256,9 @@ mod tests {
     }
 
     #[test]
-    fn only_non_docker_live_agents_need_a_background_supervisor() {
-        let spec = |isolation: &str| {
-            AgentSpec::parse(&format!(
-                "name: a\nversion: \"1\"\nruntime:\n  base: alpine\n  isolation: {isolation}\nmodel: none\nentrypoint: a.sh\n"
-            ))
-            .unwrap()
-        };
+    fn every_live_detached_agent_needs_a_background_holder() {
         let mock = std::env::var("QONTAIN_MOCK_RUNTIME").is_ok_and(|v| v == "1");
-        assert_eq!(needs_background_supervisor(&spec("microvm")), !mock);
-        assert_eq!(
-            needs_background_supervisor(&spec("container")),
-            !mock && !cfg!(feature = "docker")
-        );
+        assert_eq!(needs_background_supervisor(), !mock);
     }
 
     #[test]
@@ -237,5 +297,39 @@ mod tests {
         let argv = foreground_args(&a, "w").unwrap();
         assert_eq!(argv[argv.len() - 2], "--file");
         assert!(std::path::Path::new(argv.last().unwrap()).is_absolute());
+    }
+
+    fn spec_with(yaml_tail: &str) -> AgentSpec {
+        AgentSpec::parse(&format!(
+            "name: a\nversion: \"1\"\nruntime:\n  base: alpine:3.22\nmodel: none\nentrypoint: run.sh\n{yaml_tail}"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn cli_budget_flags_override_the_qontainfile() {
+        let spec = spec_with("budget:\n  max_tokens: 5\n  max_tool_calls: 3\n");
+        let budget = effective_budget(&spec, &args()).unwrap();
+        assert_eq!(budget.max_tokens, Some(100));
+        assert_eq!(budget.max_cost_usd, Some(0.5));
+        assert_eq!(budget.max_tool_calls, Some(3));
+
+        let mut no_flags = args();
+        no_flags.budget_tokens = None;
+        no_flags.budget_cost = None;
+        assert!(effective_budget(&spec_with(""), &no_flags).is_none());
+        assert_eq!(
+            effective_budget(&spec_with(""), &args())
+                .unwrap()
+                .max_tokens,
+            Some(100)
+        );
+    }
+
+    #[test]
+    fn allowed_tools_merge_tools_and_tools_allowed() {
+        let spec =
+            spec_with("tools: [search, fetch]\npermissions:\n  tools_allowed: [fetch, calc]\n");
+        assert_eq!(allowed_tools(&spec), vec!["search", "fetch", "calc"]);
     }
 }

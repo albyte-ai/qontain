@@ -14,8 +14,8 @@ policy bypasses as vulnerabilities, including:
 
 Known limits are documented in the
 [security model](README.md#security-model) and are not vulnerabilities in
-themselves: the docker backend does not block direct egress, and on macOS
-the VMM process is not sandboxed.
+themselves: docker-backend agents can reach host services (and, on macOS,
+open direct connections), and on macOS the VMM process is not sandboxed.
 
 ## Reporting
 

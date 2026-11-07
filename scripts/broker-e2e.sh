@@ -142,12 +142,65 @@ else
   failures=$((failures + 1))
 fi
 
+# A single `qontain run` agent gets its own broker: the Qontainfile's
+# tool budget, egress allowlist and the flight recorder apply without compose.
+cat > "$work/solo.sh" <<'EOF'
+#!/bin/sh
+broker=${QONTAIN_BROKER:-http://169.254.169.253}
+status() { # url [post-data]
+  if [ -n "$2" ]; then out=$(wget -q -O- --post-data="$2" "$1" 2>&1); else out=$(wget -q -O- "$1" 2>&1); fi
+  code=$(echo "$out" | sed -n 's/.*HTTP\/1\.[01] \([0-9][0-9][0-9]\).*/\1/p' | head -1)
+  echo "${code:-200}"
+}
+echo "solo_tool1=$(status "$broker/tools/lookup" '{"q":"x"}')"
+echo "solo_tool2=$(status "$broker/tools/lookup" '{"q":"x"}')"
+echo "solo_denied=$(status "$broker/egress/example.com/index.html")"
+echo "solo_allowed=$(status "$broker/egress/api.anthropic.com/v1/messages" '{}')"
+echo "solo-done"
+EOF
+chmod 755 "$work/solo.sh"
+cat > "$work/solo.yaml" <<EOF
+name: solo
+version: "0.1"
+runtime:
+  base: alpine:3.22
+  isolation: microvm
+model: none
+volumes:
+  - $work:/probe
+tools: [lookup]
+permissions:
+  network:
+    outbound: [api.anthropic.com]
+budget:
+  max_tool_calls: 1
+entrypoint: /probe/solo.sh
+EOF
+timeout 120 "$qontain" run --file "$work/solo.yaml" --name solo solo > "$work/solo.out" 2>&1 || true
+for check in "solo_tool1=200" "solo_tool2=429" "solo_denied=403" "solo_allowed=401"; do
+  if grep -qx "$check" "$work/solo.out"; then
+    echo "ok   qontain run: $check"
+  else
+    echo "FAIL qontain run: expected $check, got: $(grep "^${check%%=*}=" "$work/solo.out" || echo none)"
+    failures=$((failures + 1))
+  fi
+done
+solo_run=$(sed -n 's/.*Flight recorder: \(run-[0-9a-f]*\).*/\1/p' "$work/solo.out" | head -1)
+if [ -n "$solo_run" ] && "$qontain" events "$solo_run" > "$work/solo-events.out" 2>&1 \
+  && grep -q example.com "$work/solo-events.out"; then
+  echo "ok   qontain run: flight recorder has the agent's events"
+else
+  echo "FAIL qontain run: no flight recorder events"
+  failures=$((failures + 1))
+fi
+
 leftovers=$(( $(ip -br link | grep -c '^qv' || true) + $(iptables -S | grep -c 10.200. || true) + $(iptables -t nat -S | grep -c 10.200. || true) ))
 if [ "$leftovers" -eq 0 ]; then echo "ok   no leftover veths or iptables rules"; else echo "FAIL $leftovers leftovers"; failures=$((failures + 1)); fi
 
 if [ "$failures" -ne 0 ]; then
   echo "--- compose output"; cat "$work/compose.out"
   echo "--- events"; cat "$work/events.out" 2>/dev/null || true
+  echo "--- qontain run"; cat "$work/solo.out" 2>/dev/null || true
   exit 1
 fi
 echo "all checks passed"

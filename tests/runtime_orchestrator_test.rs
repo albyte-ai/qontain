@@ -439,3 +439,66 @@ fn health_endpoint_paths_resolve_to_the_first_published_port() {
     );
     assert!(health_url("/health", None).is_err());
 }
+
+#[tokio::test]
+async fn agent_policies_register_by_sandbox_address_and_end_the_wait() {
+    use qontain::network::broker::{AgentPolicy, EgressBroker};
+    use qontain::state::AgentState;
+    let dir = tempfile::tempdir().unwrap();
+    let usage = qontain::state::usage::UsageStore::with_path(dir.path().join("u.json")).unwrap();
+    let broker = std::sync::Arc::new(EgressBroker::new_insecure_for_tests(usage));
+    let (addr, bound) = broker
+        .bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = bound.serve().await;
+    });
+    let policy = || AgentPolicy {
+        agent_name: "solo".into(),
+        source_ips: vec![],
+        allowed_hosts: vec!["api.anthropic.com".into()],
+        budget: None,
+        tools_allowed: vec![],
+    };
+    let state = |ip: Option<&str>| AgentState {
+        id: "id".into(),
+        name: "solo".into(),
+        image: "alpine".into(),
+        pid: 0,
+        ports: vec![],
+        started_at: String::new(),
+        isolation: "native".into(),
+        cgroup_path: None,
+        container_ip: ip.map(String::from),
+    };
+    let client = reqwest::Client::new();
+    let url = format!("http://{addr}/egress/example.com/x");
+
+    // No address known: nothing is registered, and the wait still ends.
+    broker.expect_registration();
+    Orchestrator::register_agent_policy(&broker, Some(state(None)), policy()).await;
+    let started = std::time::Instant::now();
+    let body = client
+        .post(&url)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(body.contains("unknown source"), "{body}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+
+    broker.expect_registration();
+    Orchestrator::register_agent_policy(&broker, Some(state(Some("127.0.0.1"))), policy()).await;
+    let body = client
+        .post(&url)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(body.contains("allowlist"), "{body}");
+}

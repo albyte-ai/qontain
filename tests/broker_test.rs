@@ -381,3 +381,56 @@ async fn egress_to_a_host_root_is_policy_checked_and_relayed() {
         "root request was not metered: {events}"
     );
 }
+
+#[tokio::test]
+async fn requests_during_registration_wait_for_the_agent_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let usage = UsageStore::with_path(dir.path().join("usage.json")).unwrap();
+    let broker = std::sync::Arc::new(EgressBroker::new_insecure_for_tests(usage));
+    let (addr, bound) = broker
+        .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = bound.serve().await;
+    });
+    let client = reqwest::Client::new();
+    let url = format!("http://{addr}/egress/evil.example.com/x");
+
+    // Nothing pending: an unknown source is refused at once.
+    let started = std::time::Instant::now();
+    let resp = client.post(&url).body("{}").send().await.unwrap();
+    assert_eq!(resp.status(), 403);
+    assert!(resp.text().await.unwrap().contains("unknown source"));
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+
+    // An agent is starting: its first request waits and is attributed.
+    broker.expect_registration();
+    let late = broker.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        late.register(AgentPolicy {
+            agent_name: "late".into(),
+            source_ips: vec!["127.0.0.1".into()],
+            allowed_hosts: vec![],
+            budget: None,
+            tools_allowed: vec![],
+        })
+        .await;
+        late.registration_done();
+    });
+    let resp = client.post(&url).body("{}").send().await.unwrap();
+    assert_eq!(resp.status(), 403);
+    assert!(resp.text().await.unwrap().contains("allowlist"));
+
+    // Done more often than expected never underflows.
+    broker.registration_done();
+    broker.registration_done();
+    let resp = client
+        .post(format!("http://{addr}/tools/x"))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(resp.status(), 200);
+}
