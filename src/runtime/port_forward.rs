@@ -83,6 +83,26 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    /// Publish `target` on a free host port. A port found free can be taken
+    /// (e.g. as another test's outgoing port) before it is bound again, so
+    /// try a few.
+    async fn publish(target: Target) -> (u16, PortForwarder) {
+        let mut last = None;
+        for _ in 0..20 {
+            let port = TcpListener::bind("127.0.0.1:0")
+                .await
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            match PortForwarder::start_targets(&[(port, target.clone())]).await {
+                Ok(forwarder) => return (port, forwarder),
+                Err(e) => last = Some(e),
+            }
+        }
+        panic!("no free port: {:?}", last);
+    }
+
     #[tokio::test]
     async fn relays_loopback_connections_to_the_agent_until_dropped() {
         let agent = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -99,17 +119,11 @@ mod tests {
                 });
             }
         });
-        let host_port = TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-
-        let forwarder =
-            PortForwarder::start(IpAddr::V4(Ipv4Addr::LOCALHOST), &[(host_port, agent_port)])
-                .await
-                .unwrap();
+        let (host_port, forwarder) = publish(Target::Tcp(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            agent_port,
+        )))
+        .await;
         let mut client = TcpStream::connect(("127.0.0.1", host_port)).await.unwrap();
         client.write_all(b"ping").await.unwrap();
         let mut reply = [0u8; 4];
@@ -134,15 +148,7 @@ mod tests {
             let (mut s, _) = agent.accept().await.unwrap();
             s.write_all(b"pong").await.unwrap();
         });
-        let host_port = TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let _forwarder = PortForwarder::start_targets(&[(host_port, Target::Unix(socket))])
-            .await
-            .unwrap();
+        let (host_port, _forwarder) = publish(Target::Unix(socket)).await;
         let mut client = TcpStream::connect(("127.0.0.1", host_port)).await.unwrap();
         let mut reply = [0u8; 4];
         client.read_exact(&mut reply).await.unwrap();
