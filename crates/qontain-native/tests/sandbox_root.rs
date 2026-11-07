@@ -200,10 +200,19 @@ fn a_read_only_root_rejects_writes() {
         rootfs: RootfsMode::ReadOnly,
         ..SandboxOptions::default()
     };
-    let script = "echo x > /scratch/probe 2> /out/err; echo $? > /out/code; echo ok > /tmp/t && echo tmp > /out/tmp";
+    let script = "(echo x > /scratch/probe) 2> /out/err; echo $? > /out/code; \
+                  (echo ok > /tmp/t) 2> /out/tmp_err; echo $? > /out/tmp_code; \
+                  echo tmp > /out/tmp";
     let mut sandbox =
         NativeContainer::start_with(&fixture.config("root-readonly", script), &options).unwrap();
-    assert_eq!(sandbox.wait().unwrap(), 0);
+    let status = sandbox.wait().unwrap();
+    assert_eq!(
+        fixture.read("tmp_code").trim(),
+        "0",
+        "/tmp must stay writable: {}",
+        fixture.read("tmp_err")
+    );
+    assert_eq!(status, 0);
     assert_ne!(fixture.read("code").trim(), "0");
     assert!(
         fixture.read("err").contains("Read-only"),
