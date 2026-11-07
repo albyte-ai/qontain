@@ -1,5 +1,12 @@
 use qontain::spec::ComposeSpec;
 
+fn rejected(yaml: &str) -> String {
+    match ComposeSpec::parse(yaml) {
+        Ok(_) => panic!("accepted:\n{yaml}"),
+        Err(e) => e.to_string(),
+    }
+}
+
 #[test]
 fn parse_valid_compose_spec() {
     let yaml = r#"
@@ -13,17 +20,187 @@ agents:
     image: coder:latest
     ports: ["8081:8080"]
     depends_on: [researcher]
-networks:
-  agent-net:
-    driver: bridge
-    internal: true
 "#;
     let spec = ComposeSpec::parse(yaml).unwrap();
     assert_eq!(spec.agents.len(), 2);
     assert!(spec.agents.contains_key("researcher"));
     assert!(spec.agents.contains_key("coder"));
-    assert_eq!(spec.networks.len(), 1);
-    assert!(spec.networks["agent-net"].internal);
+    assert!(spec.networks.is_empty());
+}
+
+#[test]
+fn example_compose_files_parse() {
+    let spec = ComposeSpec::from_file("examples/governance-demo/qontain-compose.yaml")
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(spec.wires.len(), 1);
+}
+
+#[test]
+fn unknown_fields_are_rejected_by_name() {
+    for (yaml, key) in [
+        (
+            "agents:\n  a:\n    image: a:1\n    budjet:\n      max_tokens: 1\n",
+            "budjet",
+        ),
+        (
+            "agents:\n  a:\n    image: a:1\nwire:\n  - from: a.x\n    to: a\n",
+            "wire",
+        ),
+        (
+            "agents:\n  a:\n    image: a:1\n    budget:\n      max_cost: 1\n",
+            "max_cost",
+        ),
+        (
+            "agents:\n  a:\n    image: a:1\nwires:\n  - from: a.x\n    to: a\n    shema: {}\n",
+            "shema",
+        ),
+        (
+            "agents:\n  a:\n    image: a:1\n    healthcheck:\n      endpoint: /h\n      timeout: 1\n",
+            "timeout",
+        ),
+    ] {
+        let err = rejected(yaml);
+        assert!(err.contains(key), "{key}: {err}");
+    }
+}
+
+#[test]
+fn agent_names_are_validated() {
+    for name in ["Researcher", "-rm", "\"../up\"", "a.b", "\"has space\""] {
+        let err = rejected(&format!("agents:\n  {name}:\n    image: a:1\n"));
+        assert!(err.contains("Invalid agent name"), "{name}: {err}");
+    }
+}
+
+#[test]
+fn unsupported_fields_are_rejected_not_ignored() {
+    let err = rejected("agents:\n  a:\n    build: ./a\n");
+    assert!(err.contains("qontain build"), "{err}");
+    let err = rejected("agents:\n  a:\n    image: a:1\n    build: ./a\n");
+    assert!(err.contains("build"), "{err}");
+    let err = rejected("agents:\n  a:\n    image: a:1\n    isolation: wasm\n");
+    assert!(err.contains("wasm is not supported"), "{err}");
+    let err = rejected("agents:\n  a:\n    image: a:1\n    replicas: 0\n");
+    assert!(err.contains("replicas=0"), "{err}");
+    let err = rejected("agents:\n  a:\n    image: a:1\n    entrypoint: \"\"\n");
+    assert!(err.contains("entrypoint"), "{err}");
+    let err = rejected("version: \"3\"\nagents:\n  a:\n    image: a:1\n");
+    assert!(err.contains("version"), "{err}");
+}
+
+#[test]
+fn ports_are_compared_numerically() {
+    let err = rejected(
+        "agents:\n  a:\n    image: a:1\n    ports: [\"080:80\"]\n  b:\n    image: b:1\n    ports: [\"80:81\"]\n",
+    );
+    assert!(err.contains("Duplicate host port '80'"), "{err}");
+    let err = rejected("agents:\n  a:\n    image: a:1\n    ports: [\"8080:80\", \"8081:080\"]\n");
+    assert!(err.contains("Duplicate container port"), "{err}");
+    for bad in ["0:80", "80:0", "65536:80"] {
+        let err = rejected(&format!(
+            "agents:\n  a:\n    image: a:1\n    ports: [\"{bad}\"]\n"
+        ));
+        assert!(err.contains("1-65535"), "{bad}: {err}");
+    }
+}
+
+#[test]
+fn service_budgets_healthchecks_and_volumes_are_validated() {
+    for (yaml, needle) in [
+        ("    budget:\n      max_cost_usd: .nan\n", "max_cost_usd"),
+        ("    budget:\n      max_tokens: 0\n", "max_tokens"),
+        (
+            "    healthcheck:\n      endpoint: /h\n      interval_secs: 0\n",
+            "interval_secs",
+        ),
+        ("    volumes: [\"./a:/a:RO\"]\n", "mode must be ro or rw"),
+        ("    volumes: [\"./a:a\"]\n", "must be absolute"),
+    ] {
+        let err = rejected(&format!("agents:\n  a:\n    image: a:1\n{yaml}"));
+        assert!(err.contains(needle), "{needle}: {err}");
+    }
+}
+
+#[test]
+fn a_wire_source_is_declared_once() {
+    let err = rejected(
+        "agents:\n  a:\n    image: a:1\n  b:\n    image: b:1\n  c:\n    image: c:1\nwires:\n  - from: a.out\n    to: b\n  - from: a.out\n    to: c\n",
+    );
+    assert!(err.contains("declared twice"), "{err}");
+}
+
+#[test]
+fn channel_names_are_validated() {
+    for from in ["a.Out", "a.o/ut", "a.o.ut", "a.\"o ut\""] {
+        let err = rejected(&format!(
+            "agents:\n  a:\n    image: a:1\nwires:\n  - from: {from}\n    to: a\n"
+        ));
+        assert!(err.contains("channel name"), "{from}: {err}");
+    }
+}
+
+#[test]
+fn wire_schemas_are_checked_at_load() {
+    for (schema, needle) in [
+        ("{type: strng}", "unknown type"),
+        (
+            "{oneOf: [{type: string}]}",
+            "unsupported schema keyword 'oneOf'",
+        ),
+        ("{$ref: \"#/x\"}", "unsupported schema keyword '$ref'"),
+        (
+            "{type: string, format: email}",
+            "unsupported schema keyword 'format'",
+        ),
+        ("{type: string, pattern: \"(\"}", "invalid pattern"),
+        ("{properties: {a: {type: [string, nope]}}}", "unknown type"),
+    ] {
+        let err = rejected(&format!(
+            "agents:\n  a:\n    image: a:1\nwires:\n  - from: a.out\n    to: a\n    schema: {schema}\n"
+        ));
+        assert!(err.contains(needle), "{schema}: {err}");
+    }
+}
+
+#[test]
+fn loaded_wire_schemas_enforce_closed_objects_and_false() {
+    let spec = ComposeSpec::parse(
+        "agents:\n  a:\n    image: a:1\nwires:\n  - from: a.out\n    to: a\n    schema:\n      type: object\n      additionalProperties: false\n      properties:\n        topic: {type: [string, \"null\"]}\n        secret: false\n",
+    )
+    .unwrap();
+    let schema = spec.wires[0].schema.as_ref().unwrap();
+    let check = |v: serde_json::Value| qontain::spec::schema::validate(schema, &v);
+    assert!(check(serde_json::json!({"topic": "x"})).is_empty());
+    assert!(check(serde_json::json!({"topic": null})).is_empty());
+    assert!(!check(serde_json::json!({"topic": 1})).is_empty());
+    assert!(!check(serde_json::json!({"extra": 1})).is_empty());
+    assert!(!check(serde_json::json!({"secret": "x"})).is_empty());
+}
+
+#[test]
+fn services_become_validated_agent_specs() {
+    let spec = ComposeSpec::parse(
+        "agents:\n  worker:\n    image: qontain-test-oci-only:1\n    ports: [\"18080:080\"]\n    volumes: [\"/data:/data:ro\"]\n    outbound: [api.anthropic.com]\n    budget:\n      max_tool_calls: 3\n",
+    )
+    .unwrap();
+    let agent = spec.agents["worker"].to_agent_spec("worker").unwrap();
+    assert_eq!(agent.name, "worker");
+    assert_eq!(agent.runtime.base, "qontain-test-oci-only:1");
+    assert_eq!(
+        agent.runtime.isolation,
+        qontain::spec::agent::IsolationType::Container
+    );
+    assert_eq!(agent.port_args(), ["18080:80"]);
+    assert_eq!(agent.volumes, ["/data:/data:ro"]);
+    assert_eq!(agent.permissions.network.outbound, ["api.anthropic.com"]);
+    assert_eq!(agent.budget.unwrap().max_tool_calls, Some(3));
+    assert!(agent.entrypoint.is_empty(), "defers to the image's command");
+
+    let err = spec.agents["worker"]
+        .to_agent_spec("../worker")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Invalid agent name"), "{err}");
 }
 
 #[test]
@@ -113,17 +290,9 @@ agents:
 }
 
 #[test]
-fn reject_agent_without_image_or_build() {
-    let yaml = r#"
-agents:
-  broken:
-    ports: ["8080:8080"]
-"#;
-    let err = ComposeSpec::parse(yaml).unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("must specify either 'image' or 'build'")
-    );
+fn reject_agent_without_image() {
+    let err = rejected("agents:\n  broken:\n    ports: [\"8080:8080\"]\n");
+    assert!(err.contains("must specify 'image'"), "{err}");
 }
 
 #[test]
@@ -139,19 +308,14 @@ agents: {}
 }
 
 #[test]
-fn reject_undefined_network_reference() {
-    let yaml = r#"
-agents:
-  a:
-    image: a:latest
-    networks: [nonexistent]
-networks: {}
-"#;
-    let err = ComposeSpec::parse(yaml).unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("network 'nonexistent' which is not defined")
-    );
+fn networks_are_rejected_until_implemented() {
+    let err = rejected("agents:\n  a:\n    image: a:latest\n    networks: [mine]\n");
+    assert!(err.contains("not supported yet"), "{err}");
+    let err =
+        rejected("agents:\n  a:\n    image: a:latest\nnetworks:\n  mine:\n    internal: true\n");
+    assert!(err.contains("not supported yet"), "{err}");
+    // An empty map says nothing and is accepted.
+    assert!(ComposeSpec::parse("agents:\n  a:\n    image: a:latest\nnetworks: {}\n").is_ok());
 }
 
 #[test]
@@ -167,19 +331,6 @@ agents:
 "#;
     let err = ComposeSpec::parse(yaml).unwrap_err();
     assert!(err.to_string().contains("Duplicate host port"));
-}
-
-#[test]
-fn accept_build_instead_of_image() {
-    let yaml = r#"
-agents:
-  local:
-    build: ./my-agent
-    ports: ["8080:8080"]
-"#;
-    let spec = ComposeSpec::parse(yaml).unwrap();
-    assert_eq!(spec.agents["local"].build, Some("./my-agent".to_string()));
-    assert_eq!(spec.agents["local"].image, None);
 }
 
 #[test]
@@ -207,22 +358,6 @@ agents:
     assert!(pos("a") < pos("c"));
     assert!(pos("b") < pos("d"));
     assert!(pos("c") < pos("d"));
-}
-
-#[test]
-fn network_defaults_to_bridge_driver() {
-    let yaml = r#"
-agents:
-  a:
-    image: a:latest
-    networks: [my-net]
-networks:
-  my-net:
-    internal: true
-"#;
-    let spec = ComposeSpec::parse(yaml).unwrap();
-    assert_eq!(spec.networks["my-net"].driver, "bridge");
-    assert!(spec.networks["my-net"].internal);
 }
 
 #[test]
