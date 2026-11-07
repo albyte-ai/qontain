@@ -31,6 +31,9 @@ pub const BROKER_VIRTUAL_IP: &str = "169.254.169.253";
 /// holds the broker address.
 const SUBNET_PREFIX: [u8; 2] = [10, 200];
 const SUBNET_PREFIX_LEN: u8 = 24;
+/// Destinations no agent traffic is forwarded to: every agent subnet, and
+/// link-local addresses (instance metadata at 169.254.169.254).
+const NEVER_FORWARDED: [&str; 2] = ["10.200.0.0/16", "169.254.0.0/16"];
 const HOST_OCTET: u8 = 1;
 const CONTAINER_OCTET: u8 = 2;
 
@@ -308,6 +311,13 @@ impl RuleSet {
         // then nothing. FORWARD's policy is DROP on Docker hosts, so the
         // replies need accepting explicitly.
         items.push(rule(Family::V4, "filter", &forward, false, established));
+        // Even a `direct` entry as broad as 0.0.0.0/0 must not reach other
+        // agents or link-local services such as cloud instance metadata;
+        // the jumps of whichever agent started last are evaluated first.
+        for blocked in NEVER_FORWARDED {
+            let args = strings(&["-d", blocked, "-j", "REJECT"]);
+            items.push(rule(Family::V4, "filter", &forward, false, args));
+        }
         for dest in fw.direct {
             let args = strings(&[
                 "-i",
@@ -891,6 +901,15 @@ mod tests {
         );
         let reject_fwd = index("iptables -t filter -A QONTAIN-FWD-0123456789a -j REJECT");
         assert!(broker < reject_in && allow < reject_fwd && reject_in < jump_in);
+        for blocked in ["10.200.0.0/16", "169.254.0.0/16"] {
+            let reject = index(&format!(
+                "iptables -t filter -A QONTAIN-FWD-0123456789a -d {blocked} -j REJECT"
+            ));
+            assert!(
+                reject < allow,
+                "{blocked} must be rejected before any direct allow"
+            );
+        }
         index(
             "iptables -t nat -I PREROUTING 1 -i qvh-0123456789a -s 10.200.7.0/24 -d 169.254.169.253/32 -p tcp -j DNAT --to-destination 10.200.0.1:4000",
         );

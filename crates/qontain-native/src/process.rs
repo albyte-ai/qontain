@@ -104,10 +104,11 @@ pub(crate) fn drop_all_capabilities() -> Result<(), i32> {
 /// report pipe so the parent sees end-of-file once the workload has exec'd.
 pub(crate) fn supervise(reporter: Reporter, spawn: impl FnOnce()) -> ! {
     // Block stop signals across fork so none arrives before the handler
-    // knows whom to forward it to. The child unblocks them before exec.
+    // knows whom to forward it to. The child inherits the block (a nested
+    // supervisor or the payload undoes it), so it is lifted explicitly
+    // below rather than by restoring whatever mask this process inherited.
     let blocked = stop_signal_set();
-    let mut previous: libc::sigset_t = unsafe { std::mem::zeroed() };
-    unsafe { libc::sigprocmask(libc::SIG_BLOCK, &blocked, &mut previous) };
+    unsafe { libc::sigprocmask(libc::SIG_BLOCK, &blocked, std::ptr::null_mut()) };
 
     let pid = unsafe { libc::fork() };
     if pid == 0 {
@@ -125,7 +126,7 @@ pub(crate) fn supervise(reporter: Reporter, spawn: impl FnOnce()) -> ! {
     for signal in STOP_SIGNALS {
         set_handler(signal, forward as *const () as libc::sighandler_t);
     }
-    unsafe { libc::sigprocmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut()) };
+    unsafe { libc::sigprocmask(libc::SIG_UNBLOCK, &blocked, std::ptr::null_mut()) };
 
     loop {
         let mut status = 0;
@@ -268,17 +269,32 @@ mod tests {
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "pid {pid} still exists");
     }
 
-    /// The supervisor forwards SIGTERM to its child, reaps orphans, and
-    /// exits with the child's status.
+    /// Two supervisors in a chain, as in the sandbox (shim, then init),
+    /// forward SIGTERM to the workload, reap orphans, and exit with the
+    /// workload's status.
     #[test]
-    fn supervisor_forwards_stop_signals_and_exits_with_the_child_status() {
+    fn supervisors_forward_stop_signals_and_exit_with_the_workload_status() {
         let ready = Pipe::new().unwrap();
         let report = Pipe::new().unwrap();
         let supervisor = unsafe { libc::fork() };
         if supervisor == 0 {
-            unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
             let ready_fd = ready.write.as_raw_fd();
-            supervise(Reporter::new(&report.write), move || {
+            let reporter = Reporter::new(&report.write);
+            // Every level dies with its parent, so a failure cannot leave
+            // processes holding the test harness's output pipe.
+            let die_with_parent = || unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
+            die_with_parent();
+            supervise(reporter, move || {
+                die_with_parent();
+                unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
+                supervise(reporter, move || {
+                    die_with_parent();
+                    workload(ready_fd)
+                })
+            });
+        }
+        fn workload(ready_fd: libc::c_int) {
+            {
                 reset_signals_for_exec();
                 // An orphan for the supervisor to reap.
                 if unsafe { libc::fork() } == 0 {
@@ -292,14 +308,25 @@ mod tests {
                 loop {
                     unsafe { libc::pause() };
                 }
-            });
+            }
         }
         drop(ready.write);
         drop(report.write);
         assert!(child::wait_for_byte(&ready.read, child::SETUP_TIMEOUT).unwrap());
         let mut process = Process::new(supervisor);
         process.signal(libc::SIGTERM).unwrap();
-        assert_eq!(process.wait().unwrap(), 42);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let code = loop {
+            if let Some(code) = process.try_wait().unwrap() {
+                break code;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "SIGTERM never reached the workload"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(code, 42);
         // The supervisor and the workload both closed the report pipe.
         assert!(
             child::collect_reports(&report.read, child::SETUP_TIMEOUT)

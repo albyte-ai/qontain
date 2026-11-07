@@ -8,7 +8,8 @@
 //! access to the guest root (overlay or read-only), its volumes, /dev/kvm and
 //! /dev/null. Reads stay unrestricted because the VMM loads its libraries
 //! from the host. Kernels without Landlock (before 5.13, or with it
-//! disabled) run the VMM without this layer; the parent logs that.
+//! disabled, or ABI 1 before 5.19, which cannot allow cross-directory renames)
+//! run the VMM without this layer; the parent logs that.
 
 use crate::child::{self, Fail, Stage};
 use anyhow::Result;
@@ -17,6 +18,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 const CREATE_RULESET_VERSION: u32 = 1 << 0;
+/// Oldest Landlock ABI used (Linux 5.19+).
+const MIN_ABI: u32 = 2;
 const RULE_PATH_BENEATH: libc::c_int = 1;
 
 const ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
@@ -86,7 +89,9 @@ pub(crate) struct WritePolicy {
 impl WritePolicy {
     /// None when the kernel has no Landlock.
     pub fn new(writable: &[PathBuf]) -> Result<Option<Self>> {
-        let Some(abi) = abi_version() else {
+        // ABI 1 cannot grant REFER, so every rename or link across
+        // directories fails with EXDEV: guest package installs would break.
+        let Some(abi) = abi_version().filter(|abi| *abi >= MIN_ABI) else {
             return Ok(None);
         };
         let paths = writable
@@ -164,17 +169,15 @@ mod tests {
 
     #[test]
     fn writes_outside_the_allowed_tree_are_denied() {
-        let Some(_) = abi_version() else {
-            eprintln!("SKIP: kernel has no Landlock");
-            return;
-        };
         let base = std::env::temp_dir().join(format!("qontain-landlock-{}", std::process::id()));
         let (allowed, denied) = (base.join("allowed"), base.join("denied"));
         std::fs::create_dir_all(&allowed).unwrap();
         std::fs::create_dir_all(&denied).unwrap();
-        let policy = WritePolicy::new(std::slice::from_ref(&allowed))
-            .unwrap()
-            .unwrap();
+        let Some(policy) = WritePolicy::new(std::slice::from_ref(&allowed)).unwrap() else {
+            let _ = std::fs::remove_dir_all(&base);
+            eprintln!("SKIP: kernel has no Landlock ABI {MIN_ABI}+");
+            return;
+        };
         let (ok_path, denied_path) = (
             CString::new(allowed.join("f").as_os_str().as_bytes()).unwrap(),
             CString::new(denied.join("f").as_os_str().as_bytes()).unwrap(),

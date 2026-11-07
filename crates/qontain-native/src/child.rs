@@ -216,6 +216,10 @@ impl Reporter {
         unsafe { libc::write(self.fd, (&record as *const Record).cast(), RECORD_SIZE) };
     }
 
+    pub fn fd(&self) -> RawFd {
+        self.fd
+    }
+
     /// Report a non-fatal condition the parent should log.
     pub fn warn(&self, fail: Fail) {
         self.send(fail, false);
@@ -353,6 +357,43 @@ pub(crate) fn read_byte(fd: RawFd) -> Result<(), i32> {
     }
 }
 
+/// Close every descriptor above stderr except `keep`. A forked sandbox
+/// process that never execs would otherwise hold the parent's sockets
+/// (listeners of other agents' port forwards) and other sandboxes' setup
+/// pipes for its whole life; close-on-exec does not help it.
+/// Async-signal-safe.
+pub(crate) fn close_fds_except<const N: usize>(mut keep: [RawFd; N]) {
+    keep.sort_unstable();
+    let mut low: u32 = 3;
+    for fd in keep {
+        let fd = fd as u32;
+        if fd >= low {
+            close_range(low, fd - 1);
+            low = fd + 1;
+        }
+    }
+    close_range(low, u32::MAX);
+}
+
+/// close_range(2), or a close() loop where the kernel lacks it (< 5.9).
+fn close_range(first: u32, last: u32) {
+    if first > last {
+        return;
+    }
+    if unsafe { libc::syscall(libc::SYS_close_range, first, last, 0u32) } == 0 {
+        return;
+    }
+    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+    let max = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
+        limit.rlim_cur.min(u64::from(u32::MAX)) as u32
+    } else {
+        1024
+    };
+    for fd in first..=last.min(max.saturating_sub(1)) {
+        unsafe { libc::close(fd as RawFd) };
+    }
+}
+
 /// `/proc/self/fd/<fd>` as a NUL-terminated string, built without
 /// allocating, for mounting onto a path that was resolved as an fd.
 pub(crate) struct FdPath {
@@ -468,6 +509,32 @@ mod tests {
         assert!(err.to_string().contains("timed out"), "{err}");
         drop(pipe.write);
         assert!(!wait_for_byte(&pipe.read, SETUP_TIMEOUT).unwrap());
+    }
+
+    #[test]
+    fn only_the_kept_descriptors_survive() {
+        let (a, b, c) = (
+            Pipe::new().unwrap(),
+            Pipe::new().unwrap(),
+            Pipe::new().unwrap(),
+        );
+        let (keep, gone) = (
+            a.write.as_raw_fd(),
+            [a.read.as_raw_fd(), b.read.as_raw_fd(), c.write.as_raw_fd()],
+        );
+        match unsafe { libc::fork() } {
+            0 => {
+                close_fds_except([keep, 1]);
+                let open = |fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0;
+                let ok = open(keep) && open(1) && open(2) && gone.iter().all(|&fd| !open(fd));
+                unsafe { libc::_exit(if ok { 0 } else { 1 }) }
+            }
+            pid => {
+                let mut status = 0;
+                unsafe { libc::waitpid(pid, &mut status, 0) };
+                assert_eq!(exit_code(status), 0, "wrong descriptors closed");
+            }
+        }
     }
 
     #[test]
