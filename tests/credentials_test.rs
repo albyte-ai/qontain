@@ -596,3 +596,51 @@ async fn a_reflected_secret_is_redacted_from_the_flight_recorder() {
     assert!(events.contains("<redacted>"), "{events}");
     assert!(!events.contains(secret), "{events}");
 }
+
+#[tokio::test]
+async fn a_rotated_key_file_is_used_without_restarting_the_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("key");
+    std::fs::write(&file, "sk-before-rotation-1\n").unwrap();
+    let (up, seen) = recording_server().await;
+    let host = format!("api.anthropic.com:{}", up.port());
+    let mut policy = agent_policy(
+        "agent",
+        &spec(
+            &[&host],
+            &format!(
+                "    credentials:\n      api.anthropic.com: {{header: x-api-key, from_file: {}}}\n",
+                file.display()
+            ),
+        ),
+        &[],
+    )
+    .unwrap();
+    policy.source_ips = vec!["127.0.0.1".into()];
+    let b = broker(vec![policy], &[("api.anthropic.com", up)], |b| b).await;
+    let send = || async {
+        let r = reqwest::Client::new()
+            .post(format!("http://{}/egress/{host}/v1/messages", b.addr))
+            .header("content-type", "application/json")
+            .body(r#"{"model":"claude-haiku-4-5","max_tokens":5}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+    };
+
+    send().await;
+    let rotated = dir.path().join("key.new");
+    std::fs::write(&rotated, "sk-after-rotation-2\n").unwrap();
+    std::fs::rename(&rotated, &file).unwrap();
+    tokio::time::sleep(
+        qontain::network::broker::CREDENTIAL_RELOAD_INTERVAL
+            + std::time::Duration::from_millis(100),
+    )
+    .await;
+    send().await;
+
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(header(&seen[0], "x-api-key"), ["sk-before-rotation-1"]);
+    assert_eq!(header(&seen[1], "x-api-key"), ["sk-after-rotation-2"]);
+}

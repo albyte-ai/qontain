@@ -101,9 +101,26 @@ first commit.
 - `QONTAIN_HOME` to name the state directory explicitly.
 - A tag-triggered release workflow publishing Linux binaries (native
   sandbox and docker variants, plus `qontain-guest`) with `SHA256SUMS`.
+- Broker-held credentials (`permissions.network.credentials`): the broker
+  drops the credentials an agent sends to a host and sets the operator's,
+  read from qontain's environment or a file. A `from_file` key is re-read
+  when its file changes, so it rotates without restarting the agent.
+  Brokered agents get placeholder `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`
+  values so SDKs start. Built and pulled images never carry credentials.
+- `permissions.network.unmetered` to allow a provider endpoint the broker
+  cannot meter under a budget, and `budget.max_concurrent_requests`
+  (default 16).
 
 ### Changed
 
+- **Breaking:** under a token or cost budget, provider endpoints the broker
+  cannot meter (batch APIs, file uploads) are refused with `403` unless
+  listed in `permissions.network.unmetered`, and each budgeted agent may
+  have at most 16 requests in flight.
+- **Breaking:** on Linux, vsock microVMs (`QONTAIN_MICROVM_NETWORK=vsock`)
+  run their VMM in the namespace sandbox with a minimal view, so they need
+  root. A volume whose host path is a file is refused for vsock microVMs
+  (and on macOS) before anything starts.
 - **Breaking:** spec files are parsed strictly: every Qontainfile, compose
   file and broker config type has `deny_unknown_fields`, so a typo is an
   error naming the key. Volume modes other than `ro`/`rw`, non-positive
