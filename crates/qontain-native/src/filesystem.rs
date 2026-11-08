@@ -77,6 +77,10 @@ pub enum RootfsMode {
     /// The image itself, read-only; only /tmp and writable volumes accept
     /// writes.
     ReadOnly,
+    /// The root is already this sandbox's own (e.g. an overlay the caller
+    /// mounted for it), so it is used as it is, writable, nosuid and nodev.
+    /// Never pass a shared image here.
+    Private,
 }
 
 /// The sandbox root.
@@ -128,7 +132,7 @@ impl Layer {
     /// root or a host without overlayfs.
     pub fn prepare(name: &str, mode: &RootfsMode) -> Result<Option<Self>> {
         let (dir, managed) = match mode {
-            RootfsMode::ReadOnly => return Ok(None),
+            RootfsMode::ReadOnly | RootfsMode::Private => return Ok(None),
             RootfsMode::ManagedOverlay => (Path::new(MANAGED_LAYER_ROOT).join(name), true),
             RootfsMode::Overlay { layer_dir } => (layer_dir.clone(), false),
         };
@@ -204,6 +208,8 @@ struct VolumePlan {
 pub(crate) struct MountPlan {
     root: CString,
     overlay_options: Option<CString>,
+    /// Without an overlay: bind the root writable rather than read-only.
+    writable_root: bool,
     /// /dev, /tmp and /proc for a container; a VMM's guest gets its own.
     system_mounts: bool,
     volumes: Vec<VolumePlan>,
@@ -356,12 +362,15 @@ impl Shadow {
 }
 
 impl MountPlan {
+    /// `shadowed` are the host paths the payload must reach by their host
+    /// path from beneath directories it cannot search (see [`Shadow`]).
     pub fn new(
         image_root: &Path,
         layer: Option<&Layer>,
+        writable_root: bool,
         mounts: &[BindMount],
         system_mounts: bool,
-        reachable: &[PathBuf],
+        shadowed: &[PathBuf],
     ) -> Result<Self> {
         if !image_root.is_dir() {
             bail!(
@@ -419,14 +428,11 @@ impl MountPlan {
         Ok(Self {
             root: cstring(image_root)?,
             overlay_options,
+            writable_root,
             system_mounts,
             volumes,
             proc_dir: cstring(&image_root.join("proc"))?,
-            shadows: Shadow::plan(
-                &std::iter::once(image_root.to_path_buf())
-                    .chain(reachable.iter().cloned())
-                    .collect::<Vec<_>>(),
-            )?,
+            shadows: Shadow::plan(shadowed)?,
         })
     }
 
@@ -519,13 +525,18 @@ impl MountPlan {
             },
             Stage::BindRoot,
         )?;
+        let read_only = if self.writable_root {
+            0
+        } else {
+            libc::MS_RDONLY
+        };
         check(
             unsafe {
                 libc::mount(
                     std::ptr::null(),
                     root,
                     std::ptr::null(),
-                    libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | ROOT_FLAGS,
+                    libc::MS_BIND | libc::MS_REMOUNT | read_only | ROOT_FLAGS,
                     std::ptr::null(),
                 )
             },
@@ -537,52 +548,58 @@ impl MountPlan {
     /// Stage 2, as the sandbox's root in its own namespaces: mount /proc and
     /// make the root `/`, detaching the host's tree.
     pub fn enter_root(&self) -> Result<(), Fail> {
-        // Copied into this user namespace's mount namespace, the root mount
-        // is MNT_LOCKED, and pivot_root refuses a locked new root. A
-        // recursive bind of it is not locked itself, while it keeps the
-        // locked read-only/nosuid/nodev flags and its submounts (volumes,
-        // /dev, /tmp) stay locked.
-        let root = self.root.as_ptr();
-        check(
-            unsafe {
-                libc::mount(
-                    root,
-                    root,
-                    std::ptr::null(),
-                    libc::MS_BIND | libc::MS_REC,
-                    std::ptr::null(),
-                )
-            },
-            Stage::BindRoot,
-        )?;
-        check(
-            unsafe {
-                libc::mount(
-                    c"proc".as_ptr(),
-                    self.proc_dir.as_ptr(),
-                    c"proc".as_ptr(),
-                    libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-                    std::ptr::null(),
-                )
-            },
-            Stage::MountProc,
-        )?;
-        unsafe {
-            check(libc::chdir(self.root.as_ptr()), Stage::PivotRoot)?;
-            // pivot_root(".", ".") stacks the old root on the new one, so no
-            // directory for it is needed in a possibly read-only root.
-            check(
-                libc::syscall(libc::SYS_pivot_root, c".".as_ptr(), c".".as_ptr()) as libc::c_int,
-                Stage::PivotRoot,
-            )?;
-            check(
-                libc::umount2(c".".as_ptr(), libc::MNT_DETACH),
-                Stage::DetachOldRoot,
-            )?;
-            check(libc::chdir(c"/".as_ptr()), Stage::PivotRoot)?;
-        }
-        Ok(())
+        pivot_into(&self.root, &self.proc_dir)
     }
+}
+
+/// Mount /proc at `proc_dir` and make `root` the process's `/`, detaching
+/// the host's tree. Runs in the sandbox's own namespaces. Async-signal-safe.
+pub(crate) fn pivot_into(root_dir: &CStr, proc_dir: &CStr) -> Result<(), Fail> {
+    // Copied into this user namespace's mount namespace, the root mount
+    // is MNT_LOCKED, and pivot_root refuses a locked new root. A
+    // recursive bind of it is not locked itself, while it keeps the
+    // locked read-only/nosuid/nodev flags and its submounts (volumes,
+    // /dev, /tmp) stay locked.
+    let root = root_dir.as_ptr();
+    check(
+        unsafe {
+            libc::mount(
+                root,
+                root,
+                std::ptr::null(),
+                libc::MS_BIND | libc::MS_REC,
+                std::ptr::null(),
+            )
+        },
+        Stage::BindRoot,
+    )?;
+    check(
+        unsafe {
+            libc::mount(
+                c"proc".as_ptr(),
+                proc_dir.as_ptr(),
+                c"proc".as_ptr(),
+                libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                std::ptr::null(),
+            )
+        },
+        Stage::MountProc,
+    )?;
+    unsafe {
+        check(libc::chdir(root_dir.as_ptr()), Stage::PivotRoot)?;
+        // pivot_root(".", ".") stacks the old root on the new one, so no
+        // directory for it is needed in a possibly read-only root.
+        check(
+            libc::syscall(libc::SYS_pivot_root, c".".as_ptr(), c".".as_ptr()) as libc::c_int,
+            Stage::PivotRoot,
+        )?;
+        check(
+            libc::umount2(c".".as_ptr(), libc::MNT_DETACH),
+            Stage::DetachOldRoot,
+        )?;
+        check(libc::chdir(c"/".as_ptr()), Stage::PivotRoot)?;
+    }
+    Ok(())
 }
 
 /// Make every mount in the current mount namespace private, so mounts made
@@ -603,7 +620,7 @@ pub(crate) fn make_mounts_private() -> Result<(), Fail> {
     .map(|_| ())
 }
 
-fn open_dir(dirfd: RawFd, name: &CStr, stage: Stage) -> Result<OwnedFd, Fail> {
+pub(crate) fn open_dir(dirfd: RawFd, name: &CStr, stage: Stage) -> Result<OwnedFd, Fail> {
     let fd = check(
         unsafe {
             libc::openat(
@@ -678,7 +695,7 @@ pub(crate) fn open_in_root<C: AsRef<CStr>>(
     current.ok_or(Fail(stage, libc::EINVAL))
 }
 
-fn mount_at(
+pub(crate) fn mount_at(
     source: &CStr,
     target: &OwnedFd,
     fstype: &CStr,
@@ -762,7 +779,7 @@ fn mount_dev(root: &OwnedFd) -> Result<(), Fail> {
 }
 
 /// Flags of the filesystem at `path` that a remount of a bind of it keeps.
-fn inherited_flags(path: &Path) -> libc::c_ulong {
+pub(crate) fn inherited_flags(path: &Path) -> libc::c_ulong {
     use nix::sys::statvfs::{FsFlags, statvfs};
     let Ok(stat) = statvfs(path) else {
         return 0;
@@ -882,7 +899,7 @@ mod tests {
             container_path: "/data/../../etc".into(),
             read_only: false,
         }];
-        assert!(MountPlan::new(&dir, None, &mounts, true, &[]).is_err());
+        assert!(MountPlan::new(&dir, None, false, &mounts, true, &[]).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
