@@ -1,0 +1,61 @@
+{
+  "id": "resp_fixture000000000000000001",
+  "object": "response",
+  "created_at": 1767225602,
+  "status": "completed",
+  "error": null,
+  "incomplete_details": null,
+  "instructions": null,
+  "max_output_tokens": null,
+  "model": "gpt-5-2025-08-07",
+  "output": [
+    {
+      "type": "reasoning",
+      "id": "rs_fixture000000000000000001",
+      "summary": []
+    },
+    {
+      "type": "message",
+      "id": "msg_fixture000000000000000003",
+      "status": "completed",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "output_text",
+          "text": "The function has an off-by-one error in the loop bound.",
+          "annotations": []
+        }
+      ]
+    }
+  ],
+  "parallel_tool_calls": true,
+  "previous_response_id": null,
+  "reasoning": {
+    "effort": "medium",
+    "summary": null
+  },
+  "store": false,
+  "temperature": 1.0,
+  "text": {
+    "format": {
+      "type": "text"
+    }
+  },
+  "tool_choice": "auto",
+  "tools": [],
+  "top_p": 1.0,
+  "truncation": "disabled",
+  "usage": {
+    "input_tokens": 812,
+    "input_tokens_details": {
+      "cached_tokens": 0
+    },
+    "output_tokens": 1450,
+    "output_tokens_details": {
+      "reasoning_tokens": 1024
+    },
+    "total_tokens": 2262
+  },
+  "user": null,
+  "metadata": {}
+}
