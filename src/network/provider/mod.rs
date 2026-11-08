@@ -6,6 +6,9 @@
 //! under-counted.
 
 pub mod anthropic;
+pub mod bedrock;
+pub mod endpoints;
+pub mod gemini;
 pub mod openai;
 
 use serde_json::Value;
@@ -89,7 +92,36 @@ pub trait Provider: Sync {
     fn prices(&self) -> &'static [ModelPrice];
 }
 
-pub static PROVIDERS: [&dyn Provider; 2] = [&anthropic::Anthropic, &openai::OpenAi];
+pub static PROVIDERS: [&dyn Provider; 4] = [
+    &anthropic::Anthropic,
+    &openai::OpenAi,
+    &gemini::Gemini,
+    &bedrock::BedrockConverse,
+];
+
+/// Keys a response puts its usage object under: `usage` (Anthropic, OpenAI,
+/// Bedrock) or `usageMetadata` (Gemini).
+pub const USAGE_KEYS: [&str; 2] = ["usage", "usageMetadata"];
+
+/// Keys a response names its model under: `model`, or Gemini's
+/// `modelVersion`.
+pub const MODEL_KEYS: [&str; 2] = ["model", "modelVersion"];
+
+/// Token counts from the usage object of a response (or stream event)
+/// `container`, if it has one of a known shape.
+pub fn container_counts(container: &Value) -> Option<TokenCounts> {
+    USAGE_KEYS
+        .iter()
+        .filter_map(|k| container.get(*k))
+        .find_map(counts)
+}
+
+/// The model a response (or stream event) `container` names.
+pub fn container_model(container: &Value) -> Option<&str> {
+    MODEL_KEYS
+        .iter()
+        .find_map(|k| container.get(*k).and_then(Value::as_str))
+}
 
 /// Prompt-cache writes cost 1.25x base input (2x for the one-hour TTL);
 /// cache reads are charged at 0.1x, the highest read rate of any model.
@@ -134,12 +166,24 @@ pub fn cost(counts: &TokenCounts, model: Option<&str>) -> f64 {
 }
 
 /// The price-table id for a model as an API reports it: lowercase, without
-/// a platform prefix (`anthropic.`, `openai/`), a Bedrock version (`-v1:0`),
-/// a Vertex `@` version, a `-latest` alias suffix or a snapshot date.
+/// a platform prefix (`anthropic.`, `openai/`, `models/`, an ARN), a Bedrock
+/// cross-region profile (`us.`, `eu.`, `apac.`, `global.`), a Bedrock
+/// version (`-v1:0`), a Vertex `@` version, a `-latest` alias suffix or a
+/// snapshot date.
 pub fn normalize_model(model: &str) -> String {
     let mut id = model.trim().to_ascii_lowercase();
     if let Some((_, rest)) = id.rsplit_once('/') {
         id = rest.to_string();
+    }
+    for region in [
+        "us.", "us-gov.", "eu.", "apac.", "jp.", "au.", "ca.", "global.",
+    ] {
+        if let Some(rest) = id.strip_prefix(region)
+            && rest.contains('.')
+        {
+            id = rest.to_string();
+            break;
+        }
     }
     if let Some(rest) = id.strip_prefix("anthropic.") {
         id = rest.to_string();

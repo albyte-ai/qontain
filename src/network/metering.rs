@@ -42,19 +42,31 @@ pub fn price_for(model: Option<&str>) -> (f64, f64) {
     provider::price_for(model, 0)
 }
 
-/// Usage from a complete JSON response body. Bodies without a `usage` block,
-/// or with zero tokens, are not LLM responses and return None.
+/// Usage from a complete JSON response body. Bodies without a usage block,
+/// or with zero tokens, are not LLM responses and return None. A JSON array
+/// (Gemini's non-SSE stream) is read like a stream of its elements.
 pub fn extract_usage(body: &[u8]) -> Option<MeteredUsage> {
+    extract_usage_with_model(body, None)
+}
+
+/// [`extract_usage`], pricing at `model_hint` when the response names no
+/// model (Bedrock and Gemini name it in the URL instead).
+pub fn extract_usage_with_model(body: &[u8], model_hint: Option<&str>) -> Option<MeteredUsage> {
     let value: Value = serde_json::from_slice(body).ok()?;
-    let counts = provider::counts(value.get("usage")?)?;
-    MeteredUsage::from_counts(counts, value.get("model").and_then(Value::as_str))
+    if let Value::Array(events) = &value {
+        let mut acc = SseUsage::default();
+        events.iter().for_each(|event| acc.event(event));
+        return acc.finish(model_hint);
+    }
+    let counts = provider::container_counts(&value)?;
+    MeteredUsage::from_counts(counts, provider::container_model(&value).or(model_hint))
 }
 
 /// Usage from a complete server-sent event stream.
 pub fn extract_usage_from_sse(body: &str) -> Option<MeteredUsage> {
     let mut acc = SseUsage::default();
     acc.absorb(body);
-    acc.finish()
+    acc.finish(None)
 }
 
 /// Usage from a response of which only `head` (the first bytes) and `tail`
@@ -65,31 +77,60 @@ pub fn extract_usage_from_parts(
     complete: bool,
     event_stream: bool,
 ) -> Option<MeteredUsage> {
+    extract_usage_from_parts_with_model(head, tail, complete, event_stream, None)
+}
+
+/// [`extract_usage_from_parts`], pricing at `model_hint` when the response
+/// names no model.
+pub fn extract_usage_from_parts_with_model(
+    head: &[u8],
+    tail: &[u8],
+    complete: bool,
+    event_stream: bool,
+    model_hint: Option<&str>,
+) -> Option<MeteredUsage> {
     if complete {
         let body = String::from_utf8_lossy(head);
+        let mut acc = SseUsage::default();
+        acc.absorb(&body);
         return if event_stream {
-            extract_usage_from_sse(&body)
+            acc.finish(model_hint)
+        } else if serde_json::from_slice::<serde::de::IgnoredAny>(head).is_ok() {
+            // A JSON document: only its top-level usage counts.
+            extract_usage_with_model(head, model_hint)
         } else {
-            extract_usage(head).or_else(|| extract_usage_from_sse(&body))
+            // Not JSON: SSE sent with another content type, or JSON events
+            // in binary frames.
+            acc.finish(model_hint)
+                .or_else(|| usage_from_json_parts(head, head, model_hint))
         };
     }
-    if !event_stream && let Some(usage) = usage_from_json_parts(head, tail) {
+    if !event_stream && let Some(usage) = usage_from_json_parts(head, tail, model_hint) {
         return Some(usage);
     }
     let mut acc = SseUsage::default();
     acc.absorb(&whole_lines(head, false, true));
     acc.absorb(&whole_lines(tail, true, false));
-    acc.finish()
+    acc.finish(model_hint)
 }
 
-/// A JSON body too large to keep whole: providers put `model` near the start
-/// and `usage` at the end, so read the first `"model"` value of the head and
-/// the last `"usage"` value of the tail.
-fn usage_from_json_parts(head: &[u8], tail: &[u8]) -> Option<MeteredUsage> {
-    let usage = value_after_key(tail, "usage", true)?;
-    let counts = provider::counts(&usage)?;
-    let model = value_after_key(head, "model", false);
-    MeteredUsage::from_counts(counts, model.as_ref().and_then(Value::as_str))
+/// A JSON body too large to keep whole, or one embedded in binary frames
+/// (Bedrock's event stream): providers put the model near the start and the
+/// usage at the end, so read the first model value of the head and the last
+/// usage value of the tail.
+fn usage_from_json_parts(
+    head: &[u8],
+    tail: &[u8],
+    model_hint: Option<&str>,
+) -> Option<MeteredUsage> {
+    let counts = provider::USAGE_KEYS.iter().find_map(|key| {
+        value_after_key(tail, key, true).and_then(|usage| provider::counts(&usage))
+    })?;
+    let model = provider::MODEL_KEYS
+        .iter()
+        .find_map(|key| value_after_key(head, key, false))
+        .and_then(|v| v.as_str().map(str::to_string));
+    MeteredUsage::from_counts(counts, model.as_deref().or(model_hint))
 }
 
 /// The JSON value following `"key":` in `buf`, the first or last such key.
@@ -174,10 +215,10 @@ impl SseUsage {
             .into_iter()
             .flatten()
         {
-            if let Some(model) = container.get("model").and_then(Value::as_str) {
+            if let Some(model) = provider::container_model(container) {
                 self.model = Some(model.to_string());
             }
-            if let Some(counts) = container.get("usage").and_then(provider::counts) {
+            if let Some(counts) = provider::container_counts(container) {
                 self.counts = Some(match self.counts {
                     Some(seen) => seen.max(counts),
                     None => counts,
@@ -186,8 +227,8 @@ impl SseUsage {
         }
     }
 
-    fn finish(self) -> Option<MeteredUsage> {
-        MeteredUsage::from_counts(self.counts?, self.model.as_deref())
+    fn finish(self, model_hint: Option<&str>) -> Option<MeteredUsage> {
+        MeteredUsage::from_counts(self.counts?, self.model.as_deref().or(model_hint))
     }
 }
 
@@ -201,6 +242,59 @@ mod tests {
         let v = value_after_key(tail, "usage", true).unwrap();
         assert_eq!(v["input_tokens"], 3);
         assert!(value_after_key(b"\"usage\" 5", "usage", true).is_none());
+    }
+
+    #[test]
+    fn gemini_bodies_streams_and_arrays_are_metered() {
+        let body = br#"{"candidates":[],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":100},"modelVersion":"gemini-2.5-flash"}"#;
+        let usage = extract_usage(body).unwrap();
+        assert_eq!(usage.total_tokens(), 1100);
+        assert!((usage.cost_usd - (1000.0 * 0.30 + 100.0 * 2.50) / 1e6).abs() < 1e-12);
+
+        let sse = "data: {\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":1}}\n\n\
+                   data: {\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":7}}\n\n";
+        let usage = extract_usage_from_parts_with_model(
+            sse.as_bytes(),
+            b"",
+            true,
+            true,
+            Some("gemini-2.5-pro"),
+        )
+        .unwrap();
+        assert_eq!(usage.completion_tokens, 7);
+        assert!((usage.cost_usd - (10.0 * 1.25 + 7.0 * 10.0) / 1e6).abs() < 1e-12);
+
+        let array = br#"[{"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":1}},{"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":4}}]"#;
+        assert_eq!(extract_usage(array).unwrap().total_tokens(), 9);
+    }
+
+    #[test]
+    fn bedrock_usage_is_found_in_binary_event_stream_frames() {
+        let mut body =
+            b"\x00\x00\x01\x0b:event-type\x07\x00\x08metadata{\"metrics\":{\"latencyMs\":5},"
+                .to_vec();
+        body.extend_from_slice(
+            br#""usage":{"inputTokens":12,"outputTokens":30,"totalTokens":42}}"#,
+        );
+        body.extend_from_slice(b"\x9a\x01\x02");
+        let usage = extract_usage_from_parts_with_model(
+            &body,
+            &body,
+            true,
+            false,
+            Some("us.anthropic.claude-haiku-4-5-20251001-v1:0"),
+        )
+        .unwrap();
+        assert_eq!(usage.total_tokens(), 42);
+        assert!((usage.cost_usd - (12.0 * 1.0 + 30.0 * 5.0) / 1e6).abs() < 1e-12);
+
+        let converse = br#"{"output":{},"usage":{"inputTokens":3,"outputTokens":4}}"#;
+        assert_eq!(
+            extract_usage_with_model(converse, Some("x"))
+                .unwrap()
+                .total_tokens(),
+            7
+        );
     }
 
     #[test]
