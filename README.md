@@ -1,53 +1,58 @@
 <p align="center">
-  <img src="docs/assets/logo.svg" alt="qontain" width="300">
+  <img src="docs/assets/logo.svg" alt="qontain" width="260">
 </p>
 
-<h3 align="center">Run AI agents like untrusted code.</h3>
-
-<p align="center">
-  Every agent gets its own microVM and no network.<br>
-  The only way out is a broker that meters, budgets and records every model call, tool call and message.
-</p>
+<p align="center"><b>A runtime that runs AI agents like untrusted code.</b></p>
 
 <p align="center">
   <a href="https://github.com/albyte-ai/qontain/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/albyte-ai/qontain/actions/workflows/ci.yml/badge.svg"></a>
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
-  <img alt="Linux and macOS" src="https://img.shields.io/badge/runs%20on-Linux%20%7C%20macOS-lightgrey">
-  <img alt="Written in Rust" src="https://img.shields.io/badge/written%20in-Rust-orange">
 </p>
 
-<p align="center">
-  <a href="#see-it-in-30-seconds">Demo</a> ·
-  <a href="#install">Install</a> ·
-  <a href="#bring-your-own-agent">Bring your agent</a> ·
-  <a href="#how-it-works">How it works</a> ·
-  <a href="#security-model">Security model</a> ·
-  <a href="#faq">FAQ</a>
-</p>
-
----
+qontain gives every agent its own microVM and no network. The only way out is
+an egress broker that attributes each request to the agent that sent it,
+checks it against that agent's allowlist and budget, and records it. Model
+calls, tool calls and messages between agents all take that path, so what an
+agent can reach, spend and say is decided by policy you wrote, not by the
+text it last read.
 
 <p align="center">
   <img src="docs/assets/demo.svg" alt="The governance demo: a tool budget, a schema-checked wire, the egress allowlist and a blocked direct connection, followed by the flight recorder" width="100%">
 </p>
 
-## Why
+## Overview
 
-An agent is a program whose next step is decided by a model, and by whatever
-text that model read last. Give it your shell and you are trusting every web
-page, README and tool result it will ever see.
+An agent's next action is chosen by a model, and the model is steered by
+whatever it read last: a web page, a README, a tool result. Running it with
+your own permissions means trusting all of that input. qontain removes the
+trust:
 
-| What goes wrong | What qontain does about it |
-|---|---|
-| A page the agent reads tells it to send your SSH keys somewhere. | The agent has no route out. It reaches only the hosts you list, and only through the broker. |
-| A retry loop runs all night, and you find out from the bill. | Token, cost, tool-call and time budgets are enforced by the broker, outside the agent. The request over the limit gets a `429`. |
-| Five agents talk to each other and nobody can say who sent what. | Agents talk only along routes you declare, each with an optional JSON Schema. Every message is recorded. |
-| A run went wrong yesterday and you can't reproduce it. | `qontain compose replay <run>` re-runs the whole topology against yesterday's recorded model responses, offline and for free. |
+- **Isolation.** Each agent boots its own guest kernel in a
+  [libkrun](https://github.com/containers/libkrun) microVM (KVM on Linux,
+  Hypervisor.framework on Apple Silicon). On Linux the microVM also runs in
+  its own namespaces, cgroup, seccomp filter and host uid range.
+- **Deny-by-default networking.** There is no route to the internet, the
+  host, the LAN or other agents. Listed hosts are reachable through the
+  broker; published ports bind `127.0.0.1`.
+- **Budgets.** Tokens, cost, tool calls and wall-clock time per agent,
+  admitted or refused by the broker before a request leaves.
+- **Typed routes between agents.** Agents exchange messages only along wires
+  you declare, optionally checked against a JSON Schema before delivery.
+- **A flight recorder.** Every egress, tool call, denial and message is
+  logged per run, and a run can be replayed offline against its recorded
+  responses.
+- **No changes to the agent.** Anthropic and OpenAI SDKs reach the broker
+  through `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL`, which qontain sets.
 
-## See it in 30 seconds
+qontain is a single Rust binary with no daemon: `qontain run` for one agent,
+`qontain compose` for a team, and `qontain broker` as a sidecar where the
+platform already isolates.
 
-No API key needed. Two agents start in microVMs. The `researcher` tests every
-boundary around it, and the `writer` receives its findings over a typed wire.
+## Quick start
+
+The demo needs no API key. It starts two agents in microVMs: `researcher`
+tests each boundary around it, and `writer` receives its findings over a
+typed wire.
 
 ```bash
 git clone https://github.com/albyte-ai/qontain && cd qontain
@@ -55,10 +60,10 @@ git clone https://github.com/albyte-ai/qontain && cd qontain
 sudo examples/governance-demo/run.sh "$(command -v qontain)"   # no sudo on macOS
 ```
 
-The output above is from a real run on a KVM host. Each line is a different
-mechanism at work:
+The output above is from a real run on a KVM host. Each line is decided by a
+different mechanism:
 
-| Line | What decided it |
+| Output | Decided by |
 |---|---|
 | Third search denied | `budget.max_tool_calls: 2`, counted by the broker |
 | Message without `confidence` rejected | The wire's JSON Schema, checked before delivery |
@@ -66,124 +71,81 @@ mechanism at work:
 | `api.anthropic.com` reached | Allowlisted, so relayed, metered and recorded |
 | `1.1.1.1` blocked | The sandbox has no route except to the broker |
 
-The whole demo is [one compose file](examples/governance-demo/qontain-compose.yaml)
+The demo is [one compose file](examples/governance-demo/qontain-compose.yaml)
 and two short Python scripts.
 
-## What you get
+### Installing
 
-<table>
-<tr>
-<td width="33%" valign="top">
+`install.sh` builds qontain and its `qontain-guest` helper and installs both to
+`~/.local/bin` (`PREFIX=/usr/local` for system-wide). It needs a Rust toolchain
+([rustup](https://rustup.rs)). `--no-microvm` builds only the namespace sandbox
+on Linux, or the docker backend on macOS.
 
-### A kernel per agent
-Agents boot in [libkrun](https://github.com/containers/libkrun) microVMs:
-KVM on Linux, Hypervisor.framework on Apple Silicon. On Linux the microVM
-itself sits inside namespaces, a cgroup, seccomp and its own host uid range.
+- **Linux** (Amazon Linux 2023, Fedora, Debian, Ubuntu; x86_64 or arm64):
+  builds libkrun 1.19.7 with libkrunfw 5.6.2, which needs sudo. microVMs need
+  `/dev/kvm`: bare metal, or nested virtualization such as EC2 C8i, M8i and
+  R8i. Agents run as root, for cgroups, namespaces and iptables.
+- **macOS** (Apple Silicon, macOS 14+): installs libkrun from the
+  [`slp/krun`](https://github.com/slp/homebrew-krun) Homebrew tap and signs
+  qontain with the hypervisor entitlement. No root is needed. See
+  [docs/macos.md](docs/macos.md).
 
-</td>
-<td width="33%" valign="top">
+## Usage
 
-### No network by default
-No route to the internet, your LAN, other agents or your machine. Hosts you
-list are reached through the broker. Published ports bind `127.0.0.1` only.
+### Packaging an agent
 
-</td>
-<td width="33%" valign="top">
-
-### Budgets that hold
-Tokens, dollars, tool calls and wall-clock time, enforced by the broker
-before each request leaves. A looping agent gets a `429`, not your card.
-
-</td>
-</tr>
-<tr>
-<td valign="top">
-
-### Typed agent-to-agent wires
-Agents talk only along routes you declare. Each route can carry a JSON
-Schema; anything that breaks it is refused before delivery.
-
-</td>
-<td valign="top">
-
-### A flight recorder
-Every model call, tool call, denial and message, per run, on disk. Replay a
-whole topology offline against the recorded responses.
-
-</td>
-<td valign="top">
-
-### Your agent, unchanged
-Anthropic and OpenAI SDKs just work: qontain points `ANTHROPIC_BASE_URL` and
-`OPENAI_BASE_URL` at the broker. One Rust binary, no daemon.
-
-</td>
-</tr>
-</table>
-
-## Get started
-
-**1 · Install** (Linux x86_64/arm64 or Apple Silicon; needs [Rust](https://rustup.rs))
-
-```bash
-git clone https://github.com/albyte-ai/qontain && cd qontain && ./install.sh
-```
-
-**2 · Describe your agent.** `qontain init` writes a Qontainfile next to your
-code. The parts that matter:
+A Qontainfile describes an agent and what it may do. `qontain init` writes one.
 
 ```yaml
 name: researcher
 version: "0.1.0"
+
 runtime:
-  base: python:3.12-slim      # any OCI image
-  isolation: microvm          # its own kernel
+  base: python:3.12-slim     # any OCI image
+  isolation: microvm         # or: container (namespace sandbox, shared kernel)
+  resources:
+    memory: 512m
+    cpus: 1.0
+
 model: claude-sonnet-4-6
+
+ports:
+  - host: 8080               # published on 127.0.0.1 only
+    container: 8080
+
 permissions:
   network:
-    outbound: [api.anthropic.com]   # reachable through the broker; nothing else is
+    outbound:                # reachable through the broker: metered and budgeted
+      - api.anthropic.com
+    direct: []               # IPv4 addresses/CIDRs for non-HTTP needs; not metered
+  tools_allowed: [web-search]
+
 budget:
+  max_tokens: 100000
   max_cost_usd: 1.00
   max_tool_calls: 50
   max_duration_secs: 3600
+  on_exceed: stop            # or: warn, pause
+
 entrypoint: agent.py
 ```
 
-**3 · Run it.**
-
 ```bash
-qontain build -t researcher:0.1
+qontain build -t researcher:0.1                                   # OCI artifact: spec + code
 sudo qontain run researcher:0.1 -e ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY"
-qontain events                     # what it did, and what was refused
+qontain events                                                    # what it did, and what was refused
+qontain push researcher:0.1 ghcr.io/you/researcher:0.1            # any OCI registry
 ```
 
-<details>
-<summary><b>Install details</b>: requirements per platform, no-microVM builds</summary>
+### Agent code
 
-`install.sh` builds qontain and its `qontain-guest` helper and installs both to
-`~/.local/bin` (`PREFIX=/usr/local` for system-wide). `--no-microvm` builds the
-namespace sandbox only on Linux, or the docker backend on macOS.
-
-- **Linux** (Amazon Linux 2023, Fedora, Debian, Ubuntu): builds libkrun 1.19.7
-  with libkrunfw 5.6.2, which needs sudo. microVMs need `/dev/kvm`: bare metal,
-  or nested virtualization such as EC2 C8i, M8i and R8i. Agents run as root,
-  for cgroups, namespaces and iptables.
-- **macOS** (Apple Silicon, macOS 14+): installs libkrun from the
-  [`slp/krun`](https://github.com/slp/homebrew-krun) Homebrew tap and signs
-  qontain with the hypervisor entitlement. No root needed. See
-  [docs/macos.md](docs/macos.md).
-
-</details>
-
-## Bring your own agent
-
-Nothing in your agent changes. This is ordinary Anthropic SDK code, and under
-qontain every call it makes is attributed, allowlisted, metered and recorded:
+Existing agent code does not change. Under qontain, every call this makes is
+attributed, allowlisted, metered and recorded:
 
 ```python
 import anthropic
 
-client = anthropic.Anthropic()   # ANTHROPIC_BASE_URL already points at the broker
+client = anthropic.Anthropic()   # ANTHROPIC_BASE_URL points at the broker
 reply = client.messages.create(
     model="claude-sonnet-4-6",
     max_tokens=1024,
@@ -191,9 +153,9 @@ reply = client.messages.create(
 )
 ```
 
-When you want brokered tools or messages to other agents, the small SDKs for
+For brokered tools and messages to other agents, the SDKs for
 [Python](sdk/python), [TypeScript](sdk/typescript) and
-[Rust](crates/qontain-sdk) turn every refusal into a typed error:
+[Rust](crates/qontain-sdk) map every refusal to a typed error:
 
 ```python
 from qontain import Agent, Broker, BudgetExceeded
@@ -213,13 +175,9 @@ def research(body):
 agent.serve()
 ```
 
-## Teams of agents
+### Running a team
 
-```text
- researcher ──── findings {topic, confidence} ────▶ writer
-     │                    schema-checked              │
-     └── api.anthropic.com, web-search                └── drafts volume
-```
+A compose file declares the agents and the only routes between them.
 
 ```yaml
 agents:
@@ -236,7 +194,7 @@ agents:
     ports: ["8081:8080"]           # wires deliver to the first port
     healthcheck: {endpoint: /health}
 
-wires:                             # the only agent-to-agent routes
+wires:
   - from: researcher.findings
     to: writer
     schema:
@@ -248,203 +206,152 @@ wires:                             # the only agent-to-agent routes
 ```
 
 ```bash
-sudo qontain compose up -f qontain-compose.yaml   # --detach to background it
-qontain top                                       # live spend against every budget
-qontain compose replay <run-id>                   # the same run, offline, for free
+sudo qontain compose up -f qontain-compose.yaml   # --detach to run in the background
+qontain top                                       # live spend against each budget
+qontain compose replay <run-id>                   # re-run offline against recorded responses
+qontain kill-all                                  # stop every agent on the host
 ```
 
-## Where it fits
+### Typical uses
 
-<table>
-<tr>
-<td width="50%" valign="top">
+- Coding agents working on untrusted repositories: the agent runs the code's
+  tests in a microVM and can reach only your model API.
+- Browsing and research agents: the pages they read cannot redirect them to
+  hosts you did not list.
+- Multi-agent pipelines in CI: each job has hard spend limits and an audit
+  log.
+- Agent evaluation: record a run once, then replay it against new prompts or
+  code without calling the model again.
+- Governance on platforms that already isolate: `qontain broker` as a sidecar
+  in an ECS task or Kubernetes pod, without a second sandbox.
 
-**Coding agents on code you didn't write.** Mount the repo, let the agent
-run its tests in a microVM, and allow only your model API. A malicious
-`postinstall` script has nowhere to send your keys.
-
-</td>
-<td width="50%" valign="top">
-
-**Browsing and research agents.** The pages they read can tell them anything;
-they can still reach only the hosts you listed, and every attempt is logged.
-
-</td>
-</tr>
-<tr>
-<td valign="top">
-
-**Multi-agent pipelines in CI.** Each job gets hard spend limits and a flight
-recorder, so a bad prompt costs cents and leaves an audit trail.
-
-</td>
-<td valign="top">
-
-**Evaluating agents.** Record a run once, then replay it against new prompts
-or code without paying for the model again.
-
-</td>
-</tr>
-<tr>
-<td colspan="2" valign="top">
-
-**Governance on platforms that already isolate.** Run `qontain broker` as a
-sidecar in an ECS task or Kubernetes pod for attribution, allowlists, budgets
-and recording, without a second sandbox.
-
-</td>
-</tr>
-</table>
-
-## How it works
+## Architecture
 
 <p align="center">
   <img src="docs/assets/architecture.svg" alt="Agents run in sandboxed microVMs; their model calls, tool calls and messages to each other go through the egress broker, which attributes, admits and records them; direct connections have no route" width="100%">
 </p>
 
-- **Isolation.** On Linux each agent gets its own user, PID, mount, network,
-  IPC, UTS and cgroup namespaces, a dedicated host uid range, cgroup limits, a
-  deny-by-default seccomp filter, a read-only image root with a private
-  overlay, and no IPv6. With `isolation: microvm` it also gets its own kernel,
-  and the VMM is confined by seccomp (and Landlock on Linux 5.19+).
-- **The broker.** Every outbound request, tool call and message goes through
-  one broker on the host. It knows which agent sent each request, applies that
-  agent's policy, and relays it or refuses it with a typed error.
-- **The recorder.** Every decision is appended to a per-run log that
-  `qontain events`, `qontain top`, the dashboard and replay all read.
+**Isolation.** On Linux each agent has its own user, PID, mount, network, IPC,
+UTS and cgroup namespaces, a dedicated host uid range, cgroup limits on
+memory, CPU, processes and I/O, a deny-by-default seccomp filter, a read-only
+image root with a private overlay, and IPv6 disabled. With `isolation:
+microvm` it also has its own kernel, and the VMM is confined by seccomp (and
+Landlock on Linux 5.19+). iptables lets the sandbox reach only the broker,
+plus any `direct:` destinations.
+
+**Broker.** Every outbound request, tool call and message passes through one
+broker on the host. It identifies the sending agent by its sandbox address
+(on macOS, by a per-agent socket), applies that agent's policy, and relays
+the request or refuses it with a typed error. Redirects are returned to the
+agent rather than followed, so each hop is checked again.
+
+**Recorder.** Each decision is appended to a per-run log under
+`~/.qontain/events/`, which `qontain events`, `qontain top`, the dashboard and
+replay read.
 
 ## Security model
 
-| Guarantee | Native sandbox | microVM, Linux | microVM, macOS | Docker backend |
-|---|:---:|:---:|:---:|:---:|
-| Own kernel | – | ✅ | ✅ | – |
-| No direct egress | ✅ | ✅ | ✅ no network device | ✅ Linux · ⚠️ macOS |
-| Host services unreachable | ✅ | ✅ | ✅ | ✅ as root on Linux |
-| Published ports on `127.0.0.1` only | ✅ | ✅ | ✅ | ✅ |
-| Allowlist, budgets, wires, recorder | ✅ | ✅ | ✅ | ✅ |
-| Namespaces, seccomp, dedicated uid | ✅ | ✅ around the VMM | VMM sandbox, opt-in | Docker seccomp, no capabilities |
+| | Native sandbox | microVM (Linux) | microVM (macOS) | Docker backend |
+|---|---|---|---|---|
+| Kernel | Shared | Own | Own | Shared |
+| Direct egress | Blocked | Blocked | Impossible (no network device) | Blocked on Linux; not on macOS |
+| Host services | Broker only | Broker only | Unreachable | Broker only, when run as root on Linux |
+| Published ports | `127.0.0.1` | `127.0.0.1` | `127.0.0.1` | `127.0.0.1` |
+| Allowlist, budgets, wires, recorder | Yes | Yes | Yes | Yes |
+| Process confinement | Namespaces, seccomp, dedicated uid | Same, around the VMM | VMM sandbox (opt-in) | Docker seccomp, no capabilities |
 
-<details>
-<summary><b>What qontain does not do</b></summary>
+Limitations:
 
-- **The docker backend isolates less.** Agents share the host kernel. Without
-  root, they can reach services on the host. On macOS, where Docker runs in a
-  VM, they could open direct connections, so brokered docker agents are refused
-  there unless `QONTAIN_ALLOW_DOCKER_EGRESS=1`. Use it for development, or where
-  your platform already isolates containers.
-- **On macOS the VMM is not sandboxed by default.** `QONTAIN_MACOS_SANDBOX=1`
-  confines it (no IP networking, no new programs, writes only to the agent's own
-  files); opt-in until it has been verified on more Macs.
-- **No secret management.** Whatever you put in an agent's environment, the
-  agent can read.
+- **The docker backend isolates less.** Agents share the host kernel, and
+  without root they can reach services on the host. On macOS, where Docker
+  runs in a VM, they could open direct connections, so brokered docker agents
+  are refused there unless `QONTAIN_ALLOW_DOCKER_EGRESS=1`.
+- **The macOS VMM is not sandboxed by default.** `QONTAIN_MACOS_SANDBOX=1`
+  confines it (no IP networking, no new programs, writes only to the agent's
+  own files); it is opt-in until verified on more Macs.
+- **No secret management.** An agent can read whatever is in its environment.
 - **Single node.** State, budgets and the circuit breaker are per broker
-  process. See [operations](docs/operations.md) for ECS, Kubernetes and EC2.
+  process.
 
-Found a hole? Report it privately: [SECURITY.md](SECURITY.md).
+Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
 
-</details>
+## Operations
 
-## Run it in production
+- **Authentication.** With `QONTAIN_BROKER_TOKEN` set, agents must present it;
+  the SDKs send it as `X-Qontain-Token`, leaving the agent's own
+  `Authorization` header for its upstream API.
+- **Kill switches.** `qontain kill-all` stops every agent on a host. A circuit
+  breaker halts all egress at a combined spend ceiling and can be reset only
+  with the operator's `QONTAIN_CONTROL_TOKEN`.
+- **Observability.** Prometheus metrics on `/metrics`, JSON logs with
+  `QONTAIN_LOG_FORMAT=json`, a correlation id per request, and `qontain top`.
+- **Dashboard.** `qontain dashboard` serves agents, budgets, runs and the
+  flight recorder read-only on loopback.
+- **Failing closed.** Unknown spec fields are errors; a microVM request on a
+  host without KVM is refused unless `QONTAIN_ALLOW_ISOLATION_DOWNGRADE=1`;
+  wire schemas that cannot be enforced are rejected.
+- **Sidecar mode.** `qontain broker` provides attribution, allowlists,
+  budgets and recording next to agents on ECS, Kubernetes or EC2.
 
-<table>
-<tr>
-<td width="33%" valign="top">
+Details and all environment variables: [docs/operations.md](docs/operations.md).
 
-**Authenticated broker**<br>
-`QONTAIN_BROKER_TOKEN`, sent by the SDKs as `X-Qontain-Token`, so your agents'
-own `Authorization` headers pass through untouched.
+## Comparison
 
-</td>
-<td width="33%" valign="top">
-
-**Kill switches**<br>
-`qontain kill-all` stops every agent on a host. A circuit breaker halts all
-egress at a fleet spend ceiling; only the operator's `QONTAIN_CONTROL_TOKEN`
-can reset it.
-
-</td>
-<td width="33%" valign="top">
-
-**Observability**<br>
-Prometheus metrics on `/metrics`, JSON logs with `QONTAIN_LOG_FORMAT=json`,
-per-request correlation ids, and `qontain top` for live spend.
-
-</td>
-</tr>
-<tr>
-<td valign="top">
-
-**Dashboard**<br>
-`qontain dashboard`: agents, budgets, runs and the flight recorder, read-only,
-on loopback, with a strict CSP.
-
-</td>
-<td valign="top">
-
-**Fails closed**<br>
-Unknown spec fields are errors. A microVM request on a host without KVM is
-refused unless you opt in to the downgrade. Unenforceable schemas are rejected.
-
-</td>
-<td valign="top">
-
-**Sidecar mode**<br>
-`qontain broker` gives you attribution, allowlists, budgets and recording next
-to agents on ECS, Kubernetes or EC2.
-
-</td>
-</tr>
-</table>
-
-## Compared with
-
-| | Plain Docker | Hosted agent sandbox | DIY Firecracker | **qontain** |
-|---|:---:|:---:|:---:|:---:|
-| Own kernel per agent | – | ✅ | ✅ | ✅ |
-| Runs on your laptop, CI or host | ✅ | – vendor cloud | Linux + KVM | ✅ Linux and macOS |
-| Egress allowlist through a metering proxy | build it | varies | build it | ✅ |
-| Token, cost and tool budgets | – | varies | build it | ✅ |
-| Typed agent-to-agent routes | – | varies | build it | ✅ |
-| Flight recorder and offline replay | – | varies | build it | ✅ |
+| | Plain Docker | Hosted agent sandbox | Self-built Firecracker | qontain |
+|---|---|---|---|---|
+| Own kernel per agent | No | Yes | Yes | Yes |
+| Runs on a laptop, CI runner or host | Yes | No (vendor cloud) | Linux with KVM | Linux and macOS |
+| Egress allowlist through a metering proxy | Build it | Varies | Build it | Built in |
+| Token, cost and tool budgets | No | Varies | Build it | Built in |
+| Typed agent-to-agent routes | No | Varies | Build it | Built in |
+| Flight recorder and offline replay | No | Varies | Build it | Built in |
 
 ## Platform support
 
 | Host | Native sandbox | microVM | Verified end to end |
-|---|:---:|:---:|---|
-| Linux x86_64 (Intel, AMD) | ✅ | ✅ KVM | EC2 c8i.large (nested) and c6a.metal |
-| Linux arm64 (Graviton, Ampere) | ✅ | ✅ KVM | EC2 c7g.metal |
-| macOS, Apple Silicon (14+) | – | ✅ Hypervisor.framework | An Apple Silicon Mac, before the latest hardening; the same vsock path re-verified on Linux since |
-| macOS, Intel | – | – | docker backend only |
+|---|---|---|---|
+| Linux x86_64 (Intel, AMD) | Yes | Yes (KVM) | EC2 c8i.large (nested) and c6a.metal |
+| Linux arm64 (Graviton, Ampere) | Yes | Yes (KVM) | EC2 c7g.metal |
+| macOS, Apple Silicon (14+) | No | Yes (Hypervisor.framework) | An Apple Silicon Mac, before the latest hardening; the vsock path has been re-verified on Linux since |
+| macOS, Intel | No | No | Docker backend only |
+
+## Status
+
+qontain is pre-1.0. Isolation and the broker are covered by unit tests and by
+end-to-end suites on real KVM and Docker hosts; the spec format may still
+change. Not yet supported, and refused with an error rather than ignored:
+`permissions.filesystem`, `resources.gpu`, `replicas` above 1, compose
+`networks` and compose `build:`. A read-write volume must be writable by the
+agent's unprivileged uid; qontain checks this at start and reports the uid.
 
 ## FAQ
 
 <details>
-<summary><b>Do I need KVM?</b></summary>
+<summary>Do I need KVM?</summary>
 
-For microVMs, yes on Linux. Without it, an `isolation: microvm` agent is
-refused rather than quietly downgraded; set
-`QONTAIN_ALLOW_ISOLATION_DOWNGRADE=1` to run it in the namespace sandbox
-instead. Every broker feature applies either way.
-
-</details>
-
-<details>
-<summary><b>Do I have to change my agent?</b></summary>
-
-No. Model SDKs reach the broker through their usual base-URL variables. The
-qontain SDKs are only needed for brokered tools and wires.
+For microVMs on Linux, yes. Without it an `isolation: microvm` agent is
+refused rather than silently downgraded; `QONTAIN_ALLOW_ISOLATION_DOWNGRADE=1`
+runs it in the namespace sandbox instead. Broker features apply either way.
 
 </details>
 
 <details>
-<summary><b>What does the broker cost in latency?</b></summary>
+<summary>Do I have to change my agent?</summary>
+
+No. Model SDKs reach the broker through their standard base-URL variables.
+The qontain SDKs are needed only for brokered tools and wires.
+
+</details>
+
+<details>
+<summary>What latency does the broker add?</summary>
 
 One local hop. Streaming responses are relayed chunk by chunk, not buffered.
 
 </details>
 
 <details>
-<summary><b>Will a typo in my spec silently weaken it?</b></summary>
+<summary>Can a typo in a spec weaken it?</summary>
 
 No. Unknown fields are errors, budgets must be finite and positive, and wire
 schemas refuse keywords qontain cannot enforce.
@@ -452,32 +359,19 @@ schemas refuse keywords qontain cannot enforce.
 </details>
 
 <details>
-<summary><b>What happens when the registry is down or rate-limits me?</b></summary>
+<summary>What if the registry is down or rate-limits me?</summary>
 
 qontain runs the copy of the image it already has and prints a warning. It
 does not fall back on a missing tag or an invalid image.
 
 </details>
 
-<details>
-<summary><b>Is it production-ready?</b></summary>
+## Documentation
 
-It is pre-1.0. Isolation and the broker are covered by unit tests and
-end-to-end suites on real KVM and Docker hosts, but the spec format may still
-change. Not supported yet, and refused with an error rather than ignored:
-`permissions.filesystem`, `resources.gpu`, `replicas` above 1, compose
-`networks` and compose `build:`. A read-write volume must be writable by the
-agent's own unprivileged uid; qontain checks this at start and names the uid.
+[Features](docs/features.md) · [Operations](docs/operations.md) ·
+[macOS](docs/macos.md) · [macOS design](docs/design/macos-microvm.md) ·
+[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
-</details>
+## License
 
----
-
-<p align="center">
-  <a href="docs/features.md">Features</a> ·
-  <a href="docs/operations.md">Operations</a> ·
-  <a href="docs/macos.md">macOS</a> ·
-  <a href="CONTRIBUTING.md">Contributing</a> ·
-  <a href="SECURITY.md">Security</a> ·
-  <a href="LICENSE">Apache-2.0</a>
-</p>
+[Apache-2.0](LICENSE)
