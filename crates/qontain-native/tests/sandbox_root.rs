@@ -378,3 +378,57 @@ fn the_firewall_lives_in_per_agent_chains_and_goes_with_the_sandbox() {
     }
     assert!(!listing("nat").contains("45999"), "DNAT rule left behind");
 }
+
+#[test]
+fn a_deleted_firewall_jump_comes_back_or_the_sandbox_stops() {
+    if !privileged() {
+        return;
+    }
+    let fixture = Fixture::new("drift");
+    let mut config = fixture.config("root-drift", "sleep 30");
+    config.broker_port = Some(45998);
+    let mut sandbox = NativeContainer::start(&config).unwrap();
+    let input = || {
+        String::from_utf8_lossy(
+            &Command::new("iptables")
+                .args(["-S", "INPUT"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .into_owned()
+    };
+    let jump = input()
+        .lines()
+        .find(|l| l.starts_with("-A INPUT -i qvh-") && l.contains("-j QONTAIN-IN-"))
+        .expect("INPUT jump")
+        .to_string();
+    let mut delete = vec!["-D".to_string()];
+    delete.extend(jump.split_whitespace().skip(1).map(String::from));
+    assert!(
+        Command::new("iptables")
+            .args(&delete)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(!input().contains(&jump), "the jump was not deleted");
+
+    let deadline = std::time::Instant::now() + qontain_native::network::FIREWALL_CHECK_INTERVAL * 5;
+    loop {
+        let rules = input();
+        if rules.contains(&jump) {
+            let first = rules.lines().find(|l| l.starts_with("-A INPUT "));
+            assert_eq!(first, Some(jump.as_str()), "restored, but not first");
+            break;
+        }
+        if sandbox.try_wait().unwrap().is_some() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the jump stayed deleted and the sandbox kept running"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}

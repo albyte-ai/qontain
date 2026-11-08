@@ -34,7 +34,7 @@ use crate::exec::ExecPlan;
 use crate::filesystem::{self, BindMount, Layer, MountPlan, RootfsMode};
 use crate::landlock::{self, WritePolicy};
 use crate::namespace::{self, DEFAULT_WORKLOAD_ID, IdLease, IdMap};
-use crate::network::{self, ContainerNetwork, NetworkConfig};
+use crate::network::{self, ContainerNetwork, FirewallGuard, NetworkConfig};
 use crate::process::{self, Process};
 use crate::seccomp::Policy;
 use crate::view::{ViewDir, ViewPlan, VmmView};
@@ -174,9 +174,12 @@ impl NameLock {
 pub struct NativeContainer {
     pub pid: u32,
     pub name: String,
-    // Fields drop in declaration order: the processes go first, then the
-    // cgroup (which kills stragglers and waits for it to empty), and only
-    // then the network slot (and with it the uid range) and the layer.
+    // Fields drop in declaration order: the firewall check stops first (it
+    // would put back rules the teardown removes), then the processes go,
+    // then the cgroup (which kills stragglers and waits for it to empty),
+    // and only then the network slot (and with it the uid range) and the
+    // layer.
+    _firewall: Option<FirewallGuard>,
     process: Process,
     pub cgroup: Cgroup,
     _ids: IdRange,
@@ -350,8 +353,21 @@ impl NativeContainer {
             IdRange::Network(network) => network.container_ip(),
             IdRange::Lease(_) => String::new(),
         };
+        // An agent whose isolation cannot be kept is stopped, not left open.
+        let firewall = match &ids {
+            IdRange::Network(network) => {
+                let cgroup_path = cgroup.path().to_path_buf();
+                let name = config.name.clone();
+                Some(network.guard(move || {
+                    tracing::error!(name = %name, "Stopping the sandbox: its firewall is gone");
+                    cgroup::kill_all_in(&cgroup_path);
+                })?)
+            }
+            IdRange::Lease(_) => None,
+        };
         tracing::info!(name = %config.name, pid, ip = %container_ip, host_uid = workload_uid, "Native container started");
         Ok(Self {
+            _firewall: firewall,
             pid: pid as u32,
             name: config.name.clone(),
             process,

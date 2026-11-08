@@ -179,6 +179,10 @@ first commit.
 
 ### Fixed
 
+- Native and microVM agents' firewall is checked every 2 seconds by the
+  process holding the agent. Rules removed outside qontain (a firewalld
+  reload, `iptables -F`) are logged at error and restored; if they cannot
+  be, the agent is killed. Before, isolation silently failed open.
 - Broker: `run` and `compose up` honour `QONTAIN_BROKER_TOKEN` (and
   `QONTAIN_METRICS_AUTH`) and give the token to their agents as
   `QONTAIN_BROKER_TOKEN`; before, only `qontain broker` did, and a run's

@@ -178,16 +178,22 @@ impl Cgroup {
     /// SIGKILL every process in the cgroup: cgroup.kill (Linux 5.14+), or
     /// each pid in cgroup.procs on older kernels.
     fn kill_all(&self) {
-        if fs::write(self.path.join("cgroup.kill"), "1").is_ok() {
-            return;
-        }
-        if let Ok(procs) = fs::read_to_string(self.path.join("cgroup.procs")) {
-            for pid in procs
-                .lines()
-                .filter_map(|l| l.trim().parse::<libc::pid_t>().ok())
-            {
-                unsafe { libc::kill(pid, libc::SIGKILL) };
-            }
+        kill_all_in(&self.path);
+    }
+}
+
+/// [`Cgroup::kill_all`] for the cgroup at `path`, from a thread that does
+/// not own it.
+pub(crate) fn kill_all_in(path: &Path) {
+    if fs::write(path.join("cgroup.kill"), "1").is_ok() {
+        return;
+    }
+    if let Ok(procs) = fs::read_to_string(path.join("cgroup.procs")) {
+        for pid in procs
+            .lines()
+            .filter_map(|l| l.trim().parse::<libc::pid_t>().ok())
+        {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
         }
     }
 }
