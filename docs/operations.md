@@ -153,7 +153,7 @@ platform you already have.
 | `QONTAIN_REGISTRY_USER`, `QONTAIN_REGISTRY_PASSWORD` | Registry credentials for `QONTAIN_REGISTRY_HOST`. |
 | `QONTAIN_MICROVM_NETWORK` | Set to `vsock` on Linux to run microVMs without a network device, as on macOS. For testing the macOS model on Linux; the default (TSI) mode is the one the security model describes. |
 | `QONTAIN_GUEST` | Path to the `qontain-guest` helper for vsock-only microVMs (default: next to the qontain binary). |
-| `QONTAIN_MACOS_SANDBOX` | Set to `1` on macOS to confine each VMM with a sandbox profile. Opt-in. |
+| `QONTAIN_MACOS_SANDBOX` | macOS: each VMM is confined with a sandbox profile; set to `0` to turn it off. |
 | `QONTAIN_HOME` | The state directory, used as is instead of `~/.qontain` (including under sudo). Absolute path. See "State is node-local" above. |
 | `QONTAIN_MOCK_RUNTIME=1` | Run without a real backend (used by tests). |
 

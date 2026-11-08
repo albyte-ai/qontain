@@ -40,6 +40,20 @@ pub enum VmmView {
     Minimal,
 }
 
+/// virtio-fs shares directories only. Sharing a file's parent instead
+/// would hand the agent everything beside it, so a file volume is refused.
+pub fn check_shareable(host: &str, container: &str) -> anyhow::Result<()> {
+    let meta = std::fs::metadata(host)
+        .map_err(|e| anyhow::anyhow!("volume {container}: cannot read {host}: {e}"))?;
+    if !meta.is_dir() {
+        anyhow::bail!(
+            "volume {container}: {host} is not a directory; this microVM shares only \
+             directories with its guest. Put the file in a directory of its own and mount that"
+        );
+    }
+    Ok(())
+}
+
 /// Address an agent's broker socket is attributed to. 0.0.0.0/8 is never a
 /// real TCP source, so it cannot be confused with an agent on the IP path.
 /// There are only 254² of them, so a start checks that no live agent
@@ -211,6 +225,18 @@ pub fn plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_volumes_are_refused_and_directories_shared() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.json");
+        std::fs::write(&file, "{}").unwrap();
+        let check = |host: &Path| check_shareable(&host.display().to_string(), "/app/config.json");
+        let err = check(&file).unwrap_err().to_string();
+        assert!(err.contains("not a directory"), "{err}");
+        check(dir.path()).unwrap();
+        assert!(check(&dir.path().join("missing")).is_err());
+    }
 
     fn volume(host: &str, guest: &str, read_only: bool) -> Volume {
         Volume {

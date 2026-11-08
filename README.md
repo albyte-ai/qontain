@@ -291,7 +291,7 @@ replay read.
 | Host services | Broker only | Broker only | Unreachable | Broker only, when run as root on Linux |
 | Published ports | `127.0.0.1` | `127.0.0.1` | `127.0.0.1` | `127.0.0.1` |
 | Allowlist, budgets, wires, recorder | Yes | Yes | Yes | Yes |
-| Process confinement | Namespaces, seccomp, dedicated uid | Same, around the VMM | VMM sandbox (opt-in) | Docker seccomp, no capabilities |
+| Process confinement | Namespaces, seccomp, dedicated uid | Same, around the VMM | VMM sandbox profile | Docker seccomp, no capabilities |
 
 Limitations:
 
@@ -304,9 +304,10 @@ Limitations:
   network device. Its VMM runs in the namespace sandbox with no network at
   all and a minimal filesystem view, so it needs root. It is
   there to test the macOS model on Linux.
-- **The macOS VMM is not sandboxed by default.** `QONTAIN_MACOS_SANDBOX=1`
-  confines it (no IP networking, no new programs, writes only to the agent's
-  own files); it is opt-in until verified on more Macs.
+- **The macOS VMM sandbox is a profile, not namespaces.** It denies the
+  VMM IP networking, new programs and writes outside the agent's own files,
+  but it reads the host as your user does. `QONTAIN_MACOS_SANDBOX=0` turns
+  it off.
 - **Credentials cover HTTP headers only.** The broker holds keys for
   allowlisted API hosts. Anything passed with `-e` or `env:` is readable by
   the agent, and hosts without a configured credential get the agent's own
@@ -364,7 +365,7 @@ Details and all environment variables: [docs/operations.md](docs/operations.md).
 |---|---|---|---|
 | Linux x86_64 (Intel, AMD) | Yes | Yes (KVM) | EC2 c8i.large (nested) and c6a.metal |
 | Linux arm64 (Graviton, Ampere) | Yes | Yes (KVM) | EC2 c7g.metal |
-| macOS, Apple Silicon (14+) | No | Yes (Hypervisor.framework) | An Apple Silicon Mac (macOS 26), with and without `QONTAIN_MACOS_SANDBOX=1` |
+| macOS, Apple Silicon (14+) | No | Yes (Hypervisor.framework) | An Apple Silicon Mac (macOS 26), with the VMM sandbox on and off |
 | macOS, Intel | No | No | Docker backend only |
 
 ## Status

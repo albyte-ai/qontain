@@ -9,7 +9,7 @@
 //! bound read-only, so a guest that gains root still cannot write them),
 //! the shared libraries and /dev/kvm, Landlock where the kernel has it,
 //! and the VMM's own seccomp filter. On macOS it is a plain child process,
-//! optionally under a sandbox profile (QONTAIN_MACOS_SANDBOX=1).
+//! under a sandbox profile unless QONTAIN_MACOS_SANDBOX=0.
 
 use super::vsock_plan::{self, Volume, VsockPlan};
 use crate::runtime::microvm;
@@ -62,6 +62,9 @@ pub(crate) async fn start(
         .iter()
         .map(|v| VolumeMount::parse(v))
         .collect::<Result<_>>()?;
+    for mount in &mounts {
+        vsock_plan::check_shareable(&mount.host, &mount.container)?;
+    }
     let run_dir = paths.run_dir(&config.name);
     let root = BlockingDrop::new({
         let (image, run_dir) = (image.clone(), run_dir.clone());
