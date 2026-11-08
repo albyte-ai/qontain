@@ -424,6 +424,7 @@ does not fall back on a missing tag or an invalid image.
 
 [Features](docs/features.md) · [Operations](docs/operations.md) ·
 [macOS](docs/macos.md) · [macOS design](docs/design/macos-microvm.md) ·
+[Multi-broker budgets (proposal)](docs/design/multi-node-budgets.md) ·
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
 ## License

@@ -53,7 +53,8 @@ There is **no shared/replicated store and no cross-node coordination.** Two
 qontain processes on different hosts do not see each other's agents, usage,
 or budgets. Budgets, metering, and the aggregate circuit breaker are
 enforced **per broker process**, so run one broker per trust/accounting
-boundary and scope budgets to it.
+boundary and scope budgets to it. A proposal for sharing budgets across
+brokers: [design/multi-node-budgets.md](design/multi-node-budgets.md).
 
 **Failure semantics (by design):**
 - **Broker/supervisor crash** drops in-flight egress *reservations* (those
