@@ -3,6 +3,7 @@
 
 use super::Budget;
 use super::compose::{WireSpec, validate_wires};
+use super::credentials::{CredentialMap, validate_credentials, validate_unmetered};
 use super::name::AgentName;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -37,6 +38,13 @@ pub struct AgentConfig {
     pub tools: Vec<String>,
     #[serde(default)]
     pub budget: Option<Budget>,
+    /// Upstream credentials the broker injects, by allowlisted host; the
+    /// secrets are read from the broker's environment or files at start.
+    #[serde(default)]
+    pub credentials: CredentialMap,
+    /// Provider endpoints allowed under a budget although unmetered.
+    #[serde(default)]
+    pub unmetered: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -107,6 +115,8 @@ impl BrokerConfig {
             if let Some(budget) = &agent.budget {
                 budget.validate().map_err(context)?;
             }
+            validate_credentials(&agent.credentials, &agent.outbound).map_err(context)?;
+            validate_unmetered(&agent.unmetered, Some(&agent.outbound)).map_err(context)?;
         }
         let wires: Vec<WireSpec> = self.wires.iter().map(WireConfig::wire_spec).collect();
         validate_wires(&wires, |agent| names.contains(agent))?;
@@ -207,6 +217,29 @@ wires:
             "agents:\n  - name: a\n    source_ips: [10.0.0.1]\nwires:\n  - from: a.out\n    to: a\n    to_addr: nowhere\n",
         );
         assert!(e.contains("host:port"), "{e}");
+    }
+
+    #[test]
+    fn credentials_and_unmetered_need_an_allowlisted_host() {
+        let cfg = BrokerConfig::parse(
+            "agents:\n  - name: a\n    source_ips: [10.0.0.1]\n    outbound: [api.openai.com]\n    credentials:\n      api.openai.com: {header: authorization, scheme: Bearer, from_env: OPENAI_API_KEY}\n    unmetered: [api.openai.com/v1/batches]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.agents[0].credentials["api.openai.com"].header,
+            "authorization"
+        );
+        let e = err(
+            "agents:\n  - name: a\n    source_ips: [10.0.0.1]\n    credentials:\n      api.openai.com: {header: authorization, from_env: K}\n",
+        );
+        assert!(
+            e.contains("agent 'a'") && e.contains("outbound allowlist"),
+            "{e}"
+        );
+        let e = err(
+            "agents:\n  - name: a\n    source_ips: [10.0.0.1]\n    unmetered: [api.openai.com/v1]\n",
+        );
+        assert!(e.contains("outbound allowlist"), "{e}");
     }
 
     #[test]

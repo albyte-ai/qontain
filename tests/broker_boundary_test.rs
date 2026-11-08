@@ -53,6 +53,7 @@ async fn broker_allowing(hosts: Vec<String>) -> (SocketAddr, tempfile::TempDir) 
             allowed_hosts: hosts,
             budget: None,
             tools_allowed: vec![],
+            ..Default::default()
         })
         .await
         .unwrap();

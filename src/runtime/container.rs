@@ -763,6 +763,7 @@ mod tests {
             max_cost_usd: None,
             max_duration_secs: None,
             max_tool_calls: None,
+            max_concurrent_requests: None,
             on_exceed: Default::default(),
         });
         runtime.state.register_agent(agent).unwrap();

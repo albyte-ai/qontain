@@ -37,6 +37,7 @@ async fn post(max_body_bytes: Option<usize>, len: usize) -> (u16, String, tempfi
             allowed_hosts: vec![format!("127.0.0.1:{}", up.port())],
             budget: None,
             tools_allowed: vec![],
+            ..Default::default()
         })
         .await
         .unwrap();

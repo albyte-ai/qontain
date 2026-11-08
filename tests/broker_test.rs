@@ -50,6 +50,7 @@ fn policy(upstream: &SocketAddr, budget: Option<Budget>) -> AgentPolicy {
         allowed_hosts: vec![format!("127.0.0.1:{}", upstream.port())],
         budget,
         tools_allowed: vec!["web-search".into()],
+        ..Default::default()
     }
 }
 
@@ -137,6 +138,7 @@ async fn broker_denies_request_once_token_budget_exhausted() {
         max_cost_usd: None,
         max_duration_secs: None,
         max_tool_calls: None,
+        max_concurrent_requests: None,
         on_exceed: BudgetAction::Stop,
     };
     let broker = start_broker(usage_path.clone(), vec![policy(&upstream, Some(budget))]).await;
@@ -176,6 +178,7 @@ async fn a_request_whose_own_estimate_exceeds_the_budget_is_denied() {
         max_cost_usd: None,
         max_duration_secs: None,
         max_tool_calls: None,
+        max_concurrent_requests: None,
         on_exceed: BudgetAction::Stop,
     };
     let broker = start_broker(
@@ -221,6 +224,7 @@ async fn broker_denies_on_cost_budget() {
         max_cost_usd: Some(1.0),
         max_duration_secs: None,
         max_tool_calls: None,
+        max_concurrent_requests: None,
         on_exceed: BudgetAction::Stop,
     };
     let broker = start_broker(usage_path, vec![policy(&upstream, Some(budget))]).await;
@@ -309,6 +313,7 @@ async fn allowlisted_domains_do_not_admit_lookalike_hosts() {
             allowed_hosts: vec!["anthropic.com".into()],
             budget: None,
             tools_allowed: vec![],
+            ..Default::default()
         }],
     )
     .await;
@@ -451,6 +456,7 @@ async fn huge_response_body_is_truncated_in_recorder_but_relayed_whole() {
             allowed_hosts: vec![format!("127.0.0.1:{}", up.port())],
             budget: None,
             tools_allowed: vec![],
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -558,6 +564,7 @@ async fn requests_during_registration_wait_for_the_agent_policy() {
             allowed_hosts: vec![],
             budget: None,
             tools_allowed: vec![],
+            ..Default::default()
         })
         .await
         .unwrap();

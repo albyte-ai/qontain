@@ -69,9 +69,11 @@ async fn over_budget_request(action: BudgetAction) -> Run {
                 max_cost_usd: None,
                 max_duration_secs: None,
                 max_tool_calls: None,
+                max_concurrent_requests: None,
                 on_exceed: action,
             }),
             tools_allowed: vec![],
+            ..Default::default()
         })
         .await
         .unwrap();
