@@ -2,7 +2,7 @@
 name = "qontain-sdk"
 version = "0.1.0"
 edition = "2024"
-description = "SDK for building agents that run inside qontain containers"
+description = "SDK for agents running under qontain: brokered tools, wires and typed refusals"
 license = "Apache-2.0"
 
 [dependencies]
