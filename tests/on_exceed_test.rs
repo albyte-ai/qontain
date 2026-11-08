@@ -71,6 +71,7 @@ async fn over_budget_request(action: BudgetAction) -> Run {
                 max_tool_calls: None,
                 max_concurrent_requests: None,
                 on_exceed: action,
+                ..Default::default()
             }),
             tools_allowed: vec![],
             ..Default::default()

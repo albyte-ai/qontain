@@ -110,8 +110,9 @@ pub(super) fn admit(
             over_budget: false,
         });
     };
-    let reserved = usage.try_reserve_egress(
+    let reserved = usage.try_reserve_egress_in(
         agent,
+        budget.period,
         budget.max_tokens,
         budget.max_cost_usd,
         estimate.tokens(),

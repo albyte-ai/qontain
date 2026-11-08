@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {
     #[serde(default)]
@@ -16,8 +16,44 @@ pub struct Budget {
     /// estimate, so this bounds how far a burst can overshoot the budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrent_requests: Option<u32>,
+    /// Egress requests admitted per minute (a token bucket that refills
+    /// continuously); more are refused with 429 and `Retry-After`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests_per_minute: Option<u32>,
+    /// Estimated tokens admitted per minute, on the estimate budget
+    /// admission uses; refused with 429 and `Retry-After`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_per_minute: Option<u64>,
+    /// Apply `max_tokens` and `max_cost_usd` per UTC calendar day or month,
+    /// across runs, instead of per run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period: Option<BudgetPeriod>,
     #[serde(default = "default_action")]
     pub on_exceed: BudgetAction,
+}
+
+/// A calendar period (UTC) a budget's spend limits apply to.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum BudgetPeriod {
+    Day,
+    Month,
+}
+
+impl BudgetPeriod {
+    /// The period containing `secs` since the epoch: `day:2026-11-08` or
+    /// `month:2026-11`.
+    pub fn key_at(self, secs: u64) -> String {
+        let (y, m, d) = crate::state::clock::utc_date(secs);
+        match self {
+            BudgetPeriod::Day => format!("day:{y:04}-{m:02}-{d:02}"),
+            BudgetPeriod::Month => format!("month:{y:04}-{m:02}"),
+        }
+    }
+
+    pub fn current_key(self) -> String {
+        self.key_at(crate::state::clock::now_secs())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -67,10 +103,18 @@ impl Budget {
                 "max_concurrent_requests",
                 self.max_concurrent_requests.map(u64::from),
             ),
+            (
+                "requests_per_minute",
+                self.requests_per_minute.map(u64::from),
+            ),
+            ("tokens_per_minute", self.tokens_per_minute),
         ] {
             if value == Some(0) {
                 anyhow::bail!("budget {field} must be greater than 0");
             }
+        }
+        if self.period.is_some() && !self.limits_spend() {
+            anyhow::bail!("budget period applies to max_tokens and max_cost_usd; set one of them");
         }
         Ok(())
     }
@@ -265,6 +309,27 @@ mod tests {
         assert_eq!(b.concurrency_limit(), 2);
         assert!(b.limits_spend());
         assert!(budget("max_tokens: 1").unwrap().limits_spend());
+    }
+
+    #[test]
+    fn rate_limits_and_periods_are_validated() {
+        for yaml in [
+            "requests_per_minute: 0",
+            "tokens_per_minute: 0",
+            "period: day",
+            "period: day\nmax_tool_calls: 3",
+            "period: week\nmax_tokens: 1",
+        ] {
+            assert!(budget(yaml).is_err(), "{yaml} accepted");
+        }
+        let b = budget(
+            "max_cost_usd: 5\nperiod: month\nrequests_per_minute: 60\ntokens_per_minute: 1000",
+        )
+        .unwrap();
+        assert_eq!(b.period, Some(BudgetPeriod::Month));
+        assert_eq!(b.requests_per_minute, Some(60));
+        assert_eq!(BudgetPeriod::Day.key_at(1_440_938_160), "day:2015-08-30");
+        assert_eq!(BudgetPeriod::Month.key_at(1_440_938_160), "month:2015-08");
     }
 
     #[test]

@@ -184,7 +184,10 @@ pub(super) async fn handle_egress(
             over_budget,
         }) => (reservation, over_budget),
         Ok(Admission::Denied) => {
-            let used = state.usage.current(agent);
+            let used = match budget.and_then(|b| b.period) {
+                Some(period) => state.usage.current_period(agent, period),
+                None => state.usage.current(agent),
+            };
             tracing::warn!(%req_id, %agent, tokens = used.total_tokens(), cost = used.cost_usd, "Egress denied: budget exhausted");
             state.metrics.denied(Surface::Egress);
             state.log(
@@ -208,6 +211,33 @@ pub(super) async fn handle_egress(
             return deny(StatusCode::INTERNAL_SERVER_ERROR, "usage store unavailable");
         }
     };
+    // Rate limits take the same estimate, for requests the budget counts.
+    let rate_tokens = if admit_budget.is_some() && estimate.generation {
+        estimate.tokens()
+    } else {
+        0
+    };
+    if let Some(b) = budget
+        && let Err(limited) = state.rates.admit(agent, b, rate_tokens)
+    {
+        if let Some(id) = reservation {
+            state.usage.release_egress(agent, id);
+        }
+        let mut response = refuse(
+            agent,
+            Outcome::DeniedBudget,
+            "rate_limited",
+            StatusCode::TOO_MANY_REQUESTS,
+            &format!(
+                "rate limited: this agent's budget.{} is used up; retry in {}s",
+                limited.what, limited.retry_after_secs
+            ),
+        );
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, limited.retry_after_secs.into());
+        return response;
+    }
     if over_budget {
         tracing::warn!(%req_id, %agent, %host, "Budget exceeded (on_exceed=warn): allowing request");
     }
@@ -251,6 +281,7 @@ pub(super) async fn handle_egress(
             tracing::error!(%req_id, %agent, url = %target, error = %e.without_url(), "Upstream request failed");
             state.metrics.upstream_error(Surface::Egress);
             release(reservation);
+            state.rates.refund_tokens(agent, rate_tokens);
             return deny(StatusCode::BAD_GATEWAY, "upstream request failed");
         }
     };
@@ -279,6 +310,8 @@ pub(super) async fn handle_egress(
         bytes_out,
         provider: endpoint.provider(),
         credential: credential.cloned(),
+        period: budget.and_then(|b| b.period),
+        rate_tokens,
         _slot: slot,
         _refresher: refresher,
     };
@@ -339,6 +372,10 @@ struct Meter {
     provider: Option<&'static str>,
     /// The held credential the broker set on the request, if any.
     credential: Option<super::Credential>,
+    /// The calendar period the budget's spend limits apply to, if any.
+    period: Option<crate::spec::BudgetPeriod>,
+    /// Tokens taken from the agent's per-minute bucket on the estimate.
+    rate_tokens: u64,
     /// The agent's concurrency slot, held until the response is metered.
     _slot: Option<Slot>,
     /// Keeps the reservation alive while the response is relayed.
@@ -393,6 +430,19 @@ impl Meter {
         ) {
             tracing::error!(req_id = %self.req_id, agent = %self.agent, error = %e, "Failed to record usage");
         }
+        if let Some(period) = self.period {
+            state.usage.record_period(
+                &self.agent,
+                period,
+                usage.prompt_tokens,
+                usage.completion_tokens,
+                usage.cost_usd,
+            );
+        }
+        state.rates.refund_tokens(
+            &self.agent,
+            self.rate_tokens.saturating_sub(usage.total_tokens()),
+        );
         state
             .metrics
             .add_usage(usage.prompt_tokens, usage.completion_tokens, usage.cost_usd);

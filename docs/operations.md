@@ -42,7 +42,7 @@ directory, so root never trusts that user's files.
 | Path | Contents | Written by |
 |------|----------|------------|
 | `~/.qontain/state.json` | Running agents (id, pid, ports, container IP) | runtime |
-| `~/.qontain/usage.json` | Per-agent token/cost/tool/byte totals for the current run (reset when a live `compose up` starts) | egress broker (atomic write + advisory `flock`) |
+| `~/.qontain/usage.json` | Per-agent token/cost/tool/byte totals for the current run (reset when a live `compose up` starts), and per-agent totals for the current UTC day and month for budgets with a `period` (not reset) | egress broker (atomic write + advisory `flock`) |
 | `~/.qontain/events/<run>.jsonl` | Flight recorder (append-only, newest 100 runs kept) | broker |
 | `~/.qontain/supervisors/*.json` | Detached-supervisor registry | `compose up --detach` |
 | `~/.qontain/run/<agent>/` | One directory per live agent: a vsock microVM's own root (an overlay or copy of the cached image, with the guest helper installed in it), its broker and published-port sockets, and the name claim held while it starts. Removed when the agent stops; leftovers of crashed runs are reconciled on the next start. Native agents' writable layers live under `/run/qontain/layers/<agent>` instead. | runtime |
@@ -307,6 +307,23 @@ fail-closed:
   egress requests in flight (default 16); more are refused with `429`
   (reason `concurrency_limit`). Requests are admitted on their estimates, so
   this bounds how far a burst can overshoot when actual usage exceeds them.
+- `budget.requests_per_minute` and `budget.tokens_per_minute` rate-limit a
+  budgeted agent's egress with token buckets that hold one minute's worth
+  and refill continuously. Every request takes one from the request bucket;
+  a request the budget counts takes its admission estimate (prompt size
+  plus output limit) from the token bucket, and what its metered usage
+  came in under the estimate is given back. A request larger than the whole
+  token bucket is admitted only when the bucket is full, and leaves it in
+  debt. A refused request gets `429` with a `Retry-After` header (whole
+  seconds) and is recorded as `egress_denied` with reason `rate_limited`,
+  whatever `on_exceed` says. The buckets are per broker process and start
+  full.
+- `budget.period: day` or `month` makes `max_tokens` and `max_cost_usd`
+  apply per UTC calendar day or month, across runs: that usage is kept in
+  `usage.json` under `periods` (only the current day's and month's), and a
+  new `compose up` does not reset it, while per-run usage still starts from
+  zero. `max_tool_calls` and `max_duration_secs` stay per run. A response is
+  counted in the period it finished in.
 - A request's reservation is refreshed while its response is still being
   relayed, so a long stream keeps counting against the budget until it is
   metered; only a reservation nobody refreshes (its request died) expires

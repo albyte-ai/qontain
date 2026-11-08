@@ -765,6 +765,7 @@ mod tests {
             max_tool_calls: None,
             max_concurrent_requests: None,
             on_exceed: Default::default(),
+            ..Default::default()
         });
         runtime.state.register_agent(agent).unwrap();
         let info = runtime.inspect("budgeted").await.unwrap();

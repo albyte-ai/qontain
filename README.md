@@ -337,6 +337,8 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
   the broker cannot meter (batch APIs, file uploads) is refused with `403`
   unless listed in `permissions.network.unmetered`. Each budgeted agent may
   have at most 16 requests in flight (`budget.max_concurrent_requests`).
+  `budget.requests_per_minute` and `tokens_per_minute` rate-limit it, and
+  `budget.period: day|month` makes spend limits span runs.
 - **Kill switches.** `qontain kill-all` stops every agent on a host. A circuit
   breaker halts all egress at a combined spend ceiling and can be reset only
   with the operator's `QONTAIN_CONTROL_TOKEN`.
