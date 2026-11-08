@@ -296,21 +296,46 @@ wires:
     );
 }
 
-#[test]
-fn reset_run_budgets_zeroes_only_the_run_agents() {
+#[tokio::test]
+async fn a_refused_duplicate_compose_up_leaves_the_live_agents_usage_alone() {
+    isolated_home();
     let dir = tempfile::tempdir().unwrap();
-    let usage =
-        qontain::state::usage::UsageStore::with_path(dir.path().join("usage.json")).unwrap();
+    let paths = qontain::runtime::RuntimePaths::new(dir.path());
+    let me = std::process::id();
+    qontain::state::StateStore::with_path(paths.state_file())
+        .unwrap()
+        .register_agent(qontain::state::AgentState {
+            id: "live".into(),
+            name: "worker".into(),
+            pid: me,
+            pid_start_time: qontain::runtime::process::ProcessIdentity::capture(me).start_time,
+            isolation: "native".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let usage_file = dir.path().join("usage.json");
+    let usage = qontain::state::usage::UsageStore::with_path(usage_file.clone()).unwrap();
     usage.record("worker", 100, 50, 0.25, 0, 0).unwrap();
     usage.record_tool_call("worker").unwrap();
-    usage.record("bystander", 7, 0, 0.0, 0, 0).unwrap();
+    usage.record("first", 7, 0, 0.0, 0, 0).unwrap();
+    usage.flush().unwrap();
 
-    Orchestrator::reset_run_budgets(&usage, &["worker".to_string()]).unwrap();
+    let runtime = Arc::new(qontain::runtime::ContainerRuntime::with_paths(paths).unwrap());
+    let compose = ComposeSpec::parse(
+        "agents:\n  worker:\n    image: alpine:3.22\n    isolation: container\n",
+    )
+    .unwrap();
+    let err = Orchestrator::with_runtime(runtime)
+        .resetting_usage_in(usage_file.clone())
+        .up(&compose, true)
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("already running"), "{err:#}");
 
     let worker = usage.get("worker").unwrap();
-    assert_eq!(worker.total_tokens(), 0);
-    assert_eq!(worker.tool_calls, 0);
-    assert_eq!(usage.get("bystander").unwrap().prompt_tokens, 7);
+    assert_eq!(worker.total_tokens(), 150);
+    assert_eq!(worker.tool_calls, 1);
+    assert_eq!(usage.get("first").unwrap().prompt_tokens, 7);
 }
 
 #[test]

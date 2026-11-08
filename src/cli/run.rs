@@ -73,12 +73,14 @@ pub async fn execute(args: RunArgs) -> anyhow::Result<()> {
     // Installed before anything starts: until then SIGINT/SIGTERM kill the
     // process on the spot and leave the sandbox and broker behind.
     let mut signals = StopSignals::register()?;
-    let session = if qontain::mode::mock_runtime() {
-        None
+    let (session, reset_usage) = if qontain::mode::mock_runtime() {
+        (None, None)
     } else {
-        // Budgets are per run, as in compose.
-        qontain::state::usage::UsageStore::new()?.reset(instance_name)?;
-        Some(BrokerSession::start_for_run().await?)
+        // Budgets are per run, as in compose: reset once the name is ours.
+        (
+            Some(BrokerSession::start_for_run().await?),
+            Some(qontain::state::usage::UsageStore::default_path()?),
+        )
     };
 
     let config = StartConfig {
@@ -87,6 +89,7 @@ pub async fn execute(args: RunArgs) -> anyhow::Result<()> {
         env: args.env.clone(),
         network: None,
         broker: session.as_ref().map(BrokerSession::handle),
+        reset_usage,
     };
 
     // Held until the policy is registered; a failed start drops it and ends
