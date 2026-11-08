@@ -108,8 +108,10 @@ pub struct AgentService {
     pub volumes: Vec<String>,
     #[serde(default)]
     pub depends_on: Vec<String>,
-    #[serde(default)]
-    pub tools: Vec<String>,
+    /// Broker tools the agent may call. Absent: a qontain-built image's own
+    /// (see `accept_image_policy`), else none; `[]`: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<String>>,
     /// Not implemented; a non-empty list is refused by validation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub networks: Vec<String>,
@@ -125,10 +127,16 @@ pub struct AgentService {
     /// become healthy before starting agents that depend on this one.
     #[serde(default)]
     pub healthcheck: Option<HealthCheck>,
-    /// Outbound hostname allowlist enforced by the egress broker (and the
-    /// native backend's firewall). Empty means no external egress.
-    #[serde(default)]
-    pub outbound: Vec<String>,
+    /// Outbound hostname allowlist enforced by the egress broker. Absent:
+    /// a qontain-built image's own (see `accept_image_policy`), else none;
+    /// `[]`: no external egress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound: Option<Vec<String>>,
+    /// Grant a qontain-built image the outbound hosts and tools its own
+    /// spec asks for where this service does not set `outbound:` or
+    /// `tools:`. Without it such a service is refused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accept_image_policy: bool,
     /// Sandbox for this agent. Defaults to `container` for compose agents.
     #[serde(default)]
     pub isolation: Option<IsolationType>,
@@ -178,15 +186,36 @@ impl AgentService {
             if let Some(entrypoint) = &self.entrypoint {
                 spec.entrypoint = entrypoint.clone();
             }
-            if !self.tools.is_empty() {
-                spec.tools = self.tools.clone();
+            if let Some(tools) = &self.tools {
+                spec.tools = tools.clone();
                 spec.permissions.tools_allowed.clear();
             }
-            if !self.outbound.is_empty() {
-                spec.permissions.network.outbound = self.outbound.clone();
+            if let Some(outbound) = &self.outbound {
+                spec.permissions.network.outbound = outbound.clone();
             }
             if self.budget.is_some() {
                 spec.budget = self.budget.clone();
+            }
+            let inherited = |own: bool, image: Vec<String>| if own { Vec::new() } else { image };
+            let outbound = inherited(
+                self.outbound.is_some(),
+                spec.permissions.network.outbound.clone(),
+            );
+            let tools = inherited(self.tools.is_some(), spec.broker_tools());
+            if !self.accept_image_policy
+                && let Some(grants) =
+                    super::agent::requested_grants(&outbound, &tools, spec.budget.as_ref())
+            {
+                let unset: Vec<&str> = [("`outbound:`", &outbound), ("`tools:`", &tools)]
+                    .into_iter()
+                    .filter_map(|(field, granted)| (!granted.is_empty()).then_some(field))
+                    .collect();
+                anyhow::bail!(
+                    "Agent '{name}': image {image} asks for {grants}, and qontain does not grant \
+                     an image's own policy. Set {} on the service ([] for none), or add \
+                     `accept_image_policy: true` to grant what the image asks for",
+                    unset.join(" and ")
+                );
             }
             if self.healthcheck.is_some() {
                 spec.healthcheck = self.healthcheck.clone();
@@ -203,7 +232,7 @@ impl AgentService {
                     resources: ResourceLimits::default(),
                 },
                 model: "none".to_string(),
-                tools: self.tools.clone(),
+                tools: self.tools.clone().unwrap_or_default(),
                 ports: Vec::new(),
                 permissions: Default::default(),
                 budget: self.budget.clone(),
@@ -214,7 +243,7 @@ impl AgentService {
                 workdir: None,
                 healthcheck: self.healthcheck.clone(),
             };
-            spec.permissions.network.outbound = self.outbound.clone();
+            spec.permissions.network.outbound = self.outbound.clone().unwrap_or_default();
             spec
         };
         spec.name = name.to_string();
@@ -296,10 +325,10 @@ impl AgentService {
         // checked against it in `to_agent_spec`.
         validate_credential_shapes(&self.credentials).map_err(context)?;
         validate_unmetered(&self.unmetered, None).map_err(context)?;
-        if !self.outbound.is_empty() {
-            super::credentials::validate_credentials(&self.credentials, &self.outbound)
+        if let Some(outbound) = &self.outbound {
+            super::credentials::validate_credentials(&self.credentials, outbound)
                 .map_err(context)?;
-            validate_unmetered(&self.unmetered, Some(&self.outbound)).map_err(context)?;
+            validate_unmetered(&self.unmetered, Some(outbound)).map_err(context)?;
         }
         Ok(())
     }

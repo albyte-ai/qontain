@@ -38,6 +38,29 @@ fn default_action() -> BudgetAction {
 }
 
 impl Budget {
+    /// The limits that are set, for showing to an operator:
+    /// `max_tokens=1000, on_exceed=stop`.
+    pub fn summary(&self) -> String {
+        let mut parts: Vec<String> = [
+            ("max_tokens", self.max_tokens.map(|v| v.to_string())),
+            ("max_cost_usd", self.max_cost_usd.map(|v| v.to_string())),
+            (
+                "max_duration_secs",
+                self.max_duration_secs.map(|v| v.to_string()),
+            ),
+            ("max_tool_calls", self.max_tool_calls.map(|v| v.to_string())),
+            (
+                "max_concurrent_requests",
+                self.max_concurrent_requests.map(|v| v.to_string()),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(field, value)| Some(format!("{field}={}", value?)))
+        .collect();
+        parts.push(format!("on_exceed={:?}", self.on_exceed).to_lowercase());
+        parts.join(", ")
+    }
+
     /// Whether the budget limits tokens or cost: what egress metering
     /// counts against.
     pub fn limits_spend(&self) -> bool {

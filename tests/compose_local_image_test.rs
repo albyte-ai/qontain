@@ -35,10 +35,40 @@ fn compose_starts_from_a_local_agent_image_and_applies_its_own_fields() {
     unsafe { std::env::set_var("HOME", home.path()) };
     let compose = ComposeSpec::parse(
         "agents:\n  from-image:\n    image: imaged:2.0\n    budget: {max_tool_calls: 1}\n\
+         \x20   accept_image_policy: true\n\
          \x20 overridden:\n    image: imaged:2.0\n    isolation: container\n    tools: [calc]\n\
-         \x20   outbound: [api.openai.com]\n  plain:\n    image: python:3.12-slim\n",
+         \x20   outbound: [api.openai.com]\n  plain:\n    image: python:3.12-slim\n\
+         \x20 unaccepted:\n    image: imaged:2.0\n\
+         \x20 tools-inherited:\n    image: imaged:2.0\n    outbound: []\n\
+         \x20 narrowed:\n    image: imaged:2.0\n    outbound: []\n    tools: []\n",
     )
     .unwrap();
+
+    let err = compose.agents["unaccepted"]
+        .to_agent_spec("unaccepted")
+        .unwrap_err()
+        .to_string();
+    for needle in [
+        "imaged:2.0",
+        "[api.anthropic.com]",
+        "tools [search]",
+        "max_tool_calls=5",
+        "Set `outbound:` and `tools:`",
+        "accept_image_policy: true",
+    ] {
+        assert!(err.contains(needle), "{needle}: {err}");
+    }
+    let err = compose.agents["tools-inherited"]
+        .to_agent_spec("tools-inherited")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Set `tools:` on the service"), "{err}");
+    assert!(err.contains("outbound hosts []"), "{err}");
+    let spec = compose.agents["narrowed"]
+        .to_agent_spec("narrowed")
+        .unwrap();
+    assert!(spec.permissions.network.outbound.is_empty());
+    assert!(spec.broker_tools().is_empty());
 
     let spec = compose.agents["from-image"]
         .to_agent_spec("from-image")
