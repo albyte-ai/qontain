@@ -31,6 +31,7 @@ async fn metrics_endpoint_counts_egress_and_denials_and_tokens() {
             allowed_hosts: vec![format!("127.0.0.1:{}", up.port())],
             budget: None,
             tools_allowed: vec![],
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -106,6 +107,7 @@ async fn channel_and_tool_requests_are_counted_like_egress() {
             allowed_hosts: vec![],
             budget: None,
             tools_allowed: vec!["missing".into()],
+            ..Default::default()
         })
         .await
         .unwrap();

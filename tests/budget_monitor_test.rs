@@ -48,6 +48,7 @@ fn duration_budget(action: BudgetAction) -> Budget {
         max_cost_usd: None,
         max_duration_secs: Some(1),
         max_tool_calls: None,
+        max_concurrent_requests: None,
         on_exceed: action,
     }
 }
@@ -192,6 +193,7 @@ async fn monitor_leaves_agent_alone_when_under_budget() {
         max_cost_usd: None,
         max_duration_secs: Some(3600),
         max_tool_calls: None,
+        max_concurrent_requests: None,
         on_exceed: BudgetAction::Stop,
     };
 
@@ -232,6 +234,7 @@ async fn monitor_enforces_token_budget_from_usage_store() {
         max_cost_usd: None,
         max_duration_secs: None, // ONLY token budget -> proves non-duration path
         max_tool_calls: None,
+        max_concurrent_requests: None,
         on_exceed: BudgetAction::Stop,
     };
 

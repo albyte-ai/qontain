@@ -108,13 +108,7 @@ pub async fn execute(args: RunArgs) -> anyhow::Result<()> {
                 broker_session::register_agent_policy(
                     session.broker(),
                     state,
-                    AgentPolicy {
-                        agent_name: instance_name.to_string(),
-                        source_ips: vec![],
-                        allowed_hosts: spec.permissions.network.outbound.clone(),
-                        budget: spec.budget.clone(),
-                        tools_allowed: spec.broker_tools(),
-                    },
+                    prepared.policy.clone(),
                 )
                 .await
             }
@@ -159,11 +153,13 @@ pub async fn execute(args: RunArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The validated spec, name and ports a run starts with.
+/// The validated spec, name and ports a run starts with, and the broker
+/// policy (with its credentials read) to register for it.
 struct Prepared {
     spec: AgentSpec,
     name: AgentName,
     ports: Vec<String>,
+    policy: AgentPolicy,
 }
 
 /// Everything that can be checked before anything starts: the spec with
@@ -205,7 +201,15 @@ fn prepare(args: &RunArgs) -> anyhow::Result<Prepared> {
             _ => anyhow::bail!("--env {env:?} must be KEY=VALUE"),
         }
     }
-    Ok(Prepared { spec, name, ports })
+    // Credentials are read here, before anything starts: a missing secret
+    // fails the run up front.
+    let policy = broker_session::agent_policy(name.as_str(), &spec, &args.env)?;
+    Ok(Prepared {
+        spec,
+        name,
+        ports,
+        policy,
+    })
 }
 
 /// `<spec name>-<8 hex>`, shortening the spec name to stay a valid name.
@@ -237,6 +241,7 @@ fn effective_budget(spec: &AgentSpec, args: &RunArgs) -> anyhow::Result<Option<B
             max_cost_usd: None,
             max_duration_secs: None,
             max_tool_calls: None,
+            max_concurrent_requests: None,
             on_exceed: Default::default(),
         });
         if let Some(tokens) = args.budget_tokens {

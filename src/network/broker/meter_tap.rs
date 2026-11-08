@@ -84,8 +84,13 @@ impl Tap {
     pub fn charge(&mut self, estimate: &Estimate, billable: bool) -> Charge {
         let complete = !self.truncated();
         let tail = self.tail.make_contiguous();
-        let metered =
-            metering::extract_usage_from_parts(&self.head, tail, complete, self.event_stream);
+        let metered = metering::extract_usage_from_parts_with_model(
+            &self.head,
+            tail,
+            complete,
+            self.event_stream,
+            estimate.model.as_deref(),
+        );
         match metered {
             Some(usage) => Charge {
                 usage,
@@ -118,6 +123,7 @@ mod tests {
             output_tokens: 90,
             cost: 0.5,
             generation,
+            model: None,
         }
     }
 

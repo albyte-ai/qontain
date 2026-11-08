@@ -347,6 +347,7 @@ async fn agent_policies_register_by_sandbox_address_and_end_the_wait() {
         allowed_hosts: vec!["api.anthropic.com".into()],
         budget: None,
         tools_allowed: vec![],
+        ..Default::default()
     };
     let state = |ip: Option<&str>| AgentState {
         id: "id".into(),

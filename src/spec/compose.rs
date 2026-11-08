@@ -3,6 +3,7 @@ use super::agent::{
     AgentSpec, HealthCheck, IsolationType, PortMapping, ResourceLimits, RuntimeConfig, VolumeMount,
     validate_ports,
 };
+use super::credentials::{CredentialMap, validate_credential_shapes, validate_unmetered};
 use super::name::{AgentName, parse_wire_source};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -131,6 +132,14 @@ pub struct AgentService {
     /// Sandbox for this agent. Defaults to `container` for compose agents.
     #[serde(default)]
     pub isolation: Option<IsolationType>,
+    /// Broker-held upstream credentials by allowlisted host, as a
+    /// Qontainfile's `permissions.network.credentials`.
+    #[serde(default, skip_serializing_if = "CredentialMap::is_empty")]
+    pub credentials: CredentialMap,
+    /// Provider endpoints allowed under a budget although unmetered, as a
+    /// Qontainfile's `permissions.network.unmetered`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmetered: Vec<String>,
 }
 
 /// Accepted only so a non-empty `networks:` can be refused with a clear
@@ -210,6 +219,10 @@ impl AgentService {
         };
         spec.name = name.to_string();
         spec.volumes.extend(self.volumes.iter().cloned());
+        // Images carry neither (see `AgentSpec::strip_host_access`): only
+        // the compose file grants them.
+        spec.permissions.network.credentials = self.credentials.clone();
+        spec.permissions.network.unmetered = self.unmetered.clone();
         spec.ports = self
             .ports
             .iter()
@@ -278,6 +291,15 @@ impl AgentService {
             if key.is_empty() || key.contains('=') {
                 anyhow::bail!("Agent '{name}': invalid env name {key:?}");
             }
+        }
+        // The outbound allowlist may come from the image, so the hosts are
+        // checked against it in `to_agent_spec`.
+        validate_credential_shapes(&self.credentials).map_err(context)?;
+        validate_unmetered(&self.unmetered, None).map_err(context)?;
+        if !self.outbound.is_empty() {
+            super::credentials::validate_credentials(&self.credentials, &self.outbound)
+                .map_err(context)?;
+            validate_unmetered(&self.unmetered, Some(&self.outbound)).map_err(context)?;
         }
         Ok(())
     }

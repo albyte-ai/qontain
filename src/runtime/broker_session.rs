@@ -1,9 +1,12 @@
 //! The egress broker for one run: started, bound where agents reach it,
 //! and shut down with the session.
 
-use crate::network::broker::{AgentPolicy, EgressBroker, RegistrationGuard, ReplayCache, Wire};
+use crate::network::broker::{
+    AgentPolicy, Credential, EgressBroker, RegistrationGuard, ReplayCache, Wire,
+};
 use crate::runtime::{AbortOnDrop, BrokerHandle};
-use crate::spec::ComposeSpec;
+use crate::spec::credentials::{credential_env_conflicts, resolve_credentials};
+use crate::spec::{AgentSpec, ComposeSpec};
 use crate::state::usage::UsageStore;
 use anyhow::{Context, Result};
 use std::sync::Arc;
@@ -12,6 +15,8 @@ use std::sync::Arc;
 pub struct BrokerSession {
     broker: Arc<EgressBroker>,
     port: u16,
+    /// Replay answers from a recording, so no upstream credential is used.
+    replay: bool,
     _listeners: Vec<AbortOnDrop>,
 }
 
@@ -20,6 +25,15 @@ impl BrokerSession {
     /// optionally enable replay, declare the compose wires, bind, and serve.
     pub async fn start(compose: &ComposeSpec, replay: Option<ReplayCache>) -> Result<Self> {
         let wires = wire_targets(compose)?;
+        // Read every agent's credentials before anything starts, so a
+        // missing secret fails the run instead of a later agent's start.
+        if replay.is_none() {
+            for (name, service) in &compose.agents {
+                resolve_credentials(&service.credentials)
+                    .with_context(|| format!("agent {name}"))?;
+            }
+        }
+        let replaying = replay.is_some();
         let mut broker = EgressBroker::new(UsageStore::new()?)
             .with_control_token(std::env::var("QONTAIN_CONTROL_TOKEN").ok());
         if let Some(cache) = replay {
@@ -68,6 +82,7 @@ impl BrokerSession {
         Ok(Self {
             broker,
             port,
+            replay: replaying,
             _listeners: listeners,
         })
     }
@@ -106,6 +121,61 @@ impl BrokerSession {
     pub fn expect_agent(&self) -> RegistrationGuard {
         self.broker.expect_registration()
     }
+
+    /// The policy to register for an agent of this session; see
+    /// [`agent_policy`]. Replay reads no credentials.
+    pub fn agent_policy(
+        &self,
+        name: &str,
+        spec: &AgentSpec,
+        run_env: &[String],
+    ) -> Result<AgentPolicy> {
+        if self.replay {
+            let mut spec = spec.clone();
+            spec.permissions.network.credentials.clear();
+            return agent_policy(name, &spec, run_env);
+        }
+        agent_policy(name, spec, run_env)
+    }
+}
+
+/// The broker policy for agent `name` running `spec`: its allowlist,
+/// budget, tools and unmetered allowances, and its credentials with their
+/// secrets read now from qontain's environment or files. Fails, naming the
+/// host and the source, if a secret cannot be read.
+///
+/// `run_env` is the agent's `KEY=VALUE` environment from the invocation
+/// (`run -e`, compose `env:`): naming a credential's variable there (or in
+/// the spec's `env`) would hand the agent the very secret the broker holds
+/// for it, so that is warned about.
+pub fn agent_policy(name: &str, spec: &AgentSpec, run_env: &[String]) -> Result<AgentPolicy> {
+    let network = &spec.permissions.network;
+    let env_names = run_env
+        .iter()
+        .map(|e| e.split_once('=').map_or(e.as_str(), |(k, _)| k))
+        .chain(spec.env.keys().map(String::as_str));
+    for var in credential_env_conflicts(&network.credentials, env_names) {
+        let message = format!(
+            "agent {name} is given {var} in its environment, which also holds a credential the \
+             broker injects for it: the agent can read that secret. Drop it from -e / env:"
+        );
+        tracing::warn!("{message}");
+        eprintln!("warning: {message}");
+    }
+    let credentials = resolve_credentials(&network.credentials)
+        .with_context(|| format!("agent {name}"))?
+        .iter()
+        .map(Credential::from_resolved)
+        .collect::<Result<Vec<_>>>()?;
+    Ok(AgentPolicy {
+        agent_name: name.to_string(),
+        source_ips: vec![],
+        allowed_hosts: network.outbound.clone(),
+        budget: spec.budget.clone(),
+        tools_allowed: spec.broker_tools(),
+        credentials,
+        unmetered: network.unmetered.clone(),
+    })
 }
 
 /// Register an agent's egress policy, keyed by its sandbox address so the
