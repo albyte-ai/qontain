@@ -14,6 +14,7 @@ pub enum Surface {
     Egress,
     Channel,
     Tool,
+    Tunnel,
 }
 
 #[derive(Default)]
@@ -28,6 +29,8 @@ pub struct BrokerMetrics {
     egress: SurfaceCounters,
     channel: SurfaceCounters,
     tool: SurfaceCounters,
+    tunnel: SurfaceCounters,
+    tunnel_bytes: AtomicU64,
     prompt_tokens: AtomicU64,
     completion_tokens: AtomicU64,
     cost_micros: AtomicU64,
@@ -55,6 +58,7 @@ impl BrokerMetrics {
             Surface::Egress => &self.egress,
             Surface::Channel => &self.channel,
             Surface::Tool => &self.tool,
+            Surface::Tunnel => &self.tunnel,
         }
     }
 
@@ -72,6 +76,11 @@ impl BrokerMetrics {
     /// could not be reached or read.
     pub fn upstream_error(&self, surface: Surface) {
         saturating_add(&self.surface(surface).upstream_errors, 1);
+    }
+
+    /// Bytes a closed CONNECT tunnel carried, both ways.
+    pub fn tunnel_bytes(&self, up: u64, down: u64) {
+        saturating_add(&self.tunnel_bytes, up.saturating_add(down));
     }
 
     pub fn metering_failed(&self) {
@@ -99,10 +108,12 @@ impl BrokerMetrics {
             ("egress", "Egress requests", &self.egress),
             ("channel", "Channel messages", &self.channel),
             ("tool", "Tool calls", &self.tool),
+            ("tunnel", "CONNECT tunnels", &self.tunnel),
         ] {
             let admitted = match prefix {
                 "egress" => "qontain_egress_requests_total",
                 "channel" => "qontain_channel_messages_total",
+                "tunnel" => "qontain_tunnels_total",
                 _ => "qontain_tool_calls_total",
             };
             counter(
@@ -121,6 +132,11 @@ impl BrokerMetrics {
                 g(&s.upstream_errors).to_string(),
             );
         }
+        counter(
+            "qontain_tunnel_bytes_total",
+            "Bytes carried by closed CONNECT tunnels, both ways (not metered).",
+            g(&self.tunnel_bytes).to_string(),
+        );
         counter(
             "qontain_prompt_tokens_total",
             "Prompt (input) tokens metered across all agents.",
@@ -160,6 +176,8 @@ mod tests {
         m.upstream_error(Surface::Tool);
         m.metering_failed();
         m.add_usage(600, 400, 0.0105);
+        m.admitted(Surface::Tunnel);
+        m.tunnel_bytes(10, 32);
 
         let text = m.render_prometheus();
         for line in [
@@ -173,6 +191,8 @@ mod tests {
             "qontain_prompt_tokens_total 600",
             "qontain_completion_tokens_total 400",
             "qontain_cost_usd_total 0.010500",
+            "qontain_tunnels_total 1",
+            "qontain_tunnel_bytes_total 42",
         ] {
             assert!(
                 text.lines().any(|l| l == line),

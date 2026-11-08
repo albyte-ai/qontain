@@ -6,7 +6,8 @@
 //! Agents address it as `http://<broker>/egress/{host}/{path...}`; the broker
 //! forwards to `https://{host}/{path...}` and relays the response. LLM SDKs
 //! need no code changes: qontain injects e.g.
-//! `ANTHROPIC_BASE_URL=http://<broker>/egress/api.anthropic.com`.
+//! `ANTHROPIC_BASE_URL=http://<broker>/egress/api.anthropic.com`. It is
+//! also an HTTP(S) forward proxy for other tools (see `proxy`).
 
 mod admission;
 mod attribution;
@@ -19,6 +20,7 @@ mod headers;
 mod host;
 mod inflight;
 mod meter_tap;
+mod proxy;
 mod replay;
 mod tools;
 
@@ -115,6 +117,9 @@ struct BrokerState {
     tool_endpoints: HashMap<String, String>,
     max_body_bytes: usize,
     in_flight: Arc<inflight::InFlight>,
+    tunnels: Arc<inflight::InFlight>,
+    tunnel_idle: std::time::Duration,
+    tunnel_max: std::time::Duration,
     /// Test-only host -> address overrides; see `with_test_resolution`.
     resolve_overrides: Vec<(String, SocketAddr)>,
 }
@@ -187,6 +192,9 @@ impl EgressBroker {
                     std::env::var("QONTAIN_MAX_REQUEST_BYTES").ok().as_deref(),
                 ),
                 in_flight: Arc::default(),
+                tunnels: Arc::default(),
+                tunnel_idle: proxy::DEFAULT_TUNNEL_IDLE,
+                tunnel_max: proxy::DEFAULT_TUNNEL_MAX,
                 resolve_overrides: Vec::new(),
             }),
         }
@@ -246,6 +254,19 @@ impl EgressBroker {
     /// Ceiling for request bodies and buffered tool/channel responses.
     pub fn with_max_body_bytes(mut self, bytes: usize) -> Self {
         self.configure().max_body_bytes = bytes.max(1);
+        self
+    }
+
+    /// How long a CONNECT tunnel may sit idle, and stay open at all
+    /// (defaults 5 minutes and 1 hour).
+    pub fn with_tunnel_timeouts(
+        mut self,
+        idle: std::time::Duration,
+        max: std::time::Duration,
+    ) -> Self {
+        let state = self.configure();
+        state.tunnel_idle = idle;
+        state.tunnel_max = max;
         self
     }
 
@@ -381,6 +402,10 @@ impl EgressBroker {
             .route("/tools/{tool}", post(tools::handle_tool))
             .layer(axum::extract::DefaultBodyLimit::max(
                 self.state.max_body_bytes,
+            ))
+            .layer(axum::middleware::from_fn_with_state(
+                self.state.clone(),
+                proxy::intercept,
             ))
             .with_state(self.state.clone())
             .into_make_service_with_connect_info::<SocketAddr>()

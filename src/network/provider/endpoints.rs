@@ -74,6 +74,13 @@ pub fn classify(host: &str, method: &str, path: &str) -> Endpoint {
     rules(&method, &segments).into_endpoint(provider)
 }
 
+/// The known provider `host` (in `egress_host` form; a port is ignored)
+/// belongs to, if any.
+pub fn provider_of(host: &str) -> Option<&'static str> {
+    let host = host.rsplit_once(':').map_or(host, |(name, _)| name);
+    provider_for(host).map(|(provider, _)| provider)
+}
+
 /// What a provider's rules say about a request.
 enum Rule {
     Metered(Option<String>),

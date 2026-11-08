@@ -35,14 +35,17 @@ pub enum EventKind {
     EgressDenied,
     ToolCall,
     ChannelMessage,
+    /// A CONNECT tunnel, recorded when it closes.
+    Tunnel,
 }
 
 impl EventKind {
-    pub const ALL: [EventKind; 4] = [
+    pub const ALL: [EventKind; 5] = [
         EventKind::Egress,
         EventKind::EgressDenied,
         EventKind::ToolCall,
         EventKind::ChannelMessage,
+        EventKind::Tunnel,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -51,6 +54,7 @@ impl EventKind {
             EventKind::EgressDenied => "egress_denied",
             EventKind::ToolCall => "tool_call",
             EventKind::ChannelMessage => "channel_message",
+            EventKind::Tunnel => "tunnel",
         }
     }
 }
