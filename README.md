@@ -12,8 +12,9 @@
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
 </p>
 
-qontain gives every agent its own microVM and no network. The only way out is
-an egress broker that attributes each request to the agent that sent it,
+qontain runs each agent in its own microVM with no network: that is what a
+Qontainfile gets by default (`isolation: microvm`), and what a compose agent
+gets when it asks for it. The only way out is an egress broker that attributes each request to the agent that sent it,
 checks it against that agent's allowlist and budget, and records it. Model
 calls, tool calls and messages between agents all take that path, so what an
 agent can reach, spend and say is decided by policy you wrote, not by the
@@ -30,10 +31,12 @@ whatever it read last: a web page, a README, a tool result. Running it with
 your own permissions means trusting all of that input. qontain removes the
 trust:
 
-- **Isolation.** Each agent boots its own guest kernel in a
-  [libkrun](https://github.com/containers/libkrun) microVM (KVM on Linux,
-  Hypervisor.framework on Apple Silicon). On Linux the microVM also runs in
-  its own namespaces, cgroup, seccomp filter and host uid range.
+- **Isolation.** With `isolation: microvm` each agent boots its own guest
+  kernel in a [libkrun](https://github.com/containers/libkrun) microVM (KVM
+  on Linux, Hypervisor.framework on Apple Silicon). On Linux the microVM also
+  runs in its own namespaces, cgroup, seccomp filter and host uid range.
+  `isolation: container` shares the host kernel: the namespace sandbox, or
+  Docker in a build with `--features docker`.
 - **Deny-by-default networking.** There is no route to the internet, the
   host, the LAN or other agents. Listed hosts are reachable through the
   broker; published ports bind `127.0.0.1`.
@@ -87,7 +90,10 @@ on Linux, or the docker backend on macOS.
 - **Linux** (Amazon Linux 2023, Fedora, Debian, Ubuntu; x86_64 or arm64):
   builds libkrun 1.19.7 with libkrunfw 5.6.2, which needs sudo. microVMs need
   `/dev/kvm`: bare metal, or nested virtualization such as EC2 C8i, M8i and
-  R8i. Agents run as root, for cgroups, namespaces and iptables.
+  R8i. `qontain run` and `qontain compose up` run as root, for cgroups,
+  namespaces and iptables; the agents themselves run as an unprivileged uid
+  of their own. Without `/dev/kvm`, `isolation: microvm` agents are refused
+  (see the FAQ).
 - **macOS** (Apple Silicon, macOS 14+): installs libkrun from the
   [`slp/krun`](https://github.com/slp/homebrew-krun) Homebrew tap and signs
   qontain with the hypervisor entitlement. No root is needed. See
@@ -105,7 +111,7 @@ version: "0.1.0"
 
 runtime:
   base: python:3.12-slim     # any OCI image
-  isolation: microvm         # or: container (namespace sandbox, shared kernel)
+  isolation: microvm         # the default; or: container (shared kernel)
   resources:
     memory: 512m
     cpus: 1.0
@@ -139,6 +145,9 @@ sudo qontain run researcher:0.1 -e ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY"
 qontain events                                                    # what it did, and what was refused
 qontain push researcher:0.1 ghcr.io/you/researcher:0.1            # any OCI registry
 ```
+
+Under sudo, qontain keeps its state in your own `~/.qontain`, so the image
+you built is found and `qontain events` without sudo shows the run.
 
 ### Agent code
 
@@ -180,7 +189,10 @@ agent.serve()
 
 ### Running a team
 
-A compose file declares the agents and the only routes between them.
+A compose file declares the agents and the only routes between them. An
+agent built with `qontain build` keeps its Qontainfile's isolation unless
+the compose file sets `isolation:`; a plain OCI image defaults to
+`container`.
 
 ```yaml
 agents:
@@ -191,7 +203,7 @@ agents:
     budget: {max_cost_usd: 0.50, max_tool_calls: 20}
   writer:
     image: python:3.12-slim
-    isolation: microvm             # compose default: container
+    isolation: microvm             # default here: container (plain OCI image)
     entrypoint: /app/writer.py
     volumes: ["./agents:/app:ro", "./drafts:/out"]   # relative to this file
     ports: ["8081:8080"]           # wires deliver to the first port
@@ -210,7 +222,7 @@ wires:
 
 ```bash
 sudo qontain compose up -f qontain-compose.yaml   # --detach to run in the background
-qontain top                                       # live spend against each budget
+qontain top -w 2                                  # live spend against each budget
 qontain compose replay <run-id>                   # re-run offline against recorded responses
 qontain kill-all                                  # stop every agent on the host
 ```
@@ -269,6 +281,10 @@ Limitations:
   without root they can reach services on the host. On macOS, where Docker
   runs in a VM, they could open direct connections, so brokered docker agents
   are refused there unless `QONTAIN_ALLOW_DOCKER_EGRESS=1`.
+- **The Linux microVM column is the default network mode.**
+  `QONTAIN_MICROVM_NETWORK=vsock` runs Linux microVMs the macOS way, with no
+  network device; it is there to test the macOS model on Linux, not as a
+  hardened mode of its own.
 - **The macOS VMM is not sandboxed by default.** `QONTAIN_MACOS_SANDBOX=1`
   confines it (no IP networking, no new programs, writes only to the agent's
   own files); it is opt-in until verified on more Macs.

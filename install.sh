@@ -72,7 +72,7 @@ case "$os" in
     if [ "$microvm" = 1 ]; then
       install_libkrun_linux
       features=(--features krun)
-      [ -c /dev/kvm ] || say "note: /dev/kvm is missing; microVM agents will fall back to the native sandbox"
+      [ -c /dev/kvm ] || say "note: /dev/kvm is missing; isolation: microvm agents will be refused (QONTAIN_ALLOW_ISOLATION_DOWNGRADE=1 runs them in the namespace sandbox)"
     fi
     say "building qontain"
     cargo build --release -q ${features[@]+"${features[@]}"}

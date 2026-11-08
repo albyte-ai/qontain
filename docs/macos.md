@@ -33,7 +33,8 @@ codesign --force --sign - --entitlements packaging/macos/qontain.entitlements ta
 ```
 
 `qontain-guest` must sit next to `qontain` (or be named by `QONTAIN_GUEST`).
-On Linux, `QONTAIN_MICROVM_NETWORK=vsock` runs microVMs the same way.
+On Linux, `QONTAIN_MICROVM_NETWORK=vsock` runs microVMs the same way. It is
+for testing the macOS model on a Linux host, not a hardened Linux mode.
 
 `./install.sh` does all of this. If Homebrew refuses the tap because it is
 untrusted, run `brew trust slp/krun` (or trust `slp/krun/libkrun`,
