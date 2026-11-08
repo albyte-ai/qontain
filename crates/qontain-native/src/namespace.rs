@@ -5,10 +5,14 @@
 //! root, and the workload's uid (1000 by default) is not a host login user.
 //! The range is derived from the sandbox's network slot, which is unique
 //! among live sandboxes on the host, so two agents never share a host uid
-//! and cannot signal or ptrace each other.
+//! and cannot signal or ptrace each other. A sandbox without a network (a
+//! vsock-only VMM) has no slot; it holds an [`IdLease`] instead, from a
+//! disjoint set of ranges.
 
 use crate::child::{self, Fail, Stage};
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
+use std::os::fd::AsRawFd;
+use std::path::Path;
 
 /// First host id handed to sandboxes. Far above any login, system or
 /// /etc/subuid range in common use.
@@ -17,6 +21,10 @@ pub const ID_MAP_BASE: u32 = 0x4000_0000;
 pub const ID_MAP_SIZE: u32 = 65_536;
 /// Container uid and gid the workload runs as unless configured otherwise.
 pub const DEFAULT_WORKLOAD_ID: u32 = 1000;
+/// Where sandboxes without a network slot lock their [`IdLease`].
+pub const ID_LEASE_DIR: &str = "/run/qontain/id-leases";
+/// Lease ranges come after every network slot's (slots are a `u8`).
+const LEASE_FIRST_RANGE: u32 = 256;
 
 /// Identity of the workload inside the sandbox.
 #[derive(Debug, Clone)]
@@ -49,8 +57,17 @@ pub struct IdMap {
 impl IdMap {
     /// The range for slot `slot` (the sandbox's subnet id, 1..=254).
     pub fn for_slot(slot: u8) -> Self {
+        Self::for_range(u32::from(slot))
+    }
+
+    /// The range for lease `lease` (1..=254), disjoint from every slot's.
+    pub fn for_lease(lease: u8) -> Self {
+        Self::for_range(LEASE_FIRST_RANGE + u32::from(lease))
+    }
+
+    fn for_range(index: u32) -> Self {
         Self {
-            host_base: ID_MAP_BASE + u32::from(slot) * ID_MAP_SIZE,
+            host_base: ID_MAP_BASE + index * ID_MAP_SIZE,
         }
     }
 
@@ -73,6 +90,51 @@ impl IdMap {
                 .map_err(|e| anyhow!("Failed to write {file} for PID {pid}: {e}"))?;
         }
         Ok(())
+    }
+}
+
+/// An id range held by a sandbox that has no network slot: an exclusive
+/// flock on `ID_LEASE_DIR/<n>`. The kernel drops the lock when the holder
+/// exits, however it exits, so a crashed run never leaks a range.
+pub struct IdLease {
+    _file: std::fs::File,
+    lease: u8,
+}
+
+impl IdLease {
+    /// Take the lowest free lease.
+    pub fn acquire() -> Result<Self> {
+        Self::acquire_in(Path::new(ID_LEASE_DIR))
+    }
+
+    pub(crate) fn acquire_in(dir: &Path) -> Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| anyhow!("Failed to create {}: {e}", dir.display()))?;
+        for lease in 1..=254u8 {
+            let path = dir.join(lease.to_string());
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)
+                .map_err(|e| anyhow!("Failed to open {}: {e}", path.display()))?;
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(Self { _file: file, lease });
+            }
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EWOULDBLOCK) {
+                bail!("Failed to lock {}: {error}", path.display());
+            }
+        }
+        bail!("every id range for sandboxes without a network is in use")
+    }
+
+    pub fn id_map(&self) -> IdMap {
+        IdMap::for_lease(self.lease)
     }
 }
 
@@ -139,5 +201,40 @@ mod tests {
         );
         let top = IdMap::for_slot(u8::MAX);
         assert!(top.host_id(ID_MAP_SIZE - 1).unwrap() < u32::MAX - 1);
+    }
+
+    #[test]
+    fn lease_ranges_never_overlap_a_slot_range() {
+        let highest_slot = IdMap::for_slot(u8::MAX).host_id(ID_MAP_SIZE - 1).unwrap();
+        let lowest_lease = IdMap::for_lease(0).host_id(0).unwrap();
+        assert!(lowest_lease > highest_slot);
+        let top = IdMap::for_lease(u8::MAX);
+        assert!(top.host_id(ID_MAP_SIZE - 1).unwrap() < u32::MAX - 1);
+    }
+
+    #[test]
+    fn a_held_lease_is_never_handed_out_twice() {
+        let dir = std::env::temp_dir().join(format!("qontain-lease-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = IdLease::acquire_in(&dir).unwrap();
+        let b = IdLease::acquire_in(&dir).unwrap();
+        assert_ne!(a.id_map(), b.id_map());
+        let freed = a.id_map();
+        drop(a);
+        // A process another test forks shares the lock until it execs.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let c = IdLease::acquire_in(&dir).unwrap();
+            if c.id_map() == freed {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a dropped lease is never free again"
+            );
+            drop(c);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

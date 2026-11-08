@@ -8,11 +8,15 @@ pub mod network;
 mod process;
 pub mod sandbox;
 pub mod seccomp;
+pub mod view;
 
 pub use filesystem::RootfsMode;
 pub use namespace::IdMap;
 pub use network::{BROKER_VIRTUAL_IP, cleanup_orphaned_veth, parse_direct_destinations};
-pub use sandbox::{NativeContainer, NativeContainerConfig, SandboxOptions, VmmLaunch};
+pub use sandbox::{
+    NativeContainer, NativeContainerConfig, SandboxNetwork, SandboxOptions, VmmLaunch,
+};
+pub use view::{ViewBind, VmmView};
 
 /// Set to 1 where root-gated tests must run (CI's privileged job, the e2e
 /// host): a test that would skip fails instead, so "ok" means it ran.
