@@ -19,7 +19,9 @@ Differences from the proposal below, found while building it:
   `/.qontain/qontain-guest`.
 - libkrun loads `libkrunfw.5.dylib` by file name, so the VMM is started
   with Homebrew's lib directory on `DYLD_FALLBACK_LIBRARY_PATH`.
-- Still open: the VMM runs unsandboxed on macOS (see "Risks").
+- The VMM runs under a sandbox profile by default (no IP networking, no
+  new programs, writes only to the agent's files); `QONTAIN_MACOS_SANDBOX=0`
+  turns it off.
 
 ## Problem
 
