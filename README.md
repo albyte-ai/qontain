@@ -364,7 +364,7 @@ Details and all environment variables: [docs/operations.md](docs/operations.md).
 |---|---|---|---|
 | Linux x86_64 (Intel, AMD) | Yes | Yes (KVM) | EC2 c8i.large (nested) and c6a.metal |
 | Linux arm64 (Graviton, Ampere) | Yes | Yes (KVM) | EC2 c7g.metal |
-| macOS, Apple Silicon (14+) | No | Yes (Hypervisor.framework) | An Apple Silicon Mac, before the latest hardening; the vsock path has been re-verified on Linux since |
+| macOS, Apple Silicon (14+) | No | Yes (Hypervisor.framework) | An Apple Silicon Mac (macOS 26), with and without `QONTAIN_MACOS_SANDBOX=1` |
 | macOS, Intel | No | No | Docker backend only |
 
 ## Status

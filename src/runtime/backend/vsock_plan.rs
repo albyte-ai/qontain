@@ -36,6 +36,7 @@ pub enum VmmView {
     Host,
     /// Through the minimal root the Linux sandbox builds from
     /// [`VsockPlan::binds`].
+    #[cfg_attr(not(krun_sandbox), allow(dead_code))]
     Minimal,
 }
 
