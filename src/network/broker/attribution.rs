@@ -16,7 +16,7 @@ const REGISTRATION_GRACE: std::time::Duration = std::time::Duration::from_secs(5
 #[derive(Debug)]
 pub(super) struct Registered {
     pub policy: AgentPolicy,
-    pub allowed_hosts: Vec<String>,
+    pub allowlist: host::Allowlist,
     /// `unmetered` as (host, path prefix).
     pub unmetered: Vec<(String, String)>,
 }
@@ -26,8 +26,9 @@ impl Registered {
         &self.policy.agent_name
     }
 
-    pub fn allows(&self, host: &str) -> bool {
-        host::host_allowed(&self.allowed_hosts, host)
+    /// What the allowlist says about a request.
+    pub fn check(&self, host: &str, method: &str, path: &str) -> host::Verdict {
+        self.allowlist.check(host, method, path)
     }
 
     /// The credential the broker injects for `host`, if any.
@@ -47,13 +48,7 @@ impl Registered {
             return false;
         }
         self.unmetered.iter().any(|(h, prefix)| {
-            let prefix = prefix.trim_end_matches('/');
-            without_port(h) == name
-                && (prefix.is_empty()
-                    || path == prefix
-                    || path
-                        .strip_prefix(prefix)
-                        .is_some_and(|rest| rest.starts_with('/')))
+            without_port(h) == name && host::segment_prefix(prefix.trim_end_matches('/'), path)
         })
     }
 }
@@ -93,7 +88,7 @@ impl Attribution {
             })
             .collect::<Result<Vec<_>>>()?;
         let registered = Arc::new(Registered {
-            allowed_hosts: host::normalize_allowlist(&policy.allowed_hosts),
+            allowlist: policy.allowlist(),
             unmetered,
             policy,
         });

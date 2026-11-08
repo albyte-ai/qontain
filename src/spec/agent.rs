@@ -327,7 +327,7 @@ pub struct NetworkPermissions {
     /// Hosts the agent may reach through the broker, which meters, budgets
     /// and records every request.
     #[serde(default)]
-    pub outbound: Vec<String>,
+    pub outbound: Vec<crate::spec::outbound::OutboundEntry>,
     /// IPv4 addresses or CIDRs (no hostnames, no IPv6) opened in the native
     /// sandbox firewall for direct connections, bypassing the broker: for
     /// non-HTTP needs. Not metered. Never taken from an image.

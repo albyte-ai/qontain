@@ -25,7 +25,7 @@ mod tools;
 pub use attribution::RegistrationGuard;
 pub use auth::TOKEN_HEADER;
 pub use credentials::{Credential, RELOAD_INTERVAL as CREDENTIAL_RELOAD_INTERVAL};
-pub use host::{egress_host, host_allowed};
+pub use host::{AllowEntry, Allowlist, HostPattern, HostScope, Verdict, egress_host, host_allowed};
 pub use replay::ReplayCache;
 
 use crate::network::metrics::BrokerMetrics;
@@ -62,9 +62,12 @@ pub struct AgentPolicy {
     /// Source IPs attributed to this agent (container IP, plus loopback in
     /// single-agent dev mode).
     pub source_ips: Vec<String>,
-    /// Hostnames the agent may reach, with their subdomains: "anthropic.com"
-    /// matches "api.anthropic.com" but never "evil-anthropic.com".
+    /// Hosts the agent may reach: `host` with its subdomains ("anthropic.com"
+    /// matches "api.anthropic.com" but never "evil-anthropic.com"), `=host`
+    /// alone, or `*.host` for subdomains only; see [`Allowlist`].
     pub allowed_hosts: Vec<String>,
+    /// Structured outbound entries, restricted to methods and paths.
+    pub outbound_rules: Vec<crate::spec::outbound::OutboundRule>,
     pub budget: Option<Budget>,
     /// Tools this agent may invoke via the broker's /tools endpoint.
     pub tools_allowed: Vec<String>,
@@ -75,6 +78,19 @@ pub struct AgentPolicy {
     /// `host/path-prefix` endpoints of known providers this agent may call
     /// under a token or cost budget although the broker cannot meter them.
     pub unmetered: Vec<String>,
+}
+
+impl AgentPolicy {
+    /// This policy's compiled allowlist.
+    pub fn allowlist(&self) -> Allowlist {
+        Allowlist::new(&self.allowed_hosts, &self.outbound_rules)
+    }
+}
+
+/// Whether `policy` lets its agent open a tunnel to `host` (a host name,
+/// no port) on `port`; see [`Allowlist::allows_connect`].
+pub fn connect_allowed(policy: &AgentPolicy, host: &str, port: u16) -> bool {
+    policy.allowlist().allows_connect(host, port)
 }
 
 /// The agent label for requests no registered agent can be found for. Agent

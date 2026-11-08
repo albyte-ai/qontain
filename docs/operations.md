@@ -158,6 +158,45 @@ platform you already have.
 | `QONTAIN_HOME` | The state directory, used as is instead of `~/.qontain` (including under sudo). Absolute path. See "State is node-local" above. |
 | `QONTAIN_MOCK_RUNTIME=1` | Run without a real backend (used by tests). |
 
+## Outbound allowlist
+
+`permissions.network.outbound` (compose and broker config `outbound`) lists
+what an agent may reach through the broker. Each entry is one of:
+
+| Entry | Allows |
+|-------|--------|
+| `api.example.com` | The host and every subdomain (`x.api.example.com`) |
+| `=api.example.com` | That host only |
+| `*.example.com` | Subdomains only, not `example.com` itself |
+| `{host: =api.github.com, methods: [GET, HEAD], paths: [/repos/, /user]}` | Requests to the host (any of the three forms) with one of `methods` to a path under one of `paths` |
+
+```yaml
+outbound:
+  - api.anthropic.com
+  - =api.openai.com
+  - {host: =api.github.com, methods: [GET], paths: [/repos/]}
+```
+
+- A host may end in `:port`; the request's port must then be that port,
+  and an entry without one matches only requests without one.
+- `methods` and `paths` are each optional; omitting one allows every
+  method or path. `paths` are prefixes of whole segments: `/repos` allows
+  `/repos` and `/repos/o/r`, not `/repository`. A request to a host with a
+  path rule is refused if its path has an empty, `.` or `..` segment, a
+  backslash or a percent sign left after decoding (a second encoding the
+  upstream might resolve elsewhere).
+- A request matching no entry's host is refused with `403` (reason
+  `not_in_allowlist`); one whose host is listed but whose method or path no
+  entry allows, with `403` (reason `outside_outbound_rules`).
+- Entries are checked when the spec is parsed: an invalid host, an unknown
+  key, an empty `methods`/`paths` list or a path that is not plain segments
+  is an error.
+- A credential or an `unmetered` entry names a host covered by some entry,
+  whatever that entry's port, methods and paths.
+- A tunnel (`CONNECT`), which hides the method and path, is only allowed by
+  an entry without `methods` and `paths`, on the entry's port or 443 when
+  it names none (`qontain::network::broker::connect_allowed`).
+
 ## Credentials
 
 By default an agent authenticates to its LLM provider itself: whatever

@@ -82,10 +82,12 @@ pub async fn apply_config(config: &BrokerConfig, broker: &EgressBroker) -> anyho
             .iter()
             .map(Credential::from_resolved)
             .collect::<anyhow::Result<Vec<_>>>()?;
+        let (allowed_hosts, outbound_rules) = qontain::spec::outbound::split(&agent.outbound);
         policies.push(AgentPolicy {
             agent_name: agent.name.clone(),
             source_ips: agent.source_ips.clone(),
-            allowed_hosts: agent.outbound.clone(),
+            allowed_hosts,
+            outbound_rules,
             budget: agent.budget.clone(),
             tools_allowed: agent.tools.clone(),
             credentials,

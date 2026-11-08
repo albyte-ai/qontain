@@ -128,7 +128,7 @@ pub struct AgentService {
     /// Outbound hostname allowlist enforced by the egress broker (and the
     /// native backend's firewall). Empty means no external egress.
     #[serde(default)]
-    pub outbound: Vec<String>,
+    pub outbound: Vec<crate::spec::outbound::OutboundEntry>,
     /// Sandbox for this agent. Defaults to `container` for compose agents.
     #[serde(default)]
     pub isolation: Option<IsolationType>,

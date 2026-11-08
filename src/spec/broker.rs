@@ -33,7 +33,7 @@ pub struct AgentConfig {
     /// 127.0.0.1 for a co-located sidecar). Each IP belongs to one agent.
     pub source_ips: Vec<String>,
     #[serde(default)]
-    pub outbound: Vec<String>,
+    pub outbound: Vec<crate::spec::outbound::OutboundEntry>,
     #[serde(default)]
     pub tools: Vec<String>,
     #[serde(default)]
