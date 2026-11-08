@@ -13,8 +13,17 @@ pub fn broker_env(base_url: &str) -> Vec<String> {
     ]
 }
 
-/// The agent's own variables: the run's (`--env`, compose `env:`), then the
-/// spec's, then the broker's when one is given. Later entries win.
+/// Stand-in API keys for brokered agents. The SDKs refuse to build a client
+/// without a key, and the broker replaces this one with the real credential
+/// on hosts that have one configured.
+pub const PLACEHOLDER_KEYS: [&str; 2] = [
+    "ANTHROPIC_API_KEY=injected-by-the-qontain-broker",
+    "OPENAI_API_KEY=injected-by-the-qontain-broker",
+];
+
+/// The agent's own variables: placeholder keys when brokered, then the
+/// run's (`--env`, compose `env:`), then the spec's, then the broker's.
+/// Later entries win, so an explicit key replaces a placeholder.
 pub fn agent_env(
     run_env: &[String],
     spec_env: &HashMap<String, String>,
@@ -22,12 +31,24 @@ pub fn agent_env(
 ) -> Vec<String> {
     let mut spec: Vec<String> = spec_env.iter().map(|(k, v)| format!("{k}={v}")).collect();
     spec.sort();
-    run_env
-        .iter()
-        .cloned()
+    let placeholders: Vec<String> = broker_url
+        .map(|_| PLACEHOLDER_KEYS.iter().map(|k| k.to_string()).collect())
+        .unwrap_or_default();
+    let merged: Vec<String> = placeholders
+        .into_iter()
+        .chain(run_env.iter().cloned())
         .chain(spec)
         .chain(broker_url.map(broker_env).unwrap_or_default())
-        .collect()
+        .collect();
+    let key = |entry: &String| entry.split('=').next().unwrap_or_default().to_string();
+    let mut seen = std::collections::HashSet::new();
+    let mut env: Vec<String> = merged
+        .into_iter()
+        .rev()
+        .filter(|entry| seen.insert(key(entry)))
+        .collect();
+    env.reverse();
+    env
 }
 
 /// The image's configured environment under the agent's own: an agent
@@ -52,6 +73,33 @@ pub fn with_image_env(image: Vec<String>, agent: Vec<String>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn brokered_agents_get_placeholder_keys_that_explicit_keys_replace() {
+        let get = |env: &[String], k: &str| {
+            env.iter()
+                .filter_map(|e| e.split_once('='))
+                .filter(|(name, _)| *name == k)
+                .map(|(_, v)| v.to_string())
+                .collect::<Vec<_>>()
+        };
+        let brokered = agent_env(&[], &HashMap::new(), Some("http://b"));
+        assert_eq!(
+            get(&brokered, "ANTHROPIC_API_KEY"),
+            ["injected-by-the-qontain-broker"]
+        );
+        let explicit = agent_env(
+            &["ANTHROPIC_API_KEY=sk-real".into()],
+            &HashMap::new(),
+            Some("http://b"),
+        );
+        assert_eq!(
+            get(&explicit, "ANTHROPIC_API_KEY"),
+            ["sk-real"],
+            "one entry, the explicit one"
+        );
+        assert!(get(&agent_env(&[], &HashMap::new(), None), "ANTHROPIC_API_KEY").is_empty());
+    }
 
     #[test]
     fn agent_env_overrides_the_image_env() {
@@ -79,7 +127,8 @@ mod tests {
     fn run_then_spec_then_broker_variables() {
         let spec = HashMap::from([("B".to_string(), "2".to_string())]);
         let env = agent_env(&["A=1".into()], &spec, Some("http://10.0.0.1:9"));
-        assert_eq!(env[..2], ["A=1", "B=2"]);
+        assert_eq!(env[..2], PLACEHOLDER_KEYS);
+        assert_eq!(env[2..4], ["A=1", "B=2"]);
         assert!(
             env.contains(&"ANTHROPIC_BASE_URL=http://10.0.0.1:9/egress/api.anthropic.com".into())
         );

@@ -199,6 +199,9 @@ agent of the standalone broker config (`qontain broker --config`).
   environment, only `run -e` / compose `env:` / the spec's `env` reach
   them. qontain warns if one of those passes the same variable a credential
   reads, since the agent could then read it.
+- A brokered agent gets placeholder `ANTHROPIC_API_KEY` and
+  `OPENAI_API_KEY` values, so SDKs that require a key at construction
+  start. An explicit `-e`, compose `env:` or spec `env` value replaces them.
 - The secret is never written anywhere: specs store only the variable name
   or path, events and logs record `credential_injected: true`, and nothing
   else about it. Images built with `qontain build` (and pulled images) carry
