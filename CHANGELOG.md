@@ -113,6 +113,13 @@ first commit.
 
 ### Changed
 
+- **Breaking:** an image no longer grants itself broker access. `qontain
+  run IMAGE` whose spec asks for outbound hosts or tools prints them, with
+  its budget, and refuses unless `--accept-image-policy` is given; a
+  compose service on a qontain-built image that leaves `outbound:` or
+  `tools:` to the image is refused unless it sets
+  `accept_image_policy: true`. Compose `outbound: []` and `tools: []` now
+  mean none instead of inheriting the image's.
 - **Breaking:** under a token or cost budget, provider endpoints the broker
   cannot meter (batch APIs, file uploads) are refused with `403` unless
   listed in `permissions.network.unmetered`, and each budgeted agent may

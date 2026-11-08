@@ -162,7 +162,11 @@ The broker reads `ANTHROPIC_API_KEY` from qontain's own environment
 the SDK starts as usual. Built and pulled images never carry
 `credentials:`, because a shared image must not be able to send your key
 to a host it chooses. Grant credentials in the Qontainfile you run with
-`--file` or in a compose file.
+`--file` or in a compose file. The outbound hosts and tools an image's
+spec asks for are not granted on their own either: `qontain run IMAGE`
+lists them and refuses until you pass `--accept-image-policy`, and a
+compose service sets `outbound:` and `tools:` itself or adds
+`accept_image_policy: true`.
 
 Under sudo, qontain keeps its state in your own `~/.qontain`, so the image
 you built is found and `qontain events` without sudo shows the run.

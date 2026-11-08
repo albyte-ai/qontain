@@ -51,6 +51,12 @@ pub struct RunArgs {
     /// Run from a Qontainfile instead of an image
     #[arg(short, long)]
     pub file: Option<String>,
+
+    /// Grant an image the outbound hosts and tools its own spec asks for.
+    /// Without it, an image asking for any is refused; a Qontainfile
+    /// passed with --file is the operator's own and needs no flag
+    #[arg(long, default_value_t = false)]
+    pub accept_image_policy: bool,
 }
 
 pub async fn execute(args: RunArgs) -> anyhow::Result<()> {
@@ -68,6 +74,9 @@ pub async fn execute(args: RunArgs) -> anyhow::Result<()> {
         args.image.as_deref().or(args.file.as_deref()).unwrap_or("")
     );
     println!("  Ports: {:?}", prepared.ports);
+    if let Some(grants) = &prepared.image_grants {
+        println!("  Image policy (accepted): {grants}");
+    }
 
     let runtime = super::runtime().await?;
     // Installed before anything starts: until then SIGINT/SIGTERM kill the
@@ -163,6 +172,8 @@ struct Prepared {
     name: AgentName,
     ports: Vec<String>,
     policy: AgentPolicy,
+    /// What an image's own spec was granted with --accept-image-policy.
+    image_grants: Option<String>,
 }
 
 /// Everything that can be checked before anything starts: the spec with
@@ -184,6 +195,10 @@ fn prepare(args: &RunArgs) -> anyhow::Result<Prepared> {
         spec.volumes.push(local_volume(volume)?.to_string());
     }
     spec.budget = effective_budget(&spec, args)?;
+    let image_grants = match (&args.file, &args.image) {
+        (None, Some(image)) => image_policy(image, &spec, args.accept_image_policy)?,
+        _ => None,
+    };
     spec.validate_runnable()?;
     qontain::runtime::preflight(&spec)?;
 
@@ -213,7 +228,24 @@ fn prepare(args: &RunArgs) -> anyhow::Result<Prepared> {
         name,
         ports,
         policy,
+        image_grants,
     })
+}
+
+/// An image's spec comes from whoever built it, so the outbound hosts and
+/// tools it asks for are granted only with --accept-image-policy. Returns
+/// what was granted.
+fn image_policy(image: &str, spec: &AgentSpec, accept: bool) -> anyhow::Result<Option<String>> {
+    let Some(grants) = spec.requested_grants() else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        accept,
+        "image {image} asks for {grants}. qontain does not grant an image's own policy: add \
+         --accept-image-policy to grant exactly this, or run with --file and a Qontainfile \
+         that sets the outbound hosts, tools and budget you want"
+    );
+    Ok(Some(grants))
 }
 
 /// `<spec name>-<8 hex>`, shortening the spec name to stay a valid name.
@@ -277,6 +309,7 @@ fn foreground_args(args: &RunArgs, name: &AgentName) -> anyhow::Result<Vec<OsStr
         network,
         detach: _,
         file,
+        accept_image_policy,
     } = args;
     let mut argv: Vec<OsString> = vec!["run".into(), "--name".into(), name.as_str().into()];
     let mut push = |flag: &str, value: String| {
@@ -304,6 +337,9 @@ fn foreground_args(args: &RunArgs, name: &AgentName) -> anyhow::Result<Vec<OsStr
     if let Some(file) = file {
         let file = std::fs::canonicalize(file)?;
         push("--file", file.to_string_lossy().into_owned());
+    }
+    if *accept_image_policy {
+        argv.push("--accept-image-policy".into());
     }
     if let Some(image) = image {
         argv.push("--".into());
@@ -385,6 +421,7 @@ mod tests {
             network: Some("net".into()),
             detach: true,
             file: Some(file.to_string_lossy().into_owned()),
+            accept_image_policy: true,
         };
         let name = AgentName::parse("worker-abc").unwrap();
         let rerun = parse(&foreground_args(&args, &name).unwrap());
@@ -477,6 +514,36 @@ mod tests {
                 .as_str()
                 .starts_with("short-")
         );
+    }
+
+    #[test]
+    fn an_image_asking_for_hosts_or_tools_needs_the_operators_grant() {
+        let spec = spec_with(
+            "tools: [search]\npermissions:\n  network:\n    outbound: [api.anthropic.com]\n\
+             budget:\n  max_tokens: 1000\n",
+        );
+        let err = image_policy("researcher:0.1", &spec, false)
+            .unwrap_err()
+            .to_string();
+        for needle in [
+            "researcher:0.1",
+            "[api.anthropic.com]",
+            "tools [search]",
+            "max_tokens=1000",
+            "--accept-image-policy",
+            "--file",
+        ] {
+            assert!(err.contains(needle), "{needle}: {err}");
+        }
+        let granted = image_policy("researcher:0.1", &spec, true)
+            .unwrap()
+            .unwrap();
+        assert!(granted.contains("api.anthropic.com"), "{granted}");
+
+        let tools_only = spec_with("tools: [search]\n");
+        assert!(image_policy("t:1", &tools_only, false).is_err());
+        let asks_nothing = spec_with("budget:\n  max_tokens: 5\n");
+        assert_eq!(image_policy("quiet:1", &asks_nothing, false).unwrap(), None);
     }
 
     #[test]

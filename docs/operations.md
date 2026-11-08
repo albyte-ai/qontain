@@ -97,7 +97,13 @@ cache: each gets its own writable layer or root.
 `.qontainignore` in that directory re-includes them with `!pattern`; list
 anything else to leave out in `.qontainignore` (gitignore-like syntax).
 Images never carry host access: volumes, `direct` openings and
-secret-looking `env` entries are stripped from the stored spec.
+secret-looking `env` entries are stripped from the stored spec. The
+outbound hosts and tools an image asks for are kept but not granted on
+their own: `qontain run IMAGE` prints them with the budget and refuses
+unless `--accept-image-policy` is given (`--file` runs your own
+Qontainfile instead). A compose service on a qontain-built image is refused
+the same way unless it sets `outbound:` and `tools:` itself (`[]` means
+none; leaving one out inherits the image's) or `accept_image_policy: true`.
 
 **Writable volumes:** native and microVM agents run as an unprivileged host
 uid of their own (a per-sandbox id from `0x40000000` up, which can differ

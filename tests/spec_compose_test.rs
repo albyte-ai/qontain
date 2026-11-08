@@ -204,6 +204,24 @@ fn services_become_validated_agent_specs() {
 }
 
 #[test]
+fn absent_and_empty_outbound_and_tools_differ() {
+    let compose = ComposeSpec::parse(
+        "agents:\n  unset:\n    image: a\n  empty:\n    image: a\n    outbound: []\n    tools: []\n",
+    )
+    .unwrap();
+    assert_eq!(compose.agents["unset"].outbound, None);
+    assert_eq!(compose.agents["unset"].tools, None);
+    assert_eq!(compose.agents["empty"].outbound, Some(vec![]));
+    assert_eq!(compose.agents["empty"].tools, Some(vec![]));
+    assert!(!compose.agents["empty"].accept_image_policy);
+    // An explicit empty allowlist still has to cover the credentials.
+    let err = rejected(
+        "agents:\n  a:\n    image: a\n    outbound: []\n    credentials:\n      api.openai.com: {header: authorization, from_env: K}\n",
+    );
+    assert!(err.contains("outbound"), "{err}");
+}
+
+#[test]
 fn startup_order_respects_dependencies() {
     let yaml = r#"
 agents:

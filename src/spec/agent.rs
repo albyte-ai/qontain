@@ -422,6 +422,24 @@ pub fn looks_like_secret(key: &str) -> bool {
         .any(|word| WORDS.contains(&word))
 }
 
+/// See [`AgentSpec::requested_grants`].
+pub fn requested_grants(
+    outbound: &[String],
+    tools: &[String],
+    budget: Option<&super::Budget>,
+) -> Option<String> {
+    if outbound.is_empty() && tools.is_empty() {
+        return None;
+    }
+    let list = |items: &[String]| format!("[{}]", items.join(", "));
+    Some(format!(
+        "outbound hosts {}, tools {}, budget {}",
+        list(outbound),
+        list(tools),
+        budget.map_or("none".to_string(), |b| format!("{{{}}}", b.summary()))
+    ))
+}
+
 impl AgentSpec {
     pub fn from_file(path: &str) -> anyhow::Result<Self> {
         let content = std::fs::read_to_string(path)?;
@@ -521,6 +539,18 @@ impl AgentSpec {
             removed.push(format!("env {key} (looks like a secret)"));
         }
         removed
+    }
+
+    /// What this spec asks the broker to grant, for an operator deciding
+    /// whether to run an image with it: its outbound hosts and tools, and
+    /// the budget that would bound them. `None` when it asks for no host
+    /// and no tool, so there is nothing to grant.
+    pub fn requested_grants(&self) -> Option<String> {
+        requested_grants(
+            &self.permissions.network.outbound,
+            &self.broker_tools(),
+            self.budget.as_ref(),
+        )
     }
 
     /// Tools the broker lets this agent call: `tools` and
