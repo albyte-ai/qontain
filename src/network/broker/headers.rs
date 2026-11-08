@@ -94,6 +94,16 @@ pub(super) fn upstream_query(
     if credential.is_none() {
         return Some(query.to_string());
     }
+    without_key_params(query)
+}
+
+/// The query string as the flight recorder keeps it: without API-key
+/// parameters, whoever's key they carry.
+pub(super) fn recorded_query(query: Option<&str>) -> Option<String> {
+    without_key_params(query?)
+}
+
+fn without_key_params(query: &str) -> Option<String> {
     let kept: Vec<&str> = query
         .split('&')
         .filter(|pair| {

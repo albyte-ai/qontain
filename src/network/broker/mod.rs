@@ -31,7 +31,7 @@ pub use replay::ReplayCache;
 pub use wire_auth::WireKey;
 
 use crate::network::metrics::BrokerMetrics;
-use crate::spec::Budget;
+use crate::spec::{Budget, RecordMode};
 use crate::state::events::{EventKind, EventLog, Outcome};
 use crate::state::usage::UsageStore;
 use anyhow::Result;
@@ -79,6 +79,8 @@ pub struct AgentPolicy {
     /// `host/path-prefix` endpoints of known providers this agent may call
     /// under a token or cost budget although the broker cannot meter them.
     pub unmetered: Vec<String>,
+    /// What the flight recorder keeps of this agent's requests.
+    pub record: RecordMode,
 }
 
 /// The agent label for requests no registered agent can be found for. Agent
@@ -519,6 +521,44 @@ fn deny_body(status: StatusCode, body: serde_json::Value) -> Response<Body> {
         axum::http::HeaderValue::from_static("application/json"),
     );
     response
+}
+
+/// Add `{name}_sha256` of the whole body to an event's detail and, under
+/// `record: full`, its first [`MAX_RECORDED_BODY`] bytes as `{name}_body`
+/// (with a held credential redacted) and `{name}_truncated`.
+fn record_body(
+    detail: &mut serde_json::Value,
+    name: &str,
+    body: &[u8],
+    mode: RecordMode,
+    credential: Option<&Credential>,
+) {
+    let Some(map) = detail.as_object_mut() else {
+        return;
+    };
+    map.insert(
+        format!("{name}_sha256"),
+        crate::state::events::sha256_hex(body).into(),
+    );
+    if mode.is_full() {
+        let head = String::from_utf8_lossy(&body[..body.len().min(MAX_RECORDED_BODY)]);
+        let head = match credential {
+            Some(c) => c.redact(&head).into_owned(),
+            None => head.into_owned(),
+        };
+        map.insert(format!("{name}_body"), head.into());
+        map.insert(
+            format!("{name}_truncated"),
+            (body.len() > MAX_RECORDED_BODY).into(),
+        );
+    }
+}
+
+/// Copy `extra`'s fields into `detail`.
+fn merge(detail: &mut serde_json::Value, extra: &serde_json::Value) {
+    if let (Some(detail), Some(extra)) = (detail.as_object_mut(), extra.as_object()) {
+        detail.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
 }
 
 /// Why a buffered relay (tool backend, destination agent) failed.

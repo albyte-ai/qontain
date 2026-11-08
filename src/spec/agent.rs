@@ -1,6 +1,6 @@
-use super::Budget;
 use super::credentials::{CredentialMap, validate_credentials, validate_unmetered};
 use super::name::{AgentName, validate_version};
+use super::{Budget, RecordMode};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -28,6 +28,11 @@ pub struct AgentSpec {
 
     #[serde(default)]
     pub budget: Option<Budget>,
+
+    /// What the flight recorder keeps; see [`RecordMode`]. Never taken
+    /// from an image, which must not decide how much of it is recorded.
+    #[serde(default, skip_serializing_if = "RecordMode::is_full")]
+    pub record: RecordMode,
 
     #[serde(default)]
     pub env: HashMap<String, String>,
@@ -476,6 +481,9 @@ impl AgentSpec {
             spec.entrypoint = format!("{APP_DIR}/{}", spec.entrypoint);
         }
         spec.workdir.get_or_insert_with(|| APP_DIR.to_string());
+        if !std::mem::take(&mut spec.record).is_full() {
+            tracing::warn!(image, "ignoring record: metadata from the image spec");
+        }
         Ok(spec)
     }
 

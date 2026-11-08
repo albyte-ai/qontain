@@ -146,6 +146,15 @@ pub async fn execute(args: EventsArgs) -> anyhow::Result<()> {
 }
 
 fn summarize(kind: events::EventKind, detail: &serde_json::Value) -> String {
+    let summary = summarize_kind(kind, detail);
+    if detail.get("bodies_dropped").is_some_and(|v| v == true) {
+        format!("{summary} (bodies not recorded: byte cap)")
+    } else {
+        summary
+    }
+}
+
+fn summarize_kind(kind: events::EventKind, detail: &serde_json::Value) -> String {
     let get = |key: &str| {
         detail
             .get(key)

@@ -4,8 +4,8 @@
 //! delivers it to the destination agent, signed (see `wire_auth`).
 
 use super::{
-    BrokerState, UNKNOWN_AGENT, auth, deny, deny_with_detail, read_capped, recorder_failed, relay,
-    relay_failed, wire_auth,
+    BrokerState, UNKNOWN_AGENT, auth, deny, deny_with_detail, merge, read_capped, record_body,
+    recorder_failed, relay, relay_failed, wire_auth,
 };
 use crate::network::metrics::Surface;
 use crate::state::events::{EventKind, Outcome};
@@ -53,6 +53,12 @@ pub(super) async fn handle_channel(
         );
     };
     let agent = policy.agent();
+    let mut message = serde_json::json!({});
+    record_body(&mut message, "message", &body, policy.policy.record, None);
+    let log = |outcome, mut detail: serde_json::Value| {
+        merge(&mut detail, &message);
+        state.log(EventKind::ChannelMessage, outcome, agent, detail)
+    };
 
     let wire = state
         .wires
@@ -62,10 +68,8 @@ pub(super) async fn handle_channel(
         .cloned();
     let Some(wire) = wire else {
         tracing::warn!(%agent, %channel, "Channel denied: no declared wire");
-        state.log(
-            EventKind::ChannelMessage,
+        log(
             Outcome::DeniedNoWire,
-            agent,
             serde_json::json!({"channel": channel}),
         );
         return denied(
@@ -78,10 +82,8 @@ pub(super) async fn handle_channel(
         let parsed: serde_json::Value = match serde_json::from_slice(&body) {
             Ok(v) => v,
             Err(e) => {
-                state.log(
-                    EventKind::ChannelMessage,
+                log(
                     Outcome::RejectedNotJson,
-                    agent,
                     serde_json::json!({
                         "channel": channel, "to_agent": wire.to_agent, "error": e.to_string(),
                     }),
@@ -96,10 +98,8 @@ pub(super) async fn handle_channel(
         if !violations.is_empty() {
             tracing::warn!(%agent, %channel, ?violations, "Channel payload rejected by schema");
             state.metrics.denied(Surface::Channel);
-            state.log(
-                EventKind::ChannelMessage,
+            log(
                 Outcome::RejectedSchema,
-                agent,
                 serde_json::json!({
                     "channel": channel, "to_agent": wire.to_agent, "violations": violations,
                 }),
@@ -145,10 +145,8 @@ pub(super) async fn handle_channel(
     let delivery_failed = |error: &dyn std::fmt::Display| {
         tracing::error!(%agent, %url, %error, "Channel delivery failed");
         state.metrics.upstream_error(Surface::Channel);
-        state.log(
-            EventKind::ChannelMessage,
+        log(
             Outcome::DeliveryFailed,
-            agent,
             serde_json::json!({"channel": channel, "to_agent": wire.to_agent, "bytes": bytes}),
         );
     };
@@ -170,10 +168,8 @@ pub(super) async fn handle_channel(
     };
 
     state.metrics.admitted(Surface::Channel);
-    if !state.log(
-        EventKind::ChannelMessage,
+    if !log(
         Outcome::Ok,
-        agent,
         serde_json::json!({
             "channel": channel, "to_agent": wire.to_agent, "bytes": bytes, "status": status.as_u16(),
         }),

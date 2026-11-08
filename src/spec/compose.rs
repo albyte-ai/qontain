@@ -1,10 +1,10 @@
-use super::Budget;
 use super::agent::{
     AgentSpec, HealthCheck, IsolationType, PortMapping, ResourceLimits, RuntimeConfig, VolumeMount,
     validate_ports,
 };
 use super::credentials::{CredentialMap, validate_credential_shapes, validate_unmetered};
 use super::name::{AgentName, parse_wire_source};
+use super::{Budget, RecordMode};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -140,6 +140,10 @@ pub struct AgentService {
     /// Qontainfile's `permissions.network.unmetered`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unmetered: Vec<String>,
+    /// What the flight recorder keeps of this agent's traffic (default
+    /// `full`). An image's own setting is ignored.
+    #[serde(default)]
+    pub record: Option<RecordMode>,
 }
 
 /// Accepted only so a non-empty `networks:` can be refused with a clear
@@ -207,6 +211,7 @@ impl AgentService {
                 ports: Vec::new(),
                 permissions: Default::default(),
                 budget: self.budget.clone(),
+                record: Default::default(),
                 env: Default::default(),
                 volumes: Vec::new(),
                 // Empty entrypoint = defer to the image's own CMD/ENTRYPOINT.
@@ -223,6 +228,7 @@ impl AgentService {
         // the compose file grants them.
         spec.permissions.network.credentials = self.credentials.clone();
         spec.permissions.network.unmetered = self.unmetered.clone();
+        spec.record = self.record.unwrap_or_default();
         spec.ports = self
             .ports
             .iter()

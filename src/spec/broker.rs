@@ -1,10 +1,10 @@
 //! The standalone broker's config file (`qontain broker --config`): agents
 //! identified by source IP, and the wires between them.
 
-use super::Budget;
 use super::compose::{WireSpec, validate_wires};
 use super::credentials::{CredentialMap, validate_credentials, validate_unmetered};
 use super::name::AgentName;
+use super::{Budget, RecordMode};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -45,6 +45,9 @@ pub struct AgentConfig {
     /// Provider endpoints allowed under a budget although unmetered.
     #[serde(default)]
     pub unmetered: Vec<String>,
+    /// What the flight recorder keeps of this agent's traffic.
+    #[serde(default)]
+    pub record: RecordMode,
 }
 
 #[derive(Debug, Clone, Deserialize)]
