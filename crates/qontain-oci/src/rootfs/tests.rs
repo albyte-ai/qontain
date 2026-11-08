@@ -537,3 +537,17 @@ fn device_nodes_are_skipped_without_creating_parents() {
         .unwrap();
     assert!(w.has("ok") && !w.has("dev"));
 }
+
+#[test]
+fn mount_points_are_created_inside_the_root_through_absolute_symlinks() {
+    let w = World::new();
+    w.apply(&[E::Dir("srv", 0o755), E::Symlink("data", "/srv")])
+        .unwrap();
+    let root = Rootfs::open(&w.root).unwrap();
+    root.create_dir_beneath("/probe").unwrap();
+    root.create_dir_beneath("/data/a/b").unwrap();
+    root.create_dir_beneath("/probe").unwrap();
+    assert!(w.root.join("probe").is_dir());
+    assert!(w.root.join("srv/a/b").is_dir());
+    w.assert_host_untouched();
+}

@@ -258,11 +258,16 @@ impl NativeContainer {
             &config.name,
             &cgroup_limits(config, image_root, layer.as_ref(), &volumes),
         )?;
+        let view_dir = view
+            .as_ref()
+            .map(|_| ViewDir::create(&config.name))
+            .transpose()?;
         // A VMM keeping the host tree runs as the workload uid: its program
         // must be reachable from there, like the root. A minimal view binds
-        // both in by their host paths, so it needs no shadows.
-        let shadowed: Vec<PathBuf> = if view.is_some() {
-            Vec::new()
+        // both in by their host paths; only init's pivot into the view's
+        // staging directory, beneath root-only /run/qontain/views, needs one.
+        let shadowed: Vec<PathBuf> = if let Some(dir) = &view_dir {
+            vec![dir.path().to_path_buf()]
         } else {
             std::iter::once(image_root.to_path_buf())
                 .chain(
@@ -282,10 +287,6 @@ impl NativeContainer {
             config.vmm.is_none(),
             &shadowed,
         )?;
-        let view_dir = view
-            .as_ref()
-            .map(|_| ViewDir::create(&config.name))
-            .transpose()?;
         let plan = ChildPlan {
             parent: unsafe { libc::getpid() },
             hostname,

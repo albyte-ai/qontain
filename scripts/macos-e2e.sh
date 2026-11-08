@@ -167,10 +167,14 @@ if [ "$os" != Darwin ]; then
   uid=$( [ -n "$vmm" ] && ps -o uid= -p "$vmm" | tr -d ' ' || true)
   # Sandbox uids start at 0x40000000.
   if [ -n "$uid" ] && [ "$uid" -ge 1073741824 ]; then pass "the VMM runs as sandbox uid $uid, not root"; else fail "VMM uid: ${uid:-no VMM found}"; fi
-  if [ -n "$vmm" ] && [ -d "/proc/$vmm/root/vm/root" ] && [ ! -e "/proc/$vmm/root/home" ] && [ ! -e "/proc/$vmm/root/etc/passwd" ]; then
+  # The VMM's program is bound in at its host path, which may be under a
+  # home directory; nothing else of the host's homes may be there.
+  homes=$( [ -n "$vmm" ] && find "/proc/$vmm/root/home" "/proc/$vmm/root/root" -not -type d 2> /dev/null \
+    | sed "s|^/proc/$vmm/root||" | grep -vxF "$(readlink "/proc/$vmm/exe")" || true)
+  if [ -n "$vmm" ] && [ -d "/proc/$vmm/root/vm/root" ] && [ -z "$homes" ] && [ ! -e "/proc/$vmm/root/etc/passwd" ]; then
     pass "the VMM sees only its minimal root"
   else
-    fail "the VMM's root: $(ls "/proc/$vmm/root/" 2> /dev/null | tr '\n' ' ')"
+    fail "the VMM's root: $(ls "/proc/$vmm/root/" 2> /dev/null | tr '\n' ' ') ${homes}"
   fi
   links=$( [ -n "$vmm" ] && tail -n +3 "/proc/$vmm/net/dev" | cut -d: -f1 | tr -d ' ' | tr '\n' ' ' || true)
   if [ "$links" = "lo " ]; then pass "the VMM has no network but loopback"; else fail "the VMM's network devices: ${links:-unknown}"; fi
