@@ -122,6 +122,11 @@ first commit.
   `recorder_truncated` event), and a fail-closed mode
   (`QONTAIN_RECORDER_REQUIRED=1`) that refuses with 503 what cannot be
   recorded.
+- The flight recorder keeps what the agent sent: the query string without
+  API-key parameters, the request body's SHA-256 and first 256 KiB (with
+  held credentials redacted), tool arguments and results, and wire
+  messages. `record: metadata` (Qontainfile, compose service, broker
+  config agent) keeps the hashes without bodies; `full` is the default.
 
 ### Changed
 

@@ -290,6 +290,26 @@ rewritten as a whole by someone who can write `~/.qontain`: the chain makes
 tampering evident, it does not prevent it. Logs written before the chain
 existed verify as unchained.
 
+What an event keeps of the traffic is set per agent with `record:` (a
+Qontainfile's top level, a compose service, an agent of the standalone
+broker config):
+
+- `full` (the default): egress events carry the query string without
+  API-key parameters (`key`, `api_key`, `api-key`), the SHA-256 of the
+  whole request body (`request_sha256`), its first 256 KiB
+  (`request_body`, `request_truncated`) and of the response
+  (`response_body`, `response_truncated`), with a broker-held credential
+  redacted from both bodies. Tool events carry the arguments
+  (`request_*`) and the result (`response_*`); channel events carry the
+  message (`message_*`).
+- `metadata`: the same events, query and hashes, without any `*_body`
+  field. Such a run cannot be replayed.
+
+An image's own `record:` is ignored, as are its credentials: only the
+Qontainfile you run with `--file`, the compose file or the broker config
+sets it. `qontain events` prints one compact line per event; `--json` shows
+every field. The dashboard never shows bodies.
+
 ## Wires
 
 A wire delivers to the first port its destination publishes, on

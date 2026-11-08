@@ -933,3 +933,72 @@ async fn a_required_recorder_refuses_everything_until_one_is_attached() {
         .unwrap();
     assert_eq!(response.status(), 503);
 }
+
+#[tokio::test]
+async fn tool_arguments_results_and_wire_messages_are_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = mock_tool_backend().await;
+    let receiver = mock_channel_receiver().await;
+    let events_path = dir.path().join("run-rec.jsonl");
+    let usage = UsageStore::with_path(dir.path().join("usage.json")).unwrap();
+    let broker = EgressBroker::new_insecure_for_tests(usage)
+        .with_tool_endpoint("search", &format!("http://{backend}/"));
+    broker
+        .attach_event_log(Arc::new(
+            EventLog::create_at("run-rec", events_path.clone()).unwrap(),
+        ))
+        .await;
+    broker
+        .try_register(loopback_policy("worker", None, vec!["search".into()]))
+        .await
+        .unwrap();
+    broker
+        .try_add_wire(Wire {
+            from_agent: "worker".into(),
+            channel: "out".into(),
+            to_agent: "sink".into(),
+            to_addr: receiver.to_string(),
+            schema: None,
+            key: WireKey::generate().unwrap(),
+        })
+        .await
+        .unwrap();
+    let addr = serve(broker).await;
+    let client = reqwest::Client::new();
+    let tool = client
+        .post(format!("http://{addr}/tools/search"))
+        .body(r#"{"q":"rust"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tool.status(), 200);
+    let message = client
+        .post(format!("http://{addr}/channels/out"))
+        .body("the findings")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(message.status(), 200);
+
+    let events = EventLog::read_at(&events_path).unwrap();
+    let tool = &events[0].detail;
+    assert_eq!(tool["request_body"], r#"{"q":"rust"}"#);
+    assert_eq!(
+        tool["request_sha256"],
+        qontain::state::events::sha256_hex(br#"{"q":"rust"}"#)
+    );
+    assert!(
+        tool["response_body"]
+            .as_str()
+            .unwrap()
+            .contains("tool-result")
+    );
+    assert_eq!(tool["content_type"], "application/x-tool-result");
+    let wire = &events[1].detail;
+    assert_eq!(wire["message_body"], "the findings");
+    assert_eq!(
+        wire["message_sha256"],
+        qontain::state::events::sha256_hex(b"the findings")
+    );
+    assert_eq!(wire["message_truncated"], false);
+}

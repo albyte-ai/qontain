@@ -91,6 +91,7 @@ pub async fn apply_config(config: &BrokerConfig, broker: &EgressBroker) -> anyho
             tools_allowed: agent.tools.clone(),
             credentials,
             unmetered: agent.unmetered.clone(),
+            record: agent.record,
         });
     }
     let mut wires = Vec::with_capacity(config.wires.len());
@@ -235,6 +236,7 @@ mod tests {
             budget: None,
             credentials: Default::default(),
             unmetered: vec![],
+            record: Default::default(),
         };
         let shared_ip = BrokerConfig {
             agents: vec![agent("a"), agent("b")],

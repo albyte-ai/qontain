@@ -6,10 +6,12 @@ use super::inflight::{Refresher, Slot};
 use super::meter_tap::{Metering, Tap};
 use super::replay::Recorded;
 use super::{
-    BrokerState, UNKNOWN_AGENT, auth, deny, egress_host, headers as relay_headers, next_req_id,
+    BrokerState, UNKNOWN_AGENT, auth, deny, egress_host, headers as relay_headers, merge,
+    next_req_id, record_body,
 };
 use crate::network::metrics::Surface;
 use crate::network::provider::endpoints::{self, Endpoint};
+use crate::spec::RecordMode;
 use crate::state::events::{EventKind, Outcome};
 use crate::state::usage::ReservationId;
 use axum::body::{Body, Bytes};
@@ -209,6 +211,15 @@ pub(super) async fn handle_egress(
     };
     let refresher = reservation.map(|id| Refresher::start(state.clone(), agent.to_string(), id));
     let credential = policy.credential_for(&host);
+    let query = relay_headers::recorded_query(uri.query());
+    let mut request_record = serde_json::json!({ "query": query });
+    record_body(
+        &mut request_record,
+        "request",
+        &body,
+        policy.policy.record,
+        credential,
+    );
 
     if let Some(cache) = state.replay.get() {
         release(reservation);
@@ -270,6 +281,8 @@ pub(super) async fn handle_egress(
         bytes_out,
         provider: endpoint.provider(),
         credential: credential.cloned(),
+        record: policy.policy.record,
+        request_record,
         _slot: slot,
         _refresher: refresher,
     };
@@ -330,6 +343,9 @@ struct Meter {
     provider: Option<&'static str>,
     /// The held credential the broker set on the request, if any.
     credential: Option<super::Credential>,
+    record: RecordMode,
+    /// The request's query and body fields of its event.
+    request_record: serde_json::Value,
     /// The agent's concurrency slot, held until the response is metered.
     _slot: Option<Slot>,
     /// Keeps the reservation alive while the response is relayed.
@@ -403,15 +419,7 @@ impl Meter {
             prompt_tokens = usage.prompt_tokens, completion_tokens = usage.completion_tokens,
             cost_usd = usage.cost_usd, "Egress request completed"
         );
-        let recorded = state.log(
-            EventKind::Egress,
-            if self.over_budget {
-                Outcome::AllowedOverBudget
-            } else {
-                Outcome::Ok
-            },
-            &self.agent,
-            serde_json::json!({
+        let mut detail = serde_json::json!({
                 "req_id": self.req_id,
                 "method": self.method,
                 "host": self.host,
@@ -428,13 +436,27 @@ impl Meter {
                 "credential_injected": self.credential.is_some(),
                 "bytes_out": self.bytes_out,
                 "bytes_in": tap.total(),
-                "response_body": match &self.credential {
-                    Some(c) => c.redact(&String::from_utf8_lossy(tap.head())).into_owned(),
-                    None => String::from_utf8_lossy(tap.head()).into_owned(),
-                },
-                "response_truncated": tap.truncated(),
-            }),
-        );
+        });
+        merge(&mut detail, &self.request_record);
+        if self.record.is_full() {
+            let head = String::from_utf8_lossy(tap.head());
+            merge(
+                &mut detail,
+                &serde_json::json!({
+                    "response_body": match &self.credential {
+                        Some(c) => c.redact(&head).into_owned(),
+                        None => head.into_owned(),
+                    },
+                    "response_truncated": tap.truncated(),
+                }),
+            );
+        }
+        let outcome = if self.over_budget {
+            Outcome::AllowedOverBudget
+        } else {
+            Outcome::Ok
+        };
+        let recorded = state.log(EventKind::Egress, outcome, &self.agent, detail);
         if !recorded {
             // The body has been relayed; failing the stream is all that is left.
             let _ = tx

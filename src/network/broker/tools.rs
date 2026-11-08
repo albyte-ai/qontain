@@ -2,7 +2,8 @@
 //! and `max_tool_calls`, dispatched to the tool's host-side HTTP backend.
 
 use super::{
-    BrokerState, UNKNOWN_AGENT, auth, deny, read_capped, recorder_failed, relay, relay_failed,
+    BrokerState, UNKNOWN_AGENT, auth, deny, merge, read_capped, record_body, recorder_failed,
+    relay, relay_failed,
 };
 use crate::network::metrics::Surface;
 use crate::state::events::{EventKind, Outcome};
@@ -64,8 +65,13 @@ pub(super) async fn handle_tool(
         );
     };
     let agent = policy.agent();
-    let log =
-        |outcome, detail: serde_json::Value| state.log(EventKind::ToolCall, outcome, agent, detail);
+    let record = policy.policy.record;
+    let mut arguments = serde_json::json!({});
+    record_body(&mut arguments, "request", &body, record, None);
+    let log = |outcome, mut detail: serde_json::Value| {
+        merge(&mut detail, &arguments);
+        state.log(EventKind::ToolCall, outcome, agent, detail)
+    };
 
     if !policy.policy.tools_allowed.iter().any(|t| t == &tool) {
         tracing::warn!(%agent, %tool, "Tool denied: not in tools_allowed");
@@ -132,10 +138,13 @@ pub(super) async fn handle_tool(
 
     state.usage.commit_tool_call(agent, reservation);
     state.metrics.admitted(Surface::Tool);
-    if !log(
-        Outcome::Ok,
-        serde_json::json!({"tool": tool, "status": status.as_u16()}),
-    ) {
+    let mut detail = serde_json::json!({
+        "tool": tool,
+        "status": status.as_u16(),
+        "content_type": content_type.as_ref().and_then(|ct| ct.to_str().ok()),
+    });
+    record_body(&mut detail, "response", &reply, record, None);
+    if !log(Outcome::Ok, detail) {
         return recorder_failed();
     }
     relay(status, content_type, reply)

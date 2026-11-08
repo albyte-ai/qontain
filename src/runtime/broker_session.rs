@@ -192,6 +192,7 @@ pub fn agent_policy(name: &str, spec: &AgentSpec, run_env: &[String]) -> Result<
         tools_allowed: spec.broker_tools(),
         credentials,
         unmetered: network.unmetered.clone(),
+        record: spec.record,
     })
 }
 
