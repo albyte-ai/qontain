@@ -9,11 +9,13 @@
 //! from or to the veth regardless.
 
 use anyhow::{Result, anyhow, bail};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::AsRawFd;
 use std::process::Command;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 const BROKER_INTERFACE: &str = "qontain0";
 
@@ -39,6 +41,12 @@ const VETH_HOST_PREFIX: &str = "qvh-";
 const VETH_CONTAINER_PREFIX: &str = "qvc-";
 const INPUT_CHAIN_PREFIX: &str = "QONTAIN-IN-";
 const FORWARD_CHAIN_PREFIX: &str = "QONTAIN-FWD-";
+
+/// How often a live agent's firewall is checked for rules removed behind
+/// qontain's back (`iptables -F`, `firewall-cmd --reload`).
+pub const FIREWALL_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+/// Restore attempts before a damaged firewall stops the agent.
+const RESTORE_ATTEMPTS: u32 = 3;
 
 /// The /16 agent addresses come from: `<a>.<b>.<slot>.0/24` per agent for
 /// slot 1..=254, and `<a>.<b>.0.1` the host address agents' broker traffic
@@ -270,7 +278,7 @@ pub struct NetworkConfig {
     pub broker_port: Option<u16>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Family {
     V4,
     V6,
@@ -332,6 +340,28 @@ impl Item {
         }
     }
 
+    fn table(&self) -> (Family, &'static str) {
+        match self {
+            Item::Chain { family, table, .. } | Item::Rule { family, table, .. } => {
+                (*family, table)
+            }
+        }
+    }
+
+    /// Whether `listings` hold this item. A table that could not be listed
+    /// counts as holding it: only a listing proves a rule gone.
+    fn present(&self, listings: &Listings) -> bool {
+        let Some(listing) = listings.get(&self.table()) else {
+            return true;
+        };
+        match self {
+            Item::Chain { name, .. } => listing.chains.contains(name),
+            Item::Rule { chain, args, .. } => {
+                listing.rules.contains(&(chain.clone(), normalize(args)))
+            }
+        }
+    }
+
     fn remove_args(&self) -> Vec<Vec<String>> {
         match self {
             Item::Chain { table, name, .. } => vec![
@@ -351,6 +381,191 @@ impl Item {
 
 fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| s.to_string()).collect()
+}
+
+/// One table's `iptables -S` listing: the chains it defines and its rules
+/// by chain, normalised with [`normalize`].
+#[derive(Debug, Default)]
+struct Listing {
+    chains: HashSet<String>,
+    rules: HashSet<(String, Vec<String>)>,
+}
+
+type Listings = HashMap<(Family, &'static str), Listing>;
+
+impl Listing {
+    fn parse(text: &str) -> Self {
+        let mut listing = Self::default();
+        for line in text.lines() {
+            let mut tokens = line.split_whitespace();
+            match (tokens.next(), tokens.next()) {
+                (Some("-N"), Some(chain)) => {
+                    listing.chains.insert(chain.to_string());
+                }
+                (Some("-A"), Some(chain)) => {
+                    let args: Vec<String> = tokens.map(String::from).collect();
+                    listing.rules.insert((chain.to_string(), normalize(&args)));
+                }
+                _ => {}
+            }
+        }
+        listing
+    }
+}
+
+/// Rule arguments as `iptables -S` prints them back, so that a rule as
+/// installed and as listed compare equal: without the `-m tcp` that
+/// `--dport` implies and the default `--reject-with`, and with conntrack
+/// states sorted.
+fn normalize(args: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(args.len());
+    let mut tokens = args.iter().peekable();
+    while let Some(token) = tokens.next() {
+        let implied = match token.as_str() {
+            "-m" => tokens.peek().is_some_and(|t| *t == "tcp"),
+            "--reject-with" => tokens.peek().is_some_and(|t| *t == "icmp-port-unreachable"),
+            _ => false,
+        };
+        if implied {
+            tokens.next();
+            continue;
+        }
+        out.push(token.clone());
+        if token == "--ctstate"
+            && let Some(states) = tokens.next()
+        {
+            let mut states: Vec<&str> = states.split(',').collect();
+            states.sort_unstable();
+            out.push(states.join(","));
+        }
+    }
+    out
+}
+
+/// The commands that put `items` (an agent's installed firewall, in
+/// installation order) back as installed, given what the tables hold now;
+/// empty when nothing is missing. A chain of the agent's own that lost
+/// anything is refilled from scratch, so its rules keep their order (a
+/// REJECT appended in front of an ACCEPT, or an ACCEPT after the final
+/// REJECT, would change what it lets through); a missing rule in a shared
+/// chain goes back where it was installed, the top or the end.
+fn repair_plan(items: &[Item], listings: &Listings) -> Vec<(Family, Vec<String>)> {
+    let own: HashSet<&str> = items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Chain { name, .. } => Some(name.as_str()),
+            Item::Rule { .. } => None,
+        })
+        .collect();
+    let damaged: HashSet<&str> = items
+        .iter()
+        .filter(|item| !item.present(listings))
+        .filter_map(|item| match item {
+            Item::Chain { name, .. } => Some(name.as_str()),
+            Item::Rule { chain, .. } => own.contains(chain.as_str()).then_some(chain.as_str()),
+        })
+        .collect();
+    let mut plan = Vec::new();
+    for item in items {
+        match item {
+            Item::Chain {
+                family,
+                table,
+                name,
+            } if damaged.contains(name.as_str()) => {
+                let action = if item.present(listings) { "-F" } else { "-N" };
+                plan.push((*family, strings(&["-t", table, action, name])));
+            }
+            Item::Rule { chain, .. }
+                if damaged.contains(chain.as_str())
+                    || (!own.contains(chain.as_str()) && !item.present(listings)) =>
+            {
+                plan.push((item.family(), item.install_args()));
+            }
+            _ => {}
+        }
+    }
+    plan
+}
+
+/// The live listing of every table `items` use. A table whose listing
+/// fails is left out (and so not judged).
+fn list_tables(items: &[Item]) -> Listings {
+    let mut listings = Listings::new();
+    for (family, table) in items.iter().map(Item::table) {
+        if listings.contains_key(&(family, table)) {
+            continue;
+        }
+        match Command::new(family.tool())
+            .args(["-w", "-t", table, "-S"])
+            .output()
+        {
+            Ok(output) if output.status.success() => {
+                let text = String::from_utf8_lossy(&output.stdout);
+                listings.insert((family, table), Listing::parse(&text));
+            }
+            Ok(output) => tracing::warn!(
+                table,
+                error = %String::from_utf8_lossy(&output.stderr).trim(),
+                "Cannot list {} rules to check agent firewalls",
+                family.tool()
+            ),
+            Err(e) => {
+                tracing::warn!(table, error = %e, "Cannot list {} rules to check agent firewalls", family.tool())
+            }
+        }
+    }
+    listings
+}
+
+/// Put back whatever of `items` the live tables lost. Fails if it is still
+/// missing after [`RESTORE_ATTEMPTS`] tries.
+fn enforce(veth: &str, items: &[Item]) -> Result<()> {
+    let mut plan = repair_plan(items, &list_tables(items));
+    if plan.is_empty() {
+        return Ok(());
+    }
+    tracing::error!(
+        veth,
+        commands = plan.len(),
+        "Agent firewall rules were removed outside qontain; restoring them"
+    );
+    for _ in 0..RESTORE_ATTEMPTS {
+        for (family, args) in &plan {
+            let mut cmd = vec!["-w".to_string()];
+            cmd.extend(args.iter().cloned());
+            if let Err(e) = run_cmd(family.tool(), &cmd) {
+                tracing::error!(veth, rule = %args.join(" "), error = %e, "Failed to restore a firewall rule");
+            }
+        }
+        plan = repair_plan(items, &list_tables(items));
+        if plan.is_empty() {
+            tracing::warn!(veth, "Agent firewall restored");
+            return Ok(());
+        }
+    }
+    bail!(
+        "{} firewall commands still needed after {RESTORE_ATTEMPTS} attempts to restore it",
+        plan.len()
+    )
+}
+
+/// Keeps an agent's firewall as installed while it lives; see
+/// [`ContainerNetwork::guard`]. Dropping it stops the checks.
+pub(crate) struct FirewallGuard {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for FirewallGuard {
+    fn drop(&mut self) {
+        let (stopped, wake) = &*self.stop;
+        *stopped.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        wake.notify_all();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 /// What one agent's firewall is built from.
@@ -611,6 +826,45 @@ impl ContainerNetwork {
             "Host-side network configured"
         );
         Ok(net)
+    }
+
+    /// Check this firewall every [`FIREWALL_CHECK_INTERVAL`] from a thread
+    /// of its own until the guard is dropped (before the network is): a
+    /// missing rule or chain is logged at error and put back, and if that
+    /// fails `fail_closed` is called to stop the agent, and checking ends.
+    pub(crate) fn guard(
+        &self,
+        fail_closed: impl FnOnce() + Send + 'static,
+    ) -> Result<FirewallGuard> {
+        let items = self.installed.clone();
+        let veth = self.veth_host.clone();
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let signal = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name(format!("fw-{veth}"))
+            .spawn(move || {
+                let (stopped, wake) = &*signal;
+                loop {
+                    let guard = stopped.lock().unwrap_or_else(|e| e.into_inner());
+                    let (guard, _) = wake
+                        .wait_timeout_while(guard, FIREWALL_CHECK_INTERVAL, |stop| !*stop)
+                        .unwrap_or_else(|e| e.into_inner());
+                    if *guard {
+                        return;
+                    }
+                    drop(guard);
+                    if let Err(e) = enforce(&veth, &items) {
+                        tracing::error!(veth = %veth, error = %e, "Cannot restore the agent's firewall; stopping the agent");
+                        fail_closed();
+                        return;
+                    }
+                }
+            })
+            .map_err(|e| anyhow!("Failed to start the firewall check: {e}"))?;
+        Ok(FirewallGuard {
+            stop,
+            thread: Some(thread),
+        })
     }
 
     fn install(&mut self, item: Item) -> Result<()> {
@@ -1185,6 +1439,161 @@ mod tests {
             ("10.200.3.1".into(), "10.200.3.2".into())
         );
         assert_eq!(subnet.cidr(), "10.200.3.0/24");
+    }
+
+    /// `iptables -S` as the kernel prints `items` back.
+    fn listing_of(items: &[Item], family: Family, table: &str) -> String {
+        let mut text = String::new();
+        for item in items.iter().filter(|i| i.table() == (family, table)) {
+            match item {
+                Item::Chain { name, .. } => text.push_str(&format!("-N {name}\n")),
+                Item::Rule { chain, args, .. } => {
+                    let shown = args
+                        .join(" ")
+                        .replace("-p tcp --dport", "-p tcp -m tcp --dport")
+                        .replace("-j REJECT", "-j REJECT --reject-with icmp-port-unreachable")
+                        .replace("ESTABLISHED,RELATED", "RELATED,ESTABLISHED");
+                    text.push_str(&format!("-A {chain} {shown}\n"));
+                }
+            }
+        }
+        text
+    }
+
+    fn listings_of(items: &[Item]) -> Listings {
+        [
+            (Family::V4, "filter"),
+            (Family::V4, "nat"),
+            (Family::V6, "filter"),
+        ]
+        .into_iter()
+        .map(|(family, table)| {
+            let text = format!(
+                "-P INPUT ACCEPT\n-A INPUT -i docker0 -j ACCEPT\n{}",
+                listing_of(items, family, table)
+            );
+            ((family, table), Listing::parse(&text))
+        })
+        .collect()
+    }
+
+    fn firewall() -> Vec<Item> {
+        let direct = [Ipv4Cidr::parse("1.2.3.0/24").unwrap()];
+        RuleSet::for_agent(&AgentFirewall {
+            veth: "qvh-0123456789a",
+            subnet: AgentRange::default().agent(7),
+            broker_port: Some(4000),
+            direct: &direct,
+        })
+        .items
+    }
+
+    fn plan_text(plan: &[(Family, Vec<String>)]) -> Vec<String> {
+        plan.iter()
+            .map(|(family, args)| format!("{} {}", family.tool(), args.join(" ")))
+            .collect()
+    }
+
+    #[test]
+    fn an_intact_firewall_needs_nothing_whatever_iptables_prints() {
+        let items = firewall();
+        assert!(repair_plan(&items, &listings_of(&items)).is_empty());
+        // A table that cannot be listed is not judged.
+        assert!(repair_plan(&items, &Listings::new()).is_empty());
+    }
+
+    #[test]
+    fn a_deleted_jump_is_put_back_at_the_top() {
+        let items = firewall();
+        let jump = "-A INPUT -i qvh-0123456789a -j QONTAIN-IN-0123456789a";
+        let mut listings = listings_of(&items);
+        let filter = listing_of(&items, Family::V4, "filter").replace(&format!("{jump}\n"), "");
+        listings.insert((Family::V4, "filter"), Listing::parse(&filter));
+        assert_eq!(
+            plan_text(&repair_plan(&items, &listings)),
+            ["iptables -t filter -I INPUT 1 -i qvh-0123456789a -j QONTAIN-IN-0123456789a"]
+        );
+    }
+
+    #[test]
+    fn a_chain_that_lost_a_rule_is_refilled_in_order() {
+        let items = firewall();
+        let mut listings = listings_of(&items);
+        let filter = listing_of(&items, Family::V4, "filter").replace(
+            "-A QONTAIN-FWD-0123456789a -d 10.200.0.0/16 -j REJECT --reject-with icmp-port-unreachable\n",
+            "",
+        );
+        listings.insert((Family::V4, "filter"), Listing::parse(&filter));
+        let plan = plan_text(&repair_plan(&items, &listings));
+        let forward: Vec<String> = items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Rule { chain, .. } if chain == "QONTAIN-FWD-0123456789a" => {
+                    Some(format!("iptables {}", item.install_args().join(" ")))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(plan[0], "iptables -t filter -F QONTAIN-FWD-0123456789a");
+        assert_eq!(plan[1..], forward[..]);
+    }
+
+    #[test]
+    fn a_flushed_and_deleted_firewall_is_rebuilt_whole() {
+        let items = firewall();
+        // `iptables -F; iptables -X; iptables -t nat -F`: nothing of ours is left.
+        let mut listings = listings_of(&[]);
+        let v6 = listings_of(&items).remove(&(Family::V6, "filter")).unwrap();
+        listings.insert((Family::V6, "filter"), v6);
+        let plan = plan_text(&repair_plan(&items, &listings));
+        let v4: Vec<String> = items
+            .iter()
+            .filter(|item| item.family() == Family::V4)
+            .map(|item| format!("iptables {}", item.install_args().join(" ")))
+            .collect();
+        assert_eq!(plan, v4);
+        // `iptables -F` alone keeps the (now empty) chains: they are flushed
+        // and refilled, not created.
+        let mut emptied = listings_of(&[]);
+        let chains = "-N QONTAIN-IN-0123456789a\n-N QONTAIN-FWD-0123456789a\n";
+        emptied.insert((Family::V4, "filter"), Listing::parse(chains));
+        let plan = plan_text(&repair_plan(&items, &emptied));
+        assert_eq!(plan[0], "iptables -t filter -F QONTAIN-IN-0123456789a");
+        assert!(
+            plan.iter()
+                .any(|c| c.contains("-I INPUT 1 -i qvh-0123456789a"))
+        );
+        assert!(
+            plan.iter()
+                .any(|c| c.contains("ip6tables -t filter -I INPUT 1"))
+        );
+    }
+
+    #[test]
+    fn listed_rules_compare_as_installed() {
+        let listed = Listing::parse(
+            "-A QONTAIN-IN-x -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n\
+             -A QONTAIN-IN-x -s 10.200.7.2/32 -d 10.200.0.1/32 -p tcp -m tcp --dport 4000 -j ACCEPT\n",
+        );
+        for args in [
+            "-m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
+            "-s 10.200.7.2/32 -d 10.200.0.1/32 -p tcp --dport 4000 -j ACCEPT",
+        ] {
+            let args: Vec<String> = args.split(' ').map(String::from).collect();
+            assert!(
+                listed
+                    .rules
+                    .contains(&("QONTAIN-IN-x".to_string(), normalize(&args))),
+                "{args:?}"
+            );
+        }
+        // A different reject is a different rule.
+        let other = Listing::parse("-A C -j REJECT --reject-with tcp-reset\n");
+        assert!(
+            !other
+                .rules
+                .contains(&("C".to_string(), normalize(&strings(&["-j", "REJECT"]))))
+        );
     }
 
     #[test]

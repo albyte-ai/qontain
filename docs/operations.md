@@ -76,7 +76,10 @@ brokers: [design/multi-node-budgets.md](design/multi-node-budgets.md).
   proxy you run and secure.
 - Native and microVM agents can reach the host only on the broker port and
   in replies to connections the host opened; every other host service is
-  closed to them. On Linux each docker-backend agent gets an internal network
+  closed to them. The process holding the agent re-checks its iptables
+  chains and jumps every 2 seconds: anything removed outside qontain
+  (`iptables -F`, `firewall-cmd --reload`) is logged at error and put back,
+  and if it cannot be, the agent is killed rather than left unconfined. On Linux each docker-backend agent gets an internal network
   with no route out, and, when qontain runs as root, a firewall on its
   bridge that admits only the broker port; without root it can reach
   services listening on the host; on macOS they could also open direct
