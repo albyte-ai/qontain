@@ -1,0 +1,169 @@
+# Changelog
+
+All notable changes to qontain are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and qontain uses
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before 1.0 the
+spec format and CLI may still change between minor versions; such changes
+are marked **Breaking**.
+
+## [Unreleased]
+
+There is no tagged release yet. This section covers everything since the
+first commit.
+
+### Security
+
+- **Native sandbox rebuilt.** Each sandbox maps its users to a dedicated
+  host uid range (from `0x40000000`) instead of running the workload as host
+  uid 1000, drops groups and capabilities before exec, and runs under a
+  minimal init that forwards stop signals and reaps orphans. The seccomp
+  filter is an allowlist with explicit denials for namespace creation,
+  raw/packet sockets, `TIOCSTI`/`TIOCLINUX` and x32 syscalls (it previously
+  failed to build at all). The image root is a read-only overlay with a
+  per-sandbox upper layer; root, `/dev`, `/tmp` and volumes are mounted
+  before the user namespace exists so the agent cannot remount them
+  writable. Volume targets are walked with `O_NOFOLLOW`. The host terminal
+  is no longer passed in.
+- **Network isolation.** Per-agent `QONTAIN-IN-`/`QONTAIN-FWD-` iptables
+  chains admit only the broker port; IPv6 is disabled in the sandbox; a
+  broad `direct:` entry can no longer reach other agents (10.200.0.0/16) or
+  instance metadata (169.254.0.0/16); host forwarding is enabled per
+  interface rather than host-wide. Published ports bind `127.0.0.1` only,
+  and the compose broker no longer listens on every interface.
+- **microVM hardening.** The VMM runs as the sandbox's unprivileged uid
+  under a seccomp deny-list (no exec, no credential changes) and, on Linux
+  5.19+, Landlock. The guest helper drops the agent to an unprivileged uid
+  and bounds each relay to 64 connections. vsock microVMs get their own
+  root per agent instead of writing into the shared image cache. An opt-in
+  macOS VMM sandbox (`QONTAIN_MACOS_SANDBOX=1`).
+- **No silent downgrade.** `isolation: microvm` on a host or build without
+  microVM support is refused unless `QONTAIN_ALLOW_ISOLATION_DOWNGRADE=1`.
+  Brokered docker agents where docker cannot confine egress (Docker Desktop
+  on macOS) are refused unless `QONTAIN_ALLOW_DOCKER_EGRESS=1`.
+- **Broker holes closed.** Percent-encoded hosts
+  (`/egress/evil.com%2Fx.anthropic.com`) can no longer pass an allowlist;
+  redirects are returned to the agent instead of followed; hop-by-hop and
+  forwarding headers are dropped; the broker token is never forwarded
+  upstream and is compared in constant time; the circuit breaker can no
+  longer be reset by agents.
+- **Honest metering and admission.** A hard budget denies a request whose
+  own estimate would exceed what is left, counting live reservations;
+  responses without readable usage are charged their estimate; streamed
+  usage, prompt-cache tokens and very large bodies are metered; prices come
+  from an exact model map with unknown models charged the highest rate;
+  counters saturate instead of wrapping.
+- **Image and registry safety.** Layer digests and image references are
+  validated, extraction cannot escape the rootfs, and everything pulled is
+  verified. Images never carry host access: volumes, `direct:` openings and
+  secret-looking `env` entries are stripped from stored and pulled specs.
+  Registry credentials from the environment are sent only to
+  `QONTAIN_REGISTRY_HOST`.
+- **Docker backend hardening.** Containers drop all capabilities, set
+  `no-new-privileges`, a pids limit, swap equal to memory and an init, use
+  an internal network, and (as root on Linux) a bridge firewall that admits
+  only the broker.
+- **Private state.** `~/.qontain` is created 0700 and never falls back to
+  `/tmp`; state files are written atomically under a lock. The state
+  directory and the directories qontain creates in it are refused if they
+  are symlinks or owned by another user. The dashboard is read-only,
+  loopback-only, strips recorded bodies and sends the broker token only to
+  a live supervisor of the same user. Wire schemas refuse keywords qontain
+  cannot enforce.
+- **Pinned microVM dependencies.** `install.sh` verifies the libkrunfw
+  tarball's SHA256 and the libkrun commit before installing them.
+
+### Added
+
+- `qontain run`, `compose up/down/status/replay`, `ps`, `logs`, `inspect`,
+  `stop`, `events`, `top`, `kill-all`, `init`, and the native namespace,
+  libkrun microVM (Linux KVM, macOS Hypervisor.framework, TSI or vsock
+  networking) and docker backends.
+- The egress broker: per-agent attribution, hostname allowlist, token and
+  cost metering, budget admission, streaming relay, brokered tools
+  (`QONTAIN_TOOL_<NAME>`), typed agent-to-agent wires with JSON Schema
+  contracts, the flight recorder and offline replay.
+- `qontain broker`: the broker as a config-driven sidecar for ECS,
+  Kubernetes or EC2.
+- Agent images: `qontain build`, `push`, `pull` and `images`, stored as OCI
+  artifacts in any registry; `.qontainignore`.
+- `qontain dashboard`, Prometheus `/metrics`, JSON logs
+  (`QONTAIN_LOG_FORMAT=json`) and per-request correlation ids.
+- Broker authentication (`QONTAIN_BROKER_TOKEN`), an aggregate spend
+  circuit breaker with an operator control endpoint
+  (`QONTAIN_CONTROL_TOKEN`), and opt-in `/metrics` auth
+  (`QONTAIN_METRICS_AUTH`).
+- Detached runs (`run -d`) and detached compose supervisors (`compose up
+  -d`), with logs under `~/.qontain/logs`.
+- Python, TypeScript and Rust SDKs with typed refusal errors.
+- `install.sh`, the governance demo, arm64 Linux and macOS support.
+- `QONTAIN_HOME` to name the state directory explicitly.
+- A tag-triggered release workflow publishing Linux binaries (native
+  sandbox and docker variants, plus `qontain-guest`) with `SHA256SUMS`.
+
+### Changed
+
+- **Breaking:** spec files are parsed strictly: every Qontainfile, compose
+  file and broker config type has `deny_unknown_fields`, so a typo is an
+  error naming the key. Volume modes other than `ro`/`rw`, non-positive
+  budgets and timings, zero or overflowing memory sizes and duplicate ports
+  are errors.
+- **Breaking:** agent names (Qontainfile `name`, compose agent keys, broker
+  agents, `run --name`) must match `[a-z0-9][a-z0-9_-]{0,62}`: lowercase
+  only.
+- **Breaking:** `permissions.network.direct` takes IPv4 addresses and CIDRs
+  only; hostnames and IPv6 are refused (name-based egress belongs in
+  `outbound`).
+- **Breaking:** the SDKs send the broker token as `X-Qontain-Token`, and the
+  broker accepts it there (or as a matching `Authorization: Bearer`, which
+  is then not forwarded). Other `Authorization` headers now pass through to
+  the upstream API instead of being consumed.
+- **Breaking:** `POST /control/breaker` requires `QONTAIN_CONTROL_TOKEN`
+  instead of the agents' broker token; without it the breaker cannot be
+  changed over HTTP.
+- **Breaking:** native and microVM agents run as an unprivileged
+  per-sandbox uid, so a read-write volume must be writable by that uid.
+  qontain does not chown your directories; the start fails naming the uid
+  to grant (an ACL is accepted as the grant).
+- **Breaking:** qontain only removes docker containers carrying the
+  `io.qontain.managed` label. A container with the agent's name left by an
+  older version is refused until you remove it (`docker rm -f <name>`).
+- **Breaking:** under sudo, state lives in the invoking user's
+  `~/.qontain` (not root's), so `qontain build` as the user and
+  `sudo qontain run` share images and the user's `events`/`top` see sudo
+  runs. Set `QONTAIN_HOME` to keep a separate directory.
+- **Breaking:** `run --network`, `logs --ports-only` and `logs -f/-n` are
+  gone (use `--follow`/`--tail`); `kill-all` needs `-y` when stdin is not
+  a terminal.
+- Warnings are shown by default and all logs go to stderr, so `--json`
+  output stays parseable.
+- Supervisor state files are named by a stable hash of the compose path.
+
+### Removed
+
+- Spec fields that were accepted but never enforced now fail with "not
+  supported": `permissions.filesystem`, `resources.gpu`,
+  `isolation: wasm`, `replicas` other than 1, non-TCP port protocols,
+  compose `build:` and `networks:`. `deny_all_except_ports` is gone (the
+  firewall always denies by default).
+- The unused firewall, proxy and network-manager modules, and the tonic and
+  protobuf build step.
+
+### Fixed
+
+- Budgets: `on_exceed` is honoured by the broker, `pause` resumes, bursts
+  cannot overshoot a budget, and leaked reservations are swept after 10
+  minutes.
+- Lifecycle: stop signals reach the workload, zombies and recycled pids are
+  never mistaken for live agents, failed or interrupted starts roll back
+  what they started, `kill-all` stops docker containers and their
+  networks, and crashed runs' firewall rules, cgroups and veths are
+  reconciled on the next start.
+- State: concurrent writers no longer lose updates to `state.json` and
+  `usage.json`; a corrupt state file is moved aside instead of failing every
+  command; a missing `HOME` uses the password database's home.
+- Images: hard links and parent symlinks in layers resolve inside the
+  rootfs; multi-platform indexes are pulled; a cached image is used, with a
+  warning, when the registry is unreachable.
+- Reporting: `run -d`, `compose up -d` and `kill-all` report background
+  failures; `inspect`, `top`, `ps` and `events` show only recorded facts and
+  escape terminal control characters; `logs --follow` no longer drops lines.
