@@ -15,6 +15,7 @@ fn loopback_policy(name: &str, budget: Option<Budget>, tools: Vec<String>) -> Ag
         allowed_hosts: vec![],
         budget,
         tools_allowed: tools,
+        ..Default::default()
     }
 }
 
@@ -211,6 +212,7 @@ async fn tool_call_denied_once_max_tool_calls_reached() {
         max_cost_usd: None,
         max_duration_secs: None,
         max_tool_calls: Some(2),
+        max_concurrent_requests: None,
         on_exceed: BudgetAction::Stop,
     };
     broker
@@ -307,6 +309,7 @@ async fn flight_recorder_captures_egress_and_replay_serves_it() {
             allowed_hosts: vec![format!("127.0.0.1:{}", upstream.port())],
             budget: None,
             tools_allowed: vec![],
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -353,6 +356,7 @@ async fn flight_recorder_captures_egress_and_replay_serves_it() {
             allowed_hosts: vec![format!("127.0.0.1:{}", upstream.port())],
             budget: None,
             tools_allowed: vec![],
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -557,6 +561,7 @@ fn tool_budget(max: u64) -> Budget {
         max_cost_usd: None,
         max_duration_secs: None,
         max_tool_calls: Some(max),
+        max_concurrent_requests: None,
         on_exceed: BudgetAction::Stop,
     }
 }
@@ -761,6 +766,7 @@ async fn replay_serves_the_recorded_content_type_and_refuses_truncated_recording
             allowed_hosts: vec!["api.example.com".into()],
             budget: None,
             tools_allowed: vec![],
+            ..Default::default()
         })
         .await
         .unwrap();

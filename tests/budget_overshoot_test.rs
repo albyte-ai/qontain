@@ -49,9 +49,11 @@ async fn broker_with_budget(
                 max_cost_usd: None,
                 max_duration_secs: None,
                 max_tool_calls: None,
+                max_concurrent_requests: None,
                 on_exceed: BudgetAction::Stop,
             }),
             tools_allowed: vec![],
+            ..Default::default()
         })
         .await
         .unwrap();

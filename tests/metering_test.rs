@@ -136,6 +136,12 @@ const EXPECTED: &[(&str, f64, f64)] = &[
     ("o3", 2.0, 8.0),
     ("o3-mini", 1.10, 4.40),
     ("o4-mini", 1.10, 4.40),
+    ("gemini-3-pro-preview", 2.0, 12.0),
+    ("gemini-2.5-pro", 1.25, 10.0),
+    ("gemini-2.5-flash", 0.30, 2.50),
+    ("gemini-2.5-flash-lite", 0.10, 0.40),
+    ("gemini-2.0-flash", 0.10, 0.40),
+    ("gemini-2.0-flash-lite", 0.075, 0.30),
 ];
 
 #[test]

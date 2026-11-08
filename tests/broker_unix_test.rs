@@ -33,6 +33,7 @@ async fn unix_socket_requests_are_attributed_to_the_socket_agent() {
             allowed_hosts: vec![],
             budget: None,
             tools_allowed: vec!["lookup".into()],
+            ..Default::default()
         })
         .await
         .unwrap();

@@ -156,3 +156,112 @@ platform you already have.
 | `QONTAIN_MACOS_SANDBOX` | Set to `1` on macOS to confine each VMM with a sandbox profile. Opt-in. |
 | `QONTAIN_HOME` | The state directory, used as is instead of `~/.qontain` (including under sudo). Absolute path. See "State is node-local" above. |
 | `QONTAIN_MOCK_RUNTIME=1` | Run without a real backend (used by tests). |
+
+## Credentials
+
+By default an agent authenticates to its LLM provider itself: whatever
+`Authorization` / `x-api-key` header it sends to an allowlisted host is
+forwarded unchanged. That means the agent holds the real key, and a
+prompt-injected agent can leak it, or swap in an attacker's key on the same
+allowlisted host and send your data into the attacker's account.
+
+To keep keys out of agents, let the broker hold them:
+
+```yaml
+# Qontainfile
+permissions:
+  network:
+    outbound: [api.anthropic.com, api.openai.com]
+    credentials:
+      api.anthropic.com: {header: x-api-key, from_env: ANTHROPIC_API_KEY}
+      api.openai.com: {header: authorization, scheme: Bearer, from_env: OPENAI_API_KEY}
+```
+
+The same map goes under a compose service's `credentials:` and under an
+agent of the standalone broker config (`qontain broker --config`).
+
+- Each key is a host from `outbound` (no port; it applies on every port).
+  `header` is the header to set; `scheme`, if given, is put before the
+  secret (`Bearer <secret>`).
+- The secret comes from `from_env` (a variable of **qontain's own**
+  environment) or `from_file` (a file, read and trimmed), exactly one. It is
+  read when the agent starts; if it is unset, empty or unreadable the start
+  fails, naming the host and the variable or file. `compose up` and
+  `qontain broker` check every agent's secrets before starting anything.
+- For a host with a credential the broker drops every credential the agent
+  sends (`authorization`, `x-api-key`, `api-key`, `x-goog-api-key`,
+  `proxy-authorization`, the configured header, and `key` / `api_key` query
+  parameters) and sets the configured one. The upstream sees only yours.
+- Hosts without a credential keep today's pass-through: the agent's own
+  headers are forwarded. Configure a credential for every provider host
+  whose key you do not want agents to hold.
+- Agents never receive the secret: agents do not inherit qontain's
+  environment, only `run -e` / compose `env:` / the spec's `env` reach
+  them. qontain warns if one of those passes the same variable a credential
+  reads, since the agent could then read it.
+- The secret is never written anywhere: specs store only the variable name
+  or path, events and logs record `credential_injected: true`, and nothing
+  else about it. Images built with `qontain build` (and pulled images) carry
+  no `credentials` at all: a shared image could otherwise point your secret
+  at a host of its choosing. Grant credentials from the Qontainfile you run
+  with `--file`, a compose file, or the broker config.
+- Credentials are only ever set on egress to their own host: tool
+  backends and channel destinations never receive them.
+- Responses are relayed to the agent unchanged. A host that reflects
+  request headers back (an echo or debugging service) would show the agent
+  its credential, so configure credentials only for API hosts; the flight
+  recorder redacts the secret from recorded response bodies regardless.
+
+## Budgets: what is metered
+
+A token or cost budget (`max_tokens`, `max_cost_usd`) is only as good as
+the metering behind it, so for known provider hosts the broker is
+fail-closed:
+
+| Provider | Hosts | Metered | Known free | Refused under a budget |
+|----------|-------|---------|------------|------------------------|
+| Anthropic | `api.anthropic.com` | `POST /v1/messages`, `/v1/complete` | `POST /v1/messages/count_tokens`, `GET /v1/models…`, `GET` batch status/results and files | `/v1/messages/batches` (create, cancel), file uploads, anything else |
+| OpenAI | `api.openai.com` | `POST /v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings` | `POST /v1/moderations`, `GET /v1/models…`, `GET` batches/files | `/v1/batches`, `/v1/files`, `/v1/uploads`, images, audio, anything else |
+| Bedrock | `bedrock*.<region>.amazonaws.com` | `POST /model/{id}/invoke`, `invoke-with-response-stream`, `converse`, `converse-stream` (model from the URL) | `POST /model/{id}/count-tokens`, `GET /foundation-models…`, `GET /inference-profiles…` | `async-invoke`, model invocation (batch) jobs, agents, anything else |
+| Gemini | `generativelanguage.googleapis.com` | `POST /v1*/models/{m}:generateContent`, `:streamGenerateContent`, `:embedContent`, `:batchEmbedContents`, `/v1beta/openai/…` (model from the URL) | `:countTokens`, `GET /v1*/models…` | `:batchGenerateContent`, `cachedContents`, files, anything else |
+| Vertex AI | `aiplatform.googleapis.com`, `<region>-aiplatform.googleapis.com` | `…/publishers/{p}/models/{m}:generateContent`, `:streamGenerateContent`, `:rawPredict`, `:streamRawPredict`, `:predict`, `…/endpoints/openapi/chat/completions` | `:countTokens` | batch prediction jobs, anything else |
+| Azure OpenAI | `*.openai.azure.com`, `*.cognitiveservices.azure.com`, `*.services.ai.azure.com` | `/openai/deployments/{d}/chat/completions`, `/completions`, `/embeddings`, `/responses`; `/openai/v1/…`; `/models/chat/completions` | `GET /openai/models…`, `GET /openai/deployments` | `/openai/batches`, `/openai/files`, anything else |
+
+- A metered request is admitted on a pessimistic estimate (body size plus
+  its output limit: `max_tokens`, `max_completion_tokens`,
+  `max_output_tokens`, `inferenceConfig.maxTokens` or
+  `generationConfig.maxOutputTokens`, else 4096), priced at the model named
+  in the URL or body (unknown models and Azure deployment names at the
+  highest known rate). It is charged what the response reports: `usage`
+  (Anthropic, OpenAI, Bedrock Converse, Anthropic-on-Bedrock, Azure),
+  `usageMetadata` (Gemini, Vertex), in JSON bodies, SSE streams, Gemini's
+  JSON-array streams and Bedrock's binary event streams where the usage is
+  plain JSON. A successful (or cut-off) response whose usage cannot be read
+  is charged its estimate (`metering: failed` in the flight recorder), on
+  every metered endpoint: Bedrock's `invoke-with-response-stream` hides
+  usage in base64 frames and is always charged this way.
+- A request to a known provider host that is neither metered nor known to
+  be free is refused under a token or cost budget with `403` ("unmetered
+  endpoint under a budget") and recorded as `egress_denied` with reason
+  `unmetered_endpoint`, whatever `on_exceed` says. Paths with empty, `.` or
+  `..` segments never match a listed endpoint. Batch APIs are refused this
+  way by default: a batch carries any number of generations the broker
+  never sees the results of.
+- To call such an endpoint anyway, allow it explicitly with
+  `permissions.network.unmetered: [host/path-prefix]` (compose
+  `unmetered:`, broker config `unmetered:`), e.g.
+  `[api.anthropic.com/v1/messages/batches]`. The prefix matches whole path
+  segments. **Its spend is not counted against the budget**: the budget no
+  longer bounds what the agent can spend there. Images cannot grant it.
+- Each budgeted agent may have at most `budget.max_concurrent_requests`
+  egress requests in flight (default 16); more are refused with `429`
+  (reason `concurrency_limit`). Requests are admitted on their estimates, so
+  this bounds how far a burst can overshoot when actual usage exceeds them.
+- A request's reservation is refreshed while its response is still being
+  relayed, so a long stream keeps counting against the budget until it is
+  metered; only a reservation nobody refreshes (its request died) expires
+  after the TTL.
+- Hosts that are not known providers keep the generic treatment: a
+  response that reports usage is charged, a request body naming a `model`
+  is charged its estimate when the response reports none, and anything else
+  is free. Budgets still count tool calls and duration for every agent.

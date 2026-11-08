@@ -97,12 +97,14 @@ impl Delta {
 struct Reservation {
     tokens: u64,
     cost: f64,
+    /// When the reservation was made or last refreshed.
     created_ms: u64,
 }
 
-/// A reservation older than this is presumed dead (hung request or a meter
-/// task that never released) and stops counting against the budget.
-/// Generous enough to cover a slow long-context/streaming response.
+/// A reservation not refreshed for this long is presumed dead (hung request
+/// or a meter task that never released) and stops counting against the
+/// budget. The broker refreshes the reservation of a response it is still
+/// relaying, so a long stream keeps its reservation.
 const RESERVATION_TTL_MS: u64 = 10 * 60 * 1000;
 
 /// Handle for one reservation; release or commit exactly that one.
@@ -139,10 +141,10 @@ impl LedgerState {
     }
 
     /// Recorded usage plus live reservations, after sweeping expired ones.
-    fn projected(&mut self, agent: &str, now: u64) -> (u64, f64) {
+    fn projected(&mut self, agent: &str, now: u64, ttl_ms: u64) -> (u64, f64) {
         let recorded = self.view(agent);
         let bucket = self.egress.entry(agent.to_string()).or_default();
-        bucket.retain(|_, r| now.saturating_sub(r.created_ms) < RESERVATION_TTL_MS);
+        bucket.retain(|_, r| now.saturating_sub(r.created_ms) < ttl_ms);
         let held_tokens = bucket
             .values()
             .fold(0u64, |sum, r| sum.saturating_add(r.tokens));
@@ -153,9 +155,9 @@ impl LedgerState {
         )
     }
 
-    fn live_tool_reservations(&mut self, agent: &str, now: u64) -> u64 {
+    fn live_tool_reservations(&mut self, agent: &str, now: u64, ttl_ms: u64) -> u64 {
         let bucket = self.tools.entry(agent.to_string()).or_default();
-        bucket.retain(|_, created| now.saturating_sub(*created) < RESERVATION_TTL_MS);
+        bucket.retain(|_, created| now.saturating_sub(*created) < ttl_ms);
         bucket.len() as u64
     }
 }
@@ -291,6 +293,7 @@ fn next_reservation_id() -> u64 {
 /// Usage of every agent, stored at `~/.qontain/usage.json` by default.
 pub struct UsageStore {
     ledger: Arc<Ledger>,
+    reservation_ttl_ms: u64,
 }
 
 impl UsageStore {
@@ -301,7 +304,18 @@ impl UsageStore {
     pub fn with_path(path: PathBuf) -> Result<Self> {
         Ok(Self {
             ledger: ledger_for(&path)?,
+            reservation_ttl_ms: RESERVATION_TTL_MS,
         })
+    }
+
+    /// How long an unrefreshed reservation lives (default 10 minutes).
+    pub fn with_reservation_ttl(mut self, ttl: std::time::Duration) -> Self {
+        self.reservation_ttl_ms = (ttl.as_millis() as u64).max(1);
+        self
+    }
+
+    pub fn reservation_ttl(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.reservation_ttl_ms)
     }
 
     /// Load the file now, so later admission checks never wait on disk.
@@ -359,7 +373,7 @@ impl UsageStore {
         let used = state
             .view(agent)
             .tool_calls
-            .saturating_add(state.live_tool_reservations(agent, now));
+            .saturating_add(state.live_tool_reservations(agent, now, self.reservation_ttl_ms));
         if max_calls.is_some_and(|max| used >= max) {
             return Ok(None);
         }
@@ -418,7 +432,7 @@ impl UsageStore {
         let est_tokens = est_tokens.max(1);
         let now = now_ms();
         let mut state = self.ledger.state();
-        let (tokens, cost) = state.projected(agent, now);
+        let (tokens, cost) = state.projected(agent, now, self.reservation_ttl_ms);
         if max_tokens.is_some_and(|max| tokens.saturating_add(est_tokens) > max)
             || max_cost.is_some_and(|max| add_cost(cost, est_cost) > max)
         {
@@ -450,6 +464,22 @@ impl UsageStore {
             if bucket.is_empty() {
                 state.egress.remove(agent);
             }
+        }
+    }
+
+    /// Keep a reservation alive: its request is still in progress. Returns
+    /// whether it was still held (an expired or released one is not
+    /// revived).
+    pub fn refresh_egress(&self, agent: &str, id: ReservationId) -> bool {
+        let now = now_ms();
+        let ttl = self.reservation_ttl_ms;
+        let mut state = self.ledger.state();
+        match state.egress.get_mut(agent).and_then(|b| b.get_mut(&id.0)) {
+            Some(r) if now.saturating_sub(r.created_ms) < ttl => {
+                r.created_ms = now;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -555,6 +585,37 @@ mod reservation_tests {
             "stale reservation not swept, budget leaked"
         );
         assert_eq!(s.reservation_count(agent), 1);
+    }
+
+    #[test]
+    fn a_refreshed_reservation_outlives_the_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = UsageStore::with_path(dir.path().join("u.json"))
+            .unwrap()
+            .with_reservation_ttl(std::time::Duration::from_millis(200));
+        assert_eq!(s.reservation_ttl(), std::time::Duration::from_millis(200));
+        let id = s
+            .try_reserve_egress("a", Some(1000), None, 800, 0.0)
+            .unwrap()
+            .unwrap();
+        for _ in 0..4 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(s.refresh_egress("a", id));
+        }
+        assert!(
+            s.try_reserve_egress("a", Some(1000), None, 800, 0.0)
+                .unwrap()
+                .is_none(),
+            "a refreshed reservation must keep counting"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert!(
+            !s.refresh_egress("a", id),
+            "an expired reservation is not revived"
+        );
+        s.release_egress("a", id);
+        assert!(!s.refresh_egress("a", id));
+        assert!(!s.refresh_egress("nobody", id));
     }
 
     #[test]

@@ -188,6 +188,7 @@ mod tests {
                 max_cost_usd: None,
                 max_duration_secs: Some(1),
                 max_tool_calls: None,
+                max_concurrent_requests: None,
                 on_exceed: action,
             },
             started_at: crate::runtime::now_secs() - 100,

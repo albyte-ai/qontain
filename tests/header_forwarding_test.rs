@@ -72,6 +72,7 @@ async fn exchange(auth: Option<&str>, headers: &[(&str, &str)]) -> Exchange {
             allowed_hosts: vec![format!("127.0.0.1:{}", up.port())],
             budget: None,
             tools_allowed: vec![],
+            ..Default::default()
         })
         .await
         .unwrap();

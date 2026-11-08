@@ -13,15 +13,18 @@ mod attribution;
 mod auth;
 mod channels;
 mod control;
+mod credentials;
 mod egress;
 mod headers;
 mod host;
+mod inflight;
 mod meter_tap;
 mod replay;
 mod tools;
 
 pub use attribution::RegistrationGuard;
 pub use auth::TOKEN_HEADER;
+pub use credentials::Credential;
 pub use host::{egress_host, host_allowed};
 pub use replay::ReplayCache;
 
@@ -53,7 +56,7 @@ pub struct Wire {
 }
 
 /// Per-agent egress policy registered with the broker at agent start.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AgentPolicy {
     pub agent_name: String,
     /// Source IPs attributed to this agent (container IP, plus loopback in
@@ -65,6 +68,13 @@ pub struct AgentPolicy {
     pub budget: Option<Budget>,
     /// Tools this agent may invoke via the broker's /tools endpoint.
     pub tools_allowed: Vec<String>,
+    /// Credentials the broker injects, at most one per host. On those hosts
+    /// every credential the agent sends is dropped; on other allowlisted
+    /// hosts the agent's own headers pass through.
+    pub credentials: Vec<Credential>,
+    /// `host/path-prefix` endpoints of known providers this agent may call
+    /// under a token or cost budget although the broker cannot meter them.
+    pub unmetered: Vec<String>,
 }
 
 /// The agent label for requests no registered agent can be found for. Agent
@@ -104,6 +114,25 @@ struct BrokerState {
     tripped: Arc<AtomicBool>,
     tool_endpoints: HashMap<String, String>,
     max_body_bytes: usize,
+    in_flight: Arc<inflight::InFlight>,
+    /// Test-only host -> address overrides; see `with_test_resolution`.
+    resolve_overrides: Vec<(String, SocketAddr)>,
+}
+
+/// The client the broker sends upstream with. Redirects are relayed, not
+/// followed: following one would send the request, and its credential, to
+/// an unvetted host.
+fn upstream_client(resolve: &[(String, SocketAddr)]) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .read_timeout(std::time::Duration::from_secs(300));
+    for (host, addr) in resolve {
+        builder = builder.resolve(host, *addr);
+    }
+    builder
+        .build()
+        .expect("reqwest client with static configuration")
 }
 
 impl BrokerState {
@@ -144,15 +173,7 @@ impl EgressBroker {
                 attribution: attribution::Attribution::default(),
                 wires: RwLock::default(),
                 usage,
-                // Redirects are relayed, not followed: following one would
-                // send the request, and the agent's API key, to an unvetted
-                // host.
-                client: reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .connect_timeout(std::time::Duration::from_secs(10))
-                    .read_timeout(std::time::Duration::from_secs(300))
-                    .build()
-                    .expect("reqwest client with static configuration"),
+                client: upstream_client(&[]),
                 upstream_scheme,
                 events: OnceLock::new(),
                 replay: OnceLock::new(),
@@ -165,8 +186,25 @@ impl EgressBroker {
                 max_body_bytes: max_body_bytes_from(
                     std::env::var("QONTAIN_MAX_REQUEST_BYTES").ok().as_deref(),
                 ),
+                in_flight: Arc::default(),
+                resolve_overrides: Vec::new(),
             }),
         }
+    }
+
+    /// For tests only, on a broker from [`Self::new_insecure_for_tests`]:
+    /// send requests for `host` (a provider's name, say) to `addr`'s IP
+    /// instead of resolving it, so a local upstream can stand in for it.
+    /// The port still comes from the egress URL (`/egress/{host}:{port}`).
+    pub fn with_test_resolution(mut self, host: &str, addr: SocketAddr) -> Self {
+        let state = self.configure();
+        assert_eq!(
+            state.upstream_scheme, "http",
+            "test resolution is only for insecure test brokers"
+        );
+        state.resolve_overrides.push((host.to_string(), addr));
+        state.client = upstream_client(&state.resolve_overrides);
+        self
     }
 
     fn configure(&mut self) -> &mut BrokerState {
