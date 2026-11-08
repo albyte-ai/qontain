@@ -76,6 +76,9 @@ first commit.
 
 ### Added
 
+- `QONTAIN_SUBNET` picks the /16 native and microVM agents are addressed
+  from (default `10.200.0.0/16`). An agent start is refused when the range
+  overlaps a route on the host, instead of shadowing those destinations.
 - `qontain run`, `compose up/down/status/replay`, `ps`, `logs`, `inspect`,
   `stop`, `events`, `top`, `kill-all`, `init`, and the native namespace,
   libkrun microVM (Linux KVM, macOS Hypervisor.framework, TSI or vsock

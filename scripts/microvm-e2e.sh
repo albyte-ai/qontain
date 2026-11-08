@@ -9,6 +9,12 @@ qontain=${1:-target/release/qontain}
 [ -x "$qontain" ] || { echo "qontain binary not found: $qontain" >&2; exit 2; }
 [ -c /dev/kvm ] || { echo "/dev/kvm not available" >&2; exit 2; }
 
+# Agent addresses come from QONTAIN_SUBNET (a /16); its .0.1 is the broker.
+subnet=${QONTAIN_SUBNET:-10.200.0.0/16}
+subnet_prefix=$(echo "$subnet" | cut -d. -f1-2)
+broker_ip="$subnet_prefix.0.1"
+export QONTAIN_SUBNET="$subnet"
+
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 chmod 755 "$work"
@@ -137,7 +143,7 @@ host_ip=$(hostname -I | awk '{print $1}')
 cat > "$work/serve.sh" <<'EOF'
 #!/bin/sh
 ( while :; do echo pong | nc -l -p 8080; done ) &
-for target in "$HOST_IP" 10.200.0.1; do
+for target in "$HOST_IP" "$BROKER_IP"; do
   if timeout 6 nc -z -w 4 "$target" 22; then echo "ssh_$target=reached"; else echo "ssh_$target=blocked"; fi
 done
 echo serving
@@ -161,7 +167,7 @@ for pair in "pub-vm microvm" "pub-native container"; do
   port=$((port + 1))
   qontainfile "$1" "$2" '[]'
   sed -i "s|entrypoint: /probe/probe.sh|entrypoint: /probe/serve.sh|" "$work/$1.yaml"
-  sed -i "s|^  HOLD_SECS: .*|&\n  HOST_IP: \"$host_ip\"|" "$work/$1.yaml"
+  sed -i "s|^  HOLD_SECS: .*|&\n  HOST_IP: \"$host_ip\"\n  BROKER_IP: \"$broker_ip\"|" "$work/$1.yaml"
   "$qontain" run -d --file "$work/$1.yaml" --name "$1" -p "$port:8080" "$1" > "$work/$1.start" 2>&1 || true
   log=$(sed -n 's/.*log \(.*\))$/\1/p' "$work/$1.start")
   for _ in $(seq 40); do grep -q serving "$log" 2>/dev/null && break; sleep 1; done
@@ -169,7 +175,7 @@ for pair in "pub-vm microvm" "pub-native container"; do
   if [ "$reply" = pong ]; then echo "ok   $1: port $port answers on 127.0.0.1"; else echo "FAIL $1: 127.0.0.1:$port gave $reply"; failures=$((failures + 1)); fi
   reply=$(probe_port "$host_ip" "$port")
   if [ "$reply" = refused ]; then echo "ok   $1: port $port refused on $host_ip"; else echo "FAIL $1: $host_ip:$port gave $reply"; failures=$((failures + 1)); fi
-  for target in "$host_ip" 10.200.0.1; do
+  for target in "$host_ip" "$broker_ip"; do
     if grep -qx "ssh_$target=blocked" "$log"; then echo "ok   $1: host ssh on $target blocked from the agent"
     else echo "FAIL $1: host ssh on $target: $(grep "^ssh_$target=" "$log" || echo none)"; failures=$((failures + 1)); fi
   done
@@ -186,7 +192,7 @@ log=$(sed -n 's/.*log \(.*\))$/\1/p' "$work/crash.start")
 for _ in $(seq 30); do grep -q trap-ready "$log" 2>/dev/null && break; sleep 1; done
 pkill -KILL -f "run --name crash " || true
 for _ in $(seq 20); do ip -br link | grep -q '^qv' || break; sleep 1; done
-stale=$(( $(iptables -S | grep -c 10.200. || true) + $(iptables -t nat -S | grep -c 10.200. || true) ))
+stale=$(( $(iptables -S | grep -cF "$subnet_prefix." || true) + $(iptables -t nat -S | grep -cF "$subnet_prefix." || true) ))
 cat > "$work/after.sh" <<'EOF'
 #!/bin/sh
 echo "broker_health=$(wget -q -T 5 -O- "$QONTAIN_BROKER/healthz" 2>&1)"
@@ -203,8 +209,8 @@ else
 fi
 
 leftovers=$(( $(ip -br link | grep -c '^qv' || true) \
-  + $(iptables -S | grep -c 10.200. || true) \
-  + $(iptables -t nat -S | grep -c 10.200. || true) ))
+  + $(iptables -S | grep -cF "$subnet_prefix." || true) \
+  + $(iptables -t nat -S | grep -cF "$subnet_prefix." || true) ))
 if [ "$leftovers" -eq 0 ]; then
   echo "ok   no leftover veths or iptables rules"
 else
