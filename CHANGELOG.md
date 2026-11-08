@@ -110,6 +110,10 @@ first commit.
 - `permissions.network.unmetered` to allow a provider endpoint the broker
   cannot meter under a budget, and `budget.max_concurrent_requests`
   (default 16).
+- Finer outbound entries: `=host` allows that host only, `*.host` its
+  subdomains only, and `{host, methods, paths}` restricts a host to HTTP
+  methods and whole-segment path prefixes. A plain `host` still allows the
+  host and every subdomain.
 
 ### Changed
 
@@ -153,6 +157,10 @@ first commit.
 - **Breaking:** `run --network`, `logs --ports-only` and `logs -f/-n` are
   gone (use `--follow`/`--tail`); `kill-all` needs `-y` when stdin is not
   a terminal.
+- An `outbound` entry that is not a valid host (`https://api.example.com`,
+  `bad host`) is refused when the spec is parsed; it used to match nothing.
+  A plain `host` entry keeps matching the host and all its subdomains:
+  write `=host` where subdomains should stay closed.
 - Warnings are shown by default and all logs go to stderr, so `--json`
   output stays parseable.
 - Supervisor state files are named by a stable hash of the compose path.

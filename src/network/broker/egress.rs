@@ -6,7 +6,8 @@ use super::inflight::{Refresher, Slot};
 use super::meter_tap::{Metering, Tap};
 use super::replay::Recorded;
 use super::{
-    BrokerState, UNKNOWN_AGENT, auth, deny, egress_host, headers as relay_headers, next_req_id,
+    BrokerState, UNKNOWN_AGENT, Verdict, auth, deny, egress_host, headers as relay_headers,
+    next_req_id,
 };
 use crate::network::metrics::Surface;
 use crate::network::provider::endpoints::{self, Endpoint};
@@ -103,14 +104,26 @@ pub(super) async fn handle_egress(
             "invalid egress host",
         );
     };
-    if !policy.allows(&host) {
-        return refuse(
-            agent,
-            Outcome::DeniedNotInAllowlist,
-            "not_in_allowlist",
-            StatusCode::FORBIDDEN,
-            "destination host not in this agent's outbound allowlist",
-        );
+    match policy.check(&host, method.as_str(), &path) {
+        Verdict::Allowed => {}
+        Verdict::HostNotAllowed => {
+            return refuse(
+                agent,
+                Outcome::DeniedNotInAllowlist,
+                "not_in_allowlist",
+                StatusCode::FORBIDDEN,
+                "destination host not in this agent's outbound allowlist",
+            );
+        }
+        Verdict::RequestNotAllowed => {
+            return refuse(
+                agent,
+                Outcome::DeniedNotInAllowlist,
+                "outside_outbound_rules",
+                StatusCode::FORBIDDEN,
+                "method or path not allowed by this agent's outbound rules for this host",
+            );
+        }
     }
 
     let budget = policy.policy.budget.as_ref();

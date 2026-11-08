@@ -325,6 +325,9 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
 - **Authentication.** With `QONTAIN_BROKER_TOKEN` set, agents must present it;
   the SDKs send it as `X-Qontain-Token`, leaving the agent's own
   `Authorization` header for its upstream API.
+- **Allowlist entries.** `host` (with its subdomains), `=host` (exactly),
+  `*.host` (subdomains only), or `{host, methods, paths}` to limit a host
+  to some HTTP methods and path prefixes.
 - **Credentials.** `permissions.network.credentials` maps an allowlisted
   host to a header and a source (`from_env` or `from_file`). The broker
   drops whatever credentials the agent sends to that host and sets its own.

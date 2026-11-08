@@ -6,7 +6,8 @@
 //! one can be printed, stored and shared. The secret is read when the agent
 //! starts and lives only in the broker's memory: the agent never sees it.
 
-use crate::network::broker::{egress_host, host_allowed};
+use super::outbound::{OutboundEntry, covers_host};
+use crate::network::broker::egress_host;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -155,33 +156,21 @@ fn credential_host(host: &str) -> anyhow::Result<String> {
     Ok(normalized)
 }
 
-/// Outbound entries in `egress_host` form without their ports: a credential
-/// or unmetered allowance names a host, whichever ports the allowlist opens.
-fn hosts_without_ports(outbound: &[String]) -> Vec<String> {
-    outbound
-        .iter()
-        .filter_map(|h| egress_host(h))
-        .map(|h| {
-            h.rsplit_once(':')
-                .map_or(h.clone(), |(name, _)| name.to_string())
-        })
-        .collect()
-}
-
 /// Validate a credential map against the agent's outbound allowlist: every
-/// host valid, allowed, and named once; every credential well-formed.
+/// host valid, allowed, and named once; every credential well-formed. A
+/// credential or unmetered allowance names a host, whichever ports, methods
+/// and paths the allowlist opens on it.
 pub fn validate_credentials(
     credentials: &CredentialMap,
-    outbound: &[String],
+    outbound: &[OutboundEntry],
 ) -> anyhow::Result<()> {
-    let allowlist = hosts_without_ports(outbound);
     let mut seen = std::collections::HashSet::new();
     for (host, credential) in credentials {
         let normalized = credential_host(host)?;
         if !seen.insert(normalized.clone()) {
             anyhow::bail!("credential host {host} is declared twice");
         }
-        if !host_allowed(&allowlist, &normalized) {
+        if !covers_host(outbound, &normalized) {
             anyhow::bail!(
                 "credential for {host}: the host is not in the outbound allowlist; add it to \
                  outbound"
@@ -265,16 +254,18 @@ pub fn credential_env_conflicts<'a>(
 
 /// Validate `unmetered` entries: `host` or `host/path-prefix`, the host in
 /// the outbound allowlist.
-pub fn validate_unmetered(entries: &[String], outbound: Option<&[String]>) -> anyhow::Result<()> {
-    let allowlist = outbound.map(hosts_without_ports);
+pub fn validate_unmetered(
+    entries: &[String],
+    outbound: Option<&[OutboundEntry]>,
+) -> anyhow::Result<()> {
     for entry in entries {
         let (host, _) = split_unmetered(entry)
             .ok_or_else(|| anyhow::anyhow!("unmetered entry {entry:?} must be host/path-prefix"))?;
         let name = host
             .rsplit_once(':')
             .map_or(host.as_str(), |(name, _)| name);
-        if let Some(allowlist) = &allowlist
-            && !host_allowed(allowlist, name)
+        if let Some(outbound) = outbound
+            && !covers_host(outbound, name)
         {
             anyhow::bail!("unmetered entry {entry}: {host} is not in the outbound allowlist");
         }
@@ -341,7 +332,7 @@ mod tests {
 
     #[test]
     fn credential_hosts_must_be_allowlisted_once_without_a_port() {
-        let outbound = vec!["anthropic.com".to_string()];
+        let outbound: Vec<OutboundEntry> = vec!["anthropic.com".into()];
         validate_credentials(
             &map("api.anthropic.com: {header: x-api-key, from_env: K}"),
             &outbound,
@@ -454,7 +445,7 @@ mod tests {
         );
         assert_eq!(split_unmetered("api.openai.com").unwrap().1, "");
         assert!(split_unmetered("bad host/x").is_none());
-        let outbound = vec!["api.openai.com".to_string()];
+        let outbound: Vec<OutboundEntry> = vec!["api.openai.com".into()];
         validate_unmetered(&["api.openai.com/v1/batches".into()], Some(&outbound)).unwrap();
         assert!(validate_unmetered(&["api.anthropic.com/v1".into()], Some(&outbound)).is_err());
         assert!(validate_unmetered(&["/v1".into()], None).is_err());

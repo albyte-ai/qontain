@@ -167,10 +167,12 @@ pub fn agent_policy(name: &str, spec: &AgentSpec, run_env: &[String]) -> Result<
         .iter()
         .map(Credential::from_resolved)
         .collect::<Result<Vec<_>>>()?;
+    let (allowed_hosts, outbound_rules) = crate::spec::outbound::split(&network.outbound);
     Ok(AgentPolicy {
         agent_name: name.to_string(),
         source_ips: vec![],
-        allowed_hosts: network.outbound.clone(),
+        allowed_hosts,
+        outbound_rules,
         budget: spec.budget.clone(),
         tools_allowed: spec.broker_tools(),
         credentials,
