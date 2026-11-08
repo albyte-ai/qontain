@@ -26,6 +26,15 @@ pub mod testing;
 pub mod types;
 
 pub use container::ContainerRuntime;
+
+/// Refuse a spec this host cannot start before anything is started for it
+/// (broker, state, output). A no-op under the mock runtime.
+pub fn preflight(spec: &crate::spec::agent::AgentSpec) -> anyhow::Result<()> {
+    if crate::mode::mock_runtime() {
+        return Ok(());
+    }
+    backend::preflight(spec)
+}
 pub use paths::RuntimePaths;
 pub use types::{AgentInspectInfo, AgentInstance, PortInfo};
 

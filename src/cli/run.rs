@@ -182,6 +182,7 @@ fn prepare(args: &RunArgs) -> anyhow::Result<Prepared> {
     }
     spec.budget = effective_budget(&spec, args)?;
     spec.validate_runnable()?;
+    qontain::runtime::preflight(&spec)?;
 
     let name = match &args.name {
         Some(name) => AgentName::parse(name).map_err(|e| anyhow::anyhow!("--name: {e}"))?,

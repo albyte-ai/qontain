@@ -131,6 +131,16 @@ expect volume marker-ok "volume is mounted in the guest"
 expect egress blocked "direct egress is blocked, even to an allowlisted host"
 if [ -n "$host_ip" ]; then expect host blocked "host $host_ip is unreachable from the guest"; fi
 
+qontainfile mac-file probe.sh
+sed -i.bak "s|- $work:/probe:ro|- $work/probe.sh:/probe.sh:ro|" "$work/mac-file.yaml" && rm -f "$work/mac-file.yaml.bak"
+if "$qontain" run --file "$work/mac-file.yaml" mac-file > "$work/file.out" 2>&1; then
+  fail "a file volume was accepted"
+elif grep -q "is not a directory" "$work/file.out" && ! grep -q "Starting agent" "$work/file.out"; then
+  pass "a file volume is refused before anything starts"
+else
+  fail "file volume: $(tr '\n' ' ' < "$work/file.out")"
+fi
+
 echo "--- published ports"
 probe_port() { # host port -> reply or "refused"
   python3 - "$1" "$2" << 'PYEOF'
