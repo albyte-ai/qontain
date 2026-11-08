@@ -119,6 +119,8 @@ struct BrokerState {
     tool_endpoints: HashMap<String, String>,
     max_body_bytes: usize,
     in_flight: Arc<inflight::InFlight>,
+    /// Refuse what cannot be recorded (`QONTAIN_RECORDER_REQUIRED=1`).
+    recorder_required: bool,
     /// Test-only host -> address overrides; see `with_test_resolution`.
     resolve_overrides: Vec<(String, SocketAddr)>,
 }
@@ -140,10 +142,27 @@ fn upstream_client(resolve: &[(String, SocketAddr)]) -> reqwest::Client {
 }
 
 impl BrokerState {
-    fn log(&self, kind: EventKind, outcome: Outcome, agent: &str, detail: serde_json::Value) {
-        if let Some(log) = self.events.get() {
-            log.append(kind, outcome, agent, detail);
-        }
+    /// Record an event. False if it was not recorded and the recorder is
+    /// required, in which case the caller must not report success.
+    fn log(
+        &self,
+        kind: EventKind,
+        outcome: Outcome,
+        agent: &str,
+        detail: serde_json::Value,
+    ) -> bool {
+        let recorded = self
+            .events
+            .get()
+            .is_some_and(|log| log.try_append(kind, outcome, agent, detail).is_ok());
+        recorded || !self.recorder_required
+    }
+
+    /// The refusal for every request while a required recorder cannot
+    /// write.
+    fn recorder_unavailable(&self) -> Option<Response<Body>> {
+        let healthy = self.events.get().is_some_and(|log| log.healthy());
+        (self.recorder_required && !healthy).then(recorder_failed)
     }
 
     fn is_tripped(&self) -> bool {
@@ -191,6 +210,8 @@ impl EgressBroker {
                     std::env::var("QONTAIN_MAX_REQUEST_BYTES").ok().as_deref(),
                 ),
                 in_flight: Arc::default(),
+                recorder_required: std::env::var("QONTAIN_RECORDER_REQUIRED")
+                    .is_ok_and(|v| v == "1"),
                 resolve_overrides: Vec::new(),
             }),
         }
@@ -250,6 +271,13 @@ impl EgressBroker {
     /// Ceiling for request bodies and buffered tool/channel responses.
     pub fn with_max_body_bytes(mut self, bytes: usize) -> Self {
         self.configure().max_body_bytes = bytes.max(1);
+        self
+    }
+
+    /// Refuse requests, with 503, whose events the flight recorder cannot
+    /// write. Default: `QONTAIN_RECORDER_REQUIRED=1`.
+    pub fn with_recorder_required(mut self, required: bool) -> Self {
+        self.configure().recorder_required = required;
         self
     }
 
@@ -459,6 +487,14 @@ fn deny(status: StatusCode, message: &str) -> Response<Body> {
     deny_body(
         status,
         serde_json::json!({"error": {"type": "qontain_egress_denied", "message": message}}),
+    )
+}
+
+fn recorder_failed() -> Response<Body> {
+    deny(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "flight recorder unavailable: this broker refuses what it cannot record \
+         (QONTAIN_RECORDER_REQUIRED=1)",
     )
 }
 

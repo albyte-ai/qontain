@@ -93,6 +93,7 @@ mod tests {
             kind: EventKind::Egress,
             agent: agent.into(),
             detail,
+            prev_hash: None,
         }
     }
 

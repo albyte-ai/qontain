@@ -8,7 +8,7 @@
 - Observability: Prometheus `/metrics` (egress/denied/tokens/cost/tool counters), JSON logs (`QONTAIN_LOG_FORMAT=json`), per-request correlation IDs threaded through logs + flight recorder
 - Broker authentication: optional shared secret (`QONTAIN_BROKER_TOKEN`), sent as `X-Qontain-Token` (or `Authorization: Bearer`), constant-time compare; `/healthz` and `/metrics` stay open unless `QONTAIN_METRICS_AUTH=1`
 - Kill switch + circuit breaker: `qontain kill-all` (host-wide), an aggregate spend ceiling (`max_total_cost_usd`) that trips the broker into deny-all (503), and a control endpoint (`POST /control/breaker {"tripped":bool}`, gated by the operator's `QONTAIN_CONTROL_TOKEN`) to trip/reset without a restart
-- Flight recorder: per-run event log of every egress/tool/channel event (`qontain events`)
+- Flight recorder: per-run, hash-chained event log of every egress/tool/channel event (`qontain events`, `qontain events --verify <run>`), capped per run (`QONTAIN_EVENTS_MAX_BYTES`, after which bodies are dropped), and optionally fail-closed (`QONTAIN_RECORDER_REQUIRED=1`)
 - Deterministic replay: `qontain compose replay <run-id>` re-serves recorded LLM responses
 - Budget enforcement engine (duration via monitor; tokens/cost/tool-calls via broker admission control)
 - Agent-to-agent channels: declared `wires:` routed and logged through the broker; each delivery is signed with a key only the receiving agent holds, and the SDKs refuse anything else (see docs/operations.md, Wires)

@@ -22,6 +22,11 @@ pub struct EventsArgs {
     /// Output JSON: one event per line, or an array of runs with --list
     #[arg(long, default_value_t = false)]
     pub json: bool,
+
+    /// Check the run's hash chain instead of showing its events; fails if
+    /// a line was edited, removed or reordered
+    #[arg(long, default_value_t = false, conflicts_with_all = ["list", "agent", "kind", "json"])]
+    pub verify: bool,
 }
 
 /// `--kind` values: the flight recorder's event kinds.
@@ -32,6 +37,8 @@ pub enum EventKind {
     EgressDenied,
     ToolCall,
     ChannelMessage,
+    RecorderTruncated,
+    ReplayDivergence,
 }
 
 impl From<EventKind> for events::EventKind {
@@ -41,6 +48,8 @@ impl From<EventKind> for events::EventKind {
             EventKind::EgressDenied => events::EventKind::EgressDenied,
             EventKind::ToolCall => events::EventKind::ToolCall,
             EventKind::ChannelMessage => events::EventKind::ChannelMessage,
+            EventKind::RecorderTruncated => events::EventKind::RecorderTruncated,
+            EventKind::ReplayDivergence => events::EventKind::ReplayDivergence,
         }
     }
 }
@@ -79,6 +88,27 @@ pub async fn execute(args: EventsArgs) -> anyhow::Result<()> {
             .next()
             .ok_or_else(|| anyhow::anyhow!("No recorded runs found"))?,
     };
+
+    if args.verify {
+        let verification = EventLog::verify(&run_id)?;
+        for problem in &verification.problems {
+            println!("{}", sanitize(problem));
+        }
+        if !verification.intact() {
+            anyhow::bail!(
+                "run {}: hash chain broken ({} problems in {} events)",
+                sanitize(&run_id),
+                verification.problems.len(),
+                verification.events
+            );
+        }
+        println!(
+            "run {}: {} events, hash chain intact",
+            sanitize(&run_id),
+            verification.events
+        );
+        return Ok(());
+    }
 
     let events = EventLog::read(&run_id)?;
     let filtered: Vec<_> = events
@@ -137,6 +167,19 @@ fn summarize(kind: events::EventKind, detail: &serde_json::Value) -> String {
         ),
         events::EventKind::EgressDenied => format!("{} ({})", get("host"), get("reason")),
         events::EventKind::ToolCall => format!("{} -> {}", get("tool"), get("outcome")),
+        events::EventKind::RecorderTruncated => format!(
+            "byte cap {} reached: bodies are no longer recorded",
+            get("max_bytes")
+        ),
+        events::EventKind::ReplayDivergence => format!(
+            "{} {} differs from the recording ({})",
+            get("surface"),
+            match get("tool").as_str() {
+                "" => format!("{} {}/{}", get("method"), get("host"), get("path")),
+                tool => tool.to_string(),
+            },
+            get("differed"),
+        ),
         events::EventKind::ChannelMessage => match get("outcome").as_str() {
             "rejected_schema" => format!(
                 "{} -> {} REJECTED by schema: {}",

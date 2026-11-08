@@ -116,6 +116,12 @@ first commit.
 - `permissions.network.unmetered` to allow a provider endpoint the broker
   cannot meter under a budget, and `budget.max_concurrent_requests`
   (default 16).
+- Flight recorder: a hash chain over each run's events (`qontain events
+  --verify <run>`), a per-run byte cap past which bodies are dropped
+  (`QONTAIN_EVENTS_MAX_BYTES`, default 256 MiB, marked by a
+  `recorder_truncated` event), and a fail-closed mode
+  (`QONTAIN_RECORDER_REQUIRED=1`) that refuses with 503 what cannot be
+  recorded.
 
 ### Changed
 

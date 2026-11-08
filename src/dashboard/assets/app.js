@@ -141,6 +141,8 @@ function eventDetail(e) {
   if (d.status !== undefined) parts.push(`HTTP ${d.status}`);
   if (d.outcome) parts.push(d.outcome);
   if (d.reason) parts.push(d.reason);
+  if (d.differed) parts.push(`differs: ${d.differed}`);
+  if (d.max_bytes !== undefined) parts.push(`byte cap ${d.max_bytes} reached, bodies dropped`);
   if (d.prompt_tokens !== undefined) parts.push(`${d.prompt_tokens}+${d.completion_tokens ?? 0} tokens`);
   if (d.cost_usd) parts.push(usd(d.cost_usd));
   return parts.join(" · ") || "—";
@@ -150,6 +152,7 @@ function eventDetail(e) {
 const REFUSED = new Set([
   "denied_unknown_source", "denied_invalid_host", "denied_not_in_allowlist", "denied_budget",
   "denied_not_allowed", "denied_no_wire", "rejected_schema", "rejected_not_json",
+  "replay_diverged",
 ]);
 const FAILED = new Set(["no_backend", "backend_failed", "delivery_failed"]);
 
@@ -161,6 +164,7 @@ function kindCell(e) {
   }
   if (FAILED.has(outcome)) return status("critical", `${e.kind} (${outcome})`);
   if (outcome === "allowed_over_budget") return status("warning", `${e.kind} (over budget)`);
+  if (e.kind === "recorder_truncated") return status("warning", e.kind);
   if (d.metering === "failed") return status("warning", `${e.kind} (unmetered)`);
   return status("", e.kind);
 }
