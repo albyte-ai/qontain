@@ -62,6 +62,109 @@ jobs:
       - run: cargo test -p qontain-sdk
       - run: cargo test -p qontain-guest
 
+  # The root-gated tests, as root: QONTAIN_REQUIRE_PRIVILEGED_TESTS=1 makes
+  # a test that would skip fail, so a lost privilege cannot pass silently.
+  privileged:
+    name: Privileged tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Built as the runner user, so only the test binaries run as root.
+      - run: cargo test -p qontain-native --no-run
+      - run: cargo test --test native_test --no-run
+      - name: Sandbox and VMM confinement (root)
+        run: |
+          sudo -E env PATH="$PATH" QONTAIN_REQUIRE_PRIVILEGED_TESTS=1 \
+            cargo test -p qontain-native --test sandbox_root --test vmm_view_root -- --test-threads=1
+      - name: Native backend (root)
+        run: |
+          sudo -E env PATH="$PATH" QONTAIN_REQUIRE_PRIVILEGED_TESTS=1 \
+            cargo test --test native_test -- --test-threads=1
+      - name: Hand target/ back to the runner user for the cache
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" target
+
+  docker:
+    name: Docker integration
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: docker info
+      # The tests skip without a daemon; here one must be there.
+      - run: cargo test --features docker --test docker_integration_test -- --nocapture 2>&1 | tee docker-tests.log
+      - name: Fail if any docker test skipped
+        run: |
+          if grep -q '^SKIP' docker-tests.log; then
+            echo "::error title=Docker tests skipped::$(grep '^SKIP' docker-tests.log | sort -u | tr '\n' ' ')"
+            exit 1
+          fi
+
+  # MicroVMs need a usable /dev/kvm, which some GitHub-hosted Linux runners
+  # have and others do not. Without one this job says so and skips the
+  # checks; it never reports them as passed.
+  microvm:
+    name: MicroVM e2e
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: kvm
+        name: Check for a usable /dev/kvm
+        run: |
+          reason=""
+          if [ ! -e /dev/kvm ]; then
+            reason="this runner has no /dev/kvm"
+          else
+            # Hosted runners ship /dev/kvm root:kvm 0660.
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+              | sudo tee /etc/udev/rules.d/99-kvm4all.rules > /dev/null
+            sudo udevadm control --reload-rules
+            sudo udevadm trigger --name-match=kvm
+            # KVM_GET_API_VERSION, which a working KVM answers with 12.
+            if ! python3 -c 'import fcntl, os; fd = os.open("/dev/kvm", os.O_RDWR); assert fcntl.ioctl(fd, 0xAE00) == 12'; then
+              reason="/dev/kvm exists but does not answer KVM_GET_API_VERSION"
+            fi
+          fi
+          if [ -z "$reason" ]; then
+            echo "usable=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "usable=false" >> "$GITHUB_OUTPUT"
+            echo "::warning title=MicroVM e2e skipped::$reason, so the microVM and broker e2e checks did not run"
+            echo "**MicroVM e2e skipped:** $reason; the microVM and broker e2e checks did not run." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - if: steps.kvm.outputs.usable == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - if: steps.kvm.outputs.usable == 'true'
+        uses: Swatinem/rust-cache@v2
+      - name: Install libkrun and build qontain with microVM support
+        if: steps.kvm.outputs.usable == 'true'
+        run: ./install.sh
+      - name: microVM unit tests (links libkrun)
+        if: steps.kvm.outputs.usable == 'true'
+        env:
+          PKG_CONFIG_PATH: /usr/local/lib64/pkgconfig:/usr/local/lib/pkgconfig
+        run: cargo test --release --features krun --lib
+      - name: TSI microVMs
+        if: steps.kvm.outputs.usable == 'true'
+        run: sudo scripts/microvm-e2e.sh target/release/qontain
+      - name: Vsock-only microVMs (the macOS model) in the native sandbox
+        if: steps.kvm.outputs.usable == 'true'
+        run: |
+          sudo QONTAIN_MICROVM_NETWORK=vsock scripts/microvm-e2e.sh target/release/qontain
+          sudo QONTAIN="$PWD/target/release/qontain" QONTAIN_GUEST="$PWD/target/release/qontain-guest" \
+            scripts/macos-e2e.sh --skip-setup
+      - name: Broker
+        if: steps.kvm.outputs.usable == 'true'
+        run: sudo scripts/broker-e2e.sh target/release/qontain
+      - name: Hand target/ back to the runner user for the cache
+        if: always() && steps.kvm.outputs.usable == 'true'
+        run: sudo chown -R "$(id -u):$(id -g)" target
+
   coverage:
     name: Coverage
     runs-on: ubuntu-latest
@@ -72,7 +175,14 @@ jobs:
           components: llvm-tools-preview
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@cargo-llvm-cov
-      - run: RUST_LOG=trace cargo llvm-cov --summary-only --fail-under-lines 90
+      # Every crate's tests count, so the gate covers the member crates too.
+      # qontain-krun is left out: its tests link libkrun, which this runner
+      # lacks (the microvm job exercises it). Root-gated code runs
+      # unprivileged here, so the gate is the measured workspace coverage,
+      # rounded down, not an aspiration: 80.76% of lines when the workspace
+      # was first measured (the qontain crate alone had been gated at 90).
+      # Raise it as the member crates' unprivileged tests grow.
+      - run: RUST_LOG=trace cargo llvm-cov --workspace --exclude qontain-krun --summary-only --fail-under-lines 80
 
   sdk-python:
     name: SDK (Python ${{ matrix.python }})

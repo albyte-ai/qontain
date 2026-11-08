@@ -15,7 +15,9 @@ pub struct PortForwarder {
 #[derive(Clone, Debug)]
 pub enum Target {
     Tcp(SocketAddr),
-    /// A Unix socket, e.g. the host end of a microVM's vsock port.
+    /// A Unix socket, e.g. the host end of a microVM's vsock port. It may
+    /// live in a directory the agent's VMM owns, so the path is never
+    /// followed through a symlink (see [`connect_unix`]).
     Unix(PathBuf),
 }
 
@@ -66,7 +68,7 @@ async fn accept_loop(listener: TcpListener, target: Target) {
                     Ok(mut out) => tokio::io::copy_bidirectional(&mut inbound, &mut out).await,
                     Err(e) => Err(e),
                 },
-                Target::Unix(path) => match UnixStream::connect(path).await {
+                Target::Unix(path) => match connect_unix(path).await {
                     Ok(mut out) => tokio::io::copy_bidirectional(&mut inbound, &mut out).await,
                     Err(e) => Err(e),
                 },
@@ -76,6 +78,38 @@ async fn accept_loop(listener: TcpListener, target: Target) {
             }
         });
     }
+}
+
+/// Connect to the socket at `path` itself. On Linux a vsock VMM, which
+/// runs as its own uid, owns the directory its sockets are in: it could
+/// replace one with a symlink to any socket on the host (a container
+/// daemon's, say), and qontain, as root, would relay a published port to
+/// it. So the path is opened without following a final symlink, checked to
+/// be a socket, and connected to through /proc/self/fd, which reaches that
+/// very inode.
+#[cfg(target_os = "linux")]
+async fn connect_unix(path: &std::path::Path) -> std::io::Result<UnixStream> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+    let socket = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+        .open(path)?;
+    if !socket.metadata()?.file_type().is_socket() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a socket", path.display()),
+        ));
+    }
+    let stream = UnixStream::connect(format!("/proc/self/fd/{}", socket.as_raw_fd())).await;
+    drop(socket);
+    stream
+}
+
+/// macOS: the VMM runs as the user who owns the directory anyway.
+#[cfg(not(target_os = "linux"))]
+async fn connect_unix(path: &std::path::Path) -> std::io::Result<UnixStream> {
+    UnixStream::connect(path).await
 }
 
 #[cfg(test)]
@@ -153,6 +187,21 @@ mod tests {
         let mut reply = [0u8; 4];
         client.read_exact(&mut reply).await.unwrap();
         assert_eq!(&reply, b"pong");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_symlinked_unix_target_is_never_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("elsewhere.sock");
+        let _listener = tokio::net::UnixListener::bind(&real).unwrap();
+        let link = dir.path().join("port-1.sock");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(super::connect_unix(&link).await.is_err());
+        let file = dir.path().join("plain");
+        std::fs::write(&file, "").unwrap();
+        assert!(super::connect_unix(&file).await.is_err());
+        super::connect_unix(&real).await.unwrap();
     }
 
     #[tokio::test]

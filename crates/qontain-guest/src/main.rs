@@ -12,8 +12,12 @@
 //! 127.0.0.1:TCP_PORT in the guest.
 //! `--mount`: mount virtio-fs device TAG at PATH (a volume).
 //! `--user`: the uid and gid the agent runs as (default 1000:1000), with no
-//! supplementary groups. The helper mounts as root, but the agent never is,
-//! so it cannot remount a read-only volume writable.
+//! supplementary groups and no_new_privs set. The helper mounts as root,
+//! but the agent never is, and with no_new_privs no setuid program in the
+//! image can make it root again, so it cannot remount a read-only volume
+//! writable. Volumes are mounted nosuid and nodev as well. On Linux hosts a
+//! read-only volume is also read-only on the host side of virtio-fs; on
+//! macOS these guest-side measures are what enforces it.
 
 /// Guest-side broker address; the runtime points QONTAIN_BROKER here.
 #[cfg(target_os = "linux")]
@@ -322,6 +326,12 @@ mod linux {
         Ok(UnixStream::from(socket))
     }
 
+    /// Volumes never carry setuid programs or device nodes into the guest.
+    pub(super) fn volume_mount_flags(read_only: bool) -> libc::c_ulong {
+        let read_only = if read_only { libc::MS_RDONLY } else { 0 };
+        libc::MS_NOSUID | libc::MS_NODEV | read_only
+    }
+
     fn mount_virtiofs(tag: &str, path: &str, read_only: bool) -> io::Result<()> {
         std::fs::create_dir_all(path)?;
         let (source, target, fstype) = (
@@ -329,7 +339,7 @@ mod linux {
             std::ffi::CString::new(path)?,
             c"virtiofs",
         );
-        let flags = if read_only { libc::MS_RDONLY } else { 0 };
+        let flags = volume_mount_flags(read_only);
         let ret = unsafe {
             libc::mount(
                 source.as_ptr(),
@@ -400,10 +410,16 @@ mod linux {
         }
     }
 
-    /// Become `uid`:`gid` with no supplementary groups. Runs in the forked
-    /// child before exec, so only async-signal-safe calls.
+    /// Become `uid`:`gid` with no supplementary groups, never to gain
+    /// privileges again: no_new_privs makes execve ignore setuid bits and
+    /// file capabilities, so a setuid program in the image cannot hand the
+    /// agent the guest's root back. Runs in the forked child before exec,
+    /// so only async-signal-safe calls.
     fn drop_privileges(uid: u32, gid: u32) -> io::Result<()> {
         unsafe {
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
             if libc::setgroups(0, std::ptr::null()) != 0
                 || libc::setresgid(gid, gid, gid) != 0
                 || libc::setresuid(uid, uid, uid) != 0
@@ -529,14 +545,27 @@ mod linux {
             assert!(limit.try_acquire().is_some());
         }
 
-        /// The agent never starts with the guest helper's privileges: if
-        /// they cannot be dropped, it does not run at all.
+        #[test]
+        fn volumes_are_nosuid_and_nodev_and_read_only_when_asked() {
+            let flags = super::volume_mount_flags(true);
+            assert_ne!(flags & libc::MS_RDONLY, 0);
+            for flags in [flags, super::volume_mount_flags(false)] {
+                assert_ne!(flags & libc::MS_NOSUID, 0);
+                assert_ne!(flags & libc::MS_NODEV, 0);
+            }
+            assert_eq!(super::volume_mount_flags(false) & libc::MS_RDONLY, 0);
+        }
+
+        /// The agent never starts with the guest helper's privileges, and
+        /// cannot regain them: if they cannot be dropped, it does not run
+        /// at all.
         #[test]
         fn the_agent_runs_without_groups_as_its_uid_or_not_at_all() {
             let check = args(&[
                 "/bin/sh",
                 "-c",
-                "test \"$(id -u):$(id -g)\" = 1000:1000 && test \"$(id -G)\" = 1000",
+                "test \"$(id -u):$(id -g)\" = 1000:1000 && test \"$(id -G)\" = 1000 \
+                 && grep -q '^NoNewPrivs:[[:space:]]*1$' /proc/self/status",
             ]);
             let code = super::run_command(&check, (1000, 1000));
             if unsafe { libc::geteuid() } == 0 {

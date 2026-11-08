@@ -94,12 +94,30 @@ impl WritePolicy {
         let Some(abi) = abi_version().filter(|abi| *abi >= MIN_ABI) else {
             return Ok(None);
         };
-        let paths = writable
+        let paths: Vec<(PathBuf, bool)> = writable
             .iter()
             .filter(|p| p.exists())
-            .map(|p| Ok((CString::new(p.as_os_str().as_bytes())?, p.is_dir())))
+            .map(|p| (p.clone(), p.is_dir()))
+            .collect();
+        Self::for_paths(abi, &paths).map(Some)
+    }
+
+    /// For paths as the payload will see them, which need not exist in the
+    /// caller's view (a minimal VMM root): each with whether it is a
+    /// directory. None when the kernel has no Landlock.
+    pub fn for_view(writable: &[(PathBuf, bool)]) -> Result<Option<Self>> {
+        let Some(abi) = abi_version().filter(|abi| *abi >= MIN_ABI) else {
+            return Ok(None);
+        };
+        Self::for_paths(abi, writable).map(Some)
+    }
+
+    fn for_paths(abi: u32, writable: &[(PathBuf, bool)]) -> Result<Self> {
+        let paths = writable
+            .iter()
+            .map(|(p, is_dir)| Ok((CString::new(p.as_os_str().as_bytes())?, *is_dir)))
             .collect::<Result<_>>()?;
-        Ok(Some(Self { abi, paths }))
+        Ok(Self { abi, paths })
     }
 
     /// Restrict the calling process and its future children.
