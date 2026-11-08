@@ -4,10 +4,34 @@ qontain is a **single-node runtime + governance primitive**, not a
 clustered control plane. Read this before deploying it as anything more.
 
 **State is node-local.** All runtime state lives under `~/.qontain` on the
-host running qontain. The directory is created private to the user (0700);
-when `HOME` is unset (root under systemd, cron or SSM) qontain uses the
-user's home directory from the password database, and refuses to start if
-there is none rather than falling back to a shared directory such as `/tmp`.
+host running qontain. The directory is created private to its user (0700).
+Which directory that is:
+
+1. `QONTAIN_HOME`, when set, is the state directory itself (not a home that
+   gets `.qontain` appended) and overrides every rule below. It must be an
+   absolute path. sudo drops it unless you keep it
+   (`sudo --preserve-env=QONTAIN_HOME qontain ...`).
+2. Under sudo (qontain runs as root and `SUDO_UID`, or else `SUDO_USER`,
+   names a real non-root user), qontain uses that user's home directory from
+   the password database, whatever sudo did to `HOME`. That way
+   `qontain build` as you and `sudo qontain run` see the same images, and
+   `qontain ps`, `events`, `top` and `logs` run as you show the sudo runs.
+   Directories and state files qontain creates there are chowned to
+   `SUDO_UID`:`SUDO_GID`, so they stay readable after sudo exits. Stopping
+   a sudo-started agent (`stop`, `kill-all`) still needs sudo. If `HOME` is
+   set to somewhere other than root's or that user's home
+   (`sudo HOME=/srv/ci qontain ...`), it was chosen on purpose and is used
+   as root's own state instead; so is root's home when sudo was run by root
+   or by a user with no home directory.
+3. Otherwise `$HOME/.qontain`. When `HOME` is unset (root under systemd,
+   cron or SSM) qontain uses the user's home directory from the password
+   database, and refuses to start if there is none rather than falling back
+   to a shared directory such as `/tmp`.
+
+`~/.qontain` and every directory qontain creates in it are opened without
+following symlinks: qontain refuses to start if one of them is a symlink,
+is not a directory, or is owned by anyone other than the state's user or
+root. The home directory above `.qontain` may itself be a symlink.
 
 | Path | Contents | Written by |
 |------|----------|------------|
@@ -124,4 +148,5 @@ platform you already have.
 | `QONTAIN_MICROVM_NETWORK` | Set to `vsock` on Linux to run microVMs without a network device, as on macOS. |
 | `QONTAIN_GUEST` | Path to the `qontain-guest` helper for vsock-only microVMs (default: next to the qontain binary). |
 | `QONTAIN_MACOS_SANDBOX` | Set to `1` on macOS to confine each VMM with a sandbox profile. Opt-in. |
+| `QONTAIN_HOME` | The state directory, used as is instead of `~/.qontain` (including under sudo). Absolute path. See "State is node-local" above. |
 | `QONTAIN_MOCK_RUNTIME=1` | Run without a real backend (used by tests). |

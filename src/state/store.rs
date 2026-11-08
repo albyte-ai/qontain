@@ -17,7 +17,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use super::paths::{PRIVATE_FILE_MODE, create_private_dir};
+use super::paths::{PRIVATE_FILE_MODE, create_private_dir, hand_to_state_owner};
 
 pub struct JsonFileStore<T> {
     path: PathBuf,
@@ -67,13 +67,16 @@ impl<T: Serialize + DeserializeOwned + Default> JsonFileStore<T> {
         let process = path_mutex(&self.path)
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let lock_path = self.path.with_extension("lock");
         let lock_file = fs::OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(false)
             .mode(PRIVATE_FILE_MODE)
-            .open(self.path.with_extension("lock"))
+            .open(&lock_path)
             .with_context(|| format!("Failed to open the lock for {}", self.path.display()))?;
+        // The user a sudo run works for must be able to take the lock later.
+        hand_to_state_owner(&lock_file, &lock_path)?;
         let file = nix::fcntl::Flock::lock(lock_file, nix::fcntl::FlockArg::LockExclusive)
             .map_err(|(_, e)| anyhow::anyhow!("Failed to lock {}: {e}", self.path.display()))?;
         Ok(FileLock {
@@ -159,6 +162,7 @@ pub fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
             .create_new(true)
             .mode(PRIVATE_FILE_MODE)
             .open(&tmp)?;
+        hand_to_state_owner(&file, &tmp)?;
         file.write_all(content)?;
         file.sync_all()?;
         fs::rename(&tmp, path)?;
