@@ -19,7 +19,9 @@ pub type CredentialMap = BTreeMap<String, CredentialSpec>;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CredentialSpec {
-    /// The header to set, e.g. `x-api-key` or `authorization`.
+    /// The header to set, e.g. `x-api-key` or `authorization`. Empty for a
+    /// `sigv4` credential.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub header: String,
     /// Put before the secret with a space, e.g. `Bearer`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -30,6 +32,165 @@ pub struct CredentialSpec {
     /// A file holding the secret (surrounding whitespace is trimmed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_file: Option<String>,
+    /// Sign requests with AWS Signature Version 4 instead of setting a
+    /// header; nothing else may be set then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sigv4: Option<SigV4Spec>,
+}
+
+/// An AWS credential the broker signs requests with.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SigV4Spec {
+    /// The signing name, e.g. `bedrock` (for `bedrock-runtime` hosts too).
+    pub service: String,
+    /// Default: the host's region label (`bedrock-runtime.<region>.amazonaws.com`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// The variables of qontain's own environment holding the keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_env: Option<AwsEnvVars>,
+}
+
+/// Variable names for AWS keys; each defaults to the standard one.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AwsEnvVars {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_access_key: Option<String>,
+    /// When named, it must be set; the default `AWS_SESSION_TOKEN` is used
+    /// if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_token: Option<String>,
+}
+
+impl SigV4Spec {
+    /// (access key id, secret access key, session token, whether the
+    /// session token must be set) variable names.
+    fn vars(&self) -> (&str, &str, &str, bool) {
+        let env = self.from_env.as_ref();
+        fn pick<'a>(v: Option<&'a String>, default: &'static str) -> &'a str {
+            v.map_or(default, String::as_str)
+        }
+        (
+            pick(
+                env.and_then(|e| e.access_key_id.as_ref()),
+                "AWS_ACCESS_KEY_ID",
+            ),
+            pick(
+                env.and_then(|e| e.secret_access_key.as_ref()),
+                "AWS_SECRET_ACCESS_KEY",
+            ),
+            pick(
+                env.and_then(|e| e.session_token.as_ref()),
+                "AWS_SESSION_TOKEN",
+            ),
+            env.is_some_and(|e| e.session_token.is_some()),
+        )
+    }
+
+    /// The region requests to `host` are signed for.
+    pub fn region_for(&self, host: &str) -> Option<String> {
+        if let Some(region) = &self.region {
+            return Some(region.clone());
+        }
+        let host = host.to_ascii_lowercase();
+        let labels: Vec<&str> = host.split('.').collect();
+        match labels[..] {
+            [_, region, "amazonaws", "com"] => Some(region.to_string()),
+            _ => None,
+        }
+    }
+
+    fn validate(&self, host: &str) -> Result<(), String> {
+        let word = |s: &str| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        };
+        if !word(&self.service) {
+            return Err(format!(
+                "sigv4 service {:?} is not a signing name",
+                self.service
+            ));
+        }
+        match self.region_for(host) {
+            Some(region) if word(&region) => {}
+            Some(region) => return Err(format!("sigv4 region {region:?} is not a region")),
+            None => {
+                return Err(
+                    "sigv4 needs a region: the host does not name one, so set region".into(),
+                );
+            }
+        }
+        let (id, secret, token, _) = self.vars();
+        for var in [id, secret, token] {
+            if var.is_empty() || var.contains('=') || var.contains('\0') {
+                return Err(format!("sigv4 from_env {var:?} is not a variable name"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Read the keys from qontain's environment. Errors name variables,
+    /// never values.
+    pub fn resolve(&self, host: &str) -> anyhow::Result<ResolvedSigV4> {
+        let (id, secret, token, token_required) = self.vars();
+        let read = |var: &str| -> anyhow::Result<Option<String>> {
+            match std::env::var_os(var) {
+                Some(v) if !v.is_empty() => v.into_string().map(Some).map_err(|_| {
+                    anyhow::anyhow!(
+                        "credential for {host}: environment variable {var} is not valid UTF-8"
+                    )
+                }),
+                _ => Ok(None),
+            }
+        };
+        let required = |var: &str| -> anyhow::Result<String> {
+            read(var)?.map(|v| v.trim().to_string()).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "credential for {host}: environment variable {var} is not set in qontain's \
+                     environment (export it before starting the agent)"
+                )
+            })
+        };
+        let session_token = if token_required {
+            Some(required(token)?)
+        } else {
+            read(token)?.map(|v| v.trim().to_string())
+        };
+        Ok(ResolvedSigV4 {
+            region: self
+                .region_for(host)
+                .ok_or_else(|| anyhow::anyhow!("credential for {host}: sigv4 needs a region"))?,
+            service: self.service.clone(),
+            access_key_id: required(id)?,
+            secret_access_key: required(secret)?,
+            session_token,
+        })
+    }
+}
+
+/// AWS keys read for a `sigv4` credential: secrets, never printed, logged
+/// or serialized.
+pub struct ResolvedSigV4 {
+    pub region: String,
+    pub service: String,
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub session_token: Option<String>,
+}
+
+impl std::fmt::Debug for ResolvedSigV4 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedSigV4")
+            .field("region", &self.region)
+            .field("service", &self.service)
+            .field("keys", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Headers the broker owns or the HTTP stack recomputes: a credential in
@@ -52,6 +213,21 @@ impl CredentialSpec {
     /// and exactly one source.
     pub fn validate(&self, host: &str) -> anyhow::Result<()> {
         let context = |what: String| anyhow::anyhow!("credential for {host}: {what}");
+        if let Some(sigv4) = &self.sigv4 {
+            if !self.header.is_empty()
+                || self.scheme.is_some()
+                || self.from_env.is_some()
+                || self.from_file.is_some()
+            {
+                return Err(context(
+                    "a sigv4 credential takes no header, scheme, from_env or from_file".into(),
+                ));
+            }
+            return sigv4.validate(host).map_err(context);
+        }
+        if self.header.trim().is_empty() {
+            return Err(context("set header (or sigv4)".into()));
+        }
         let header = self.header.trim().to_ascii_lowercase();
         if axum::http::HeaderName::from_bytes(header.as_bytes()).is_err() {
             return Err(context(format!(
@@ -137,6 +313,10 @@ impl CredentialSpec {
 
     /// Where the secret comes from, for messages.
     pub fn source(&self) -> String {
+        if let Some(sigv4) = &self.sigv4 {
+            let (id, secret, token, _) = sigv4.vars();
+            return format!("environment variables {id}, {secret} and {token}");
+        }
         match (&self.from_env, &self.from_file) {
             (Some(var), _) => format!("environment variable {var}"),
             (None, Some(path)) => format!("file {path}"),
@@ -200,6 +380,8 @@ pub struct ResolvedCredential {
     /// For a `from_file` credential: the spec and the host key it was
     /// resolved for, so the broker can read the file again when it changes.
     pub reload: Option<(CredentialSpec, String)>,
+    /// For a `sigv4` credential (`header` and `value` empty): the keys.
+    pub sigv4: Option<ResolvedSigV4>,
 }
 
 impl std::fmt::Debug for ResolvedCredential {
@@ -218,10 +400,22 @@ pub fn resolve_credentials(credentials: &CredentialMap) -> anyhow::Result<Vec<Re
     credentials
         .iter()
         .map(|(host, credential)| {
+            let normalized = credential_host(host)?;
+            if let Some(sigv4) = &credential.sigv4 {
+                credential.validate(host)?;
+                return Ok(ResolvedCredential {
+                    sigv4: Some(sigv4.resolve(&normalized)?),
+                    host: normalized,
+                    header: String::new(),
+                    value: String::new(),
+                    reload: None,
+                });
+            }
             Ok(ResolvedCredential {
-                host: credential_host(host)?,
+                host: normalized,
                 header: credential.header_name(),
                 value: credential.resolve(host)?,
+                sigv4: None,
                 reload: credential
                     .from_file
                     .is_some()
@@ -240,7 +434,16 @@ pub fn credential_env_conflicts<'a>(
 ) -> Vec<String> {
     let sources: std::collections::HashSet<&str> = credentials
         .values()
-        .filter_map(|c| c.from_env.as_deref())
+        .flat_map(|c| {
+            let aws = c.sigv4.as_ref().map(|s| {
+                let (id, secret, token, _) = s.vars();
+                [id, secret, token]
+            });
+            c.from_env
+                .as_deref()
+                .into_iter()
+                .chain(aws.into_iter().flatten())
+        })
         .collect();
     let mut conflicts: Vec<String> = env_names
         .into_iter()
@@ -298,6 +501,81 @@ mod tests {
 
     fn map(yaml: &str) -> CredentialMap {
         serde_yaml::from_str(yaml).unwrap()
+    }
+
+    #[test]
+    fn sigv4_credentials_are_validated_and_resolved_from_the_environment() {
+        let host = "bedrock-runtime.us-east-1.amazonaws.com";
+        credential("{sigv4: {service: bedrock}}")
+            .validate(host)
+            .unwrap();
+        for (yaml, on, needle) in [
+            (
+                "{sigv4: {service: bedrock}}",
+                "proxy.example",
+                "needs a region",
+            ),
+            ("{sigv4: {service: Bedrock}}", host, "signing name"),
+            (
+                "{sigv4: {service: bedrock, region: \"us east\"}}",
+                host,
+                "not a region",
+            ),
+            (
+                "{header: x, sigv4: {service: bedrock}}",
+                host,
+                "takes no header",
+            ),
+            (
+                "{sigv4: {service: bedrock, from_env: {access_key_id: \"\"}}}",
+                host,
+                "not a variable name",
+            ),
+            ("{from_env: K}", host, "set header"),
+        ] {
+            let err = credential(yaml).validate(on).unwrap_err().to_string();
+            assert!(err.contains(needle), "{yaml}: {err}");
+        }
+        let typo = serde_yaml::from_str::<CredentialSpec>("{sigv4: {service: s, regin: x}}");
+        assert!(typo.unwrap_err().to_string().contains("regin"));
+
+        let (id, secret, token) = (
+            "QONTAIN_TEST_SIGV4_ID",
+            "QONTAIN_TEST_SIGV4_SECRET",
+            "QONTAIN_TEST_SIGV4_TOKEN",
+        );
+        // SAFETY: the variable names are unique to this test.
+        unsafe {
+            std::env::set_var(id, "AKIDTEST");
+            std::env::set_var(secret, "secret-value-1");
+        }
+        let spec = format!(
+            "{host}: {{sigv4: {{service: bedrock, from_env: {{access_key_id: {id}, secret_access_key: {secret}, session_token: {token}}}}}}}"
+        );
+        let err = resolve_credentials(&map(&spec)).unwrap_err().to_string();
+        assert!(err.contains(token) && err.contains("not set"), "{err}");
+        // SAFETY: as above.
+        unsafe { std::env::set_var(token, "token-value-1") };
+        let resolved = resolve_credentials(&map(&spec)).unwrap();
+        let aws = resolved[0].sigv4.as_ref().unwrap();
+        assert_eq!(
+            (aws.region.as_str(), aws.service.as_str()),
+            ("us-east-1", "bedrock")
+        );
+        assert_eq!(aws.session_token.as_deref(), Some("token-value-1"));
+        let shown = format!("{resolved:?}{aws:?}");
+        assert!(!shown.contains("secret-value-1") && !shown.contains("token-value-1"));
+        assert_eq!(
+            credential_env_conflicts(&map(&spec), [secret, "MODE"]),
+            [secret]
+        );
+        assert_eq!(
+            credential_env_conflicts(
+                &map(&format!("{host}: {{sigv4: {{service: bedrock}}}}")),
+                ["AWS_SECRET_ACCESS_KEY"]
+            ),
+            ["AWS_SECRET_ACCESS_KEY"]
+        );
     }
 
     #[test]

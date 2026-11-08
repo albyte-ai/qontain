@@ -262,6 +262,55 @@ agent of the standalone broker config (`qontain broker --config`).
   its credential, so configure credentials only for API hosts; the flight
   recorder redacts the secret from recorded response bodies regardless.
 
+### AWS (Bedrock): SigV4
+
+An AWS SDK signs its own request, and that signature covers the broker's
+host and the `/egress/...` path, so it can never verify upstream. A `sigv4`
+credential makes the broker sign instead:
+
+```yaml
+credentials:
+  bedrock-runtime.us-east-1.amazonaws.com:
+    sigv4:
+      service: bedrock          # the signing name, also for bedrock-runtime
+      region: us-east-1         # optional: taken from the host
+      from_env:                 # optional: these are the defaults
+        access_key_id: AWS_ACCESS_KEY_ID
+        secret_access_key: AWS_SECRET_ACCESS_KEY
+        session_token: AWS_SESSION_TOKEN   # used if set; required if named
+```
+
+- The broker drops the agent's `Authorization`, every `X-Amz-*` header and
+  `X-Amz-*` query parameter (`X-Amzn-*` headers such as
+  `X-Amzn-Bedrock-Trace` pass), and signs the request as it sends it:
+  method, path, query, `host`, `x-amz-date`, `x-amz-security-token` with
+  temporary keys, and the SHA-256 of the body. The body is already
+  buffered (within `QONTAIN_MAX_REQUEST_BYTES`), so it is hashed rather
+  than sent as `UNSIGNED-PAYLOAD`; responses still stream.
+- Keys are read from qontain's environment at start, like `from_env`, and
+  are not re-read: temporary keys need a restart before they expire.
+  Profiles, SSO and instance or container roles are not read. The keys
+  never appear in specs, logs or events, and the flight recorder redacts
+  the key id, secret and session token from recorded response bodies.
+- The signing is checked against the AWS SigV4 test suite's `get-vanilla`
+  vector and against botocore's signer for Bedrock-shaped requests. It has
+  not been run against the live Bedrock service.
+
+### Provider base URLs
+
+A brokered agent gets these variables, under any it is given with `-e`,
+compose `env:` or the spec's `env`:
+
+| Variable | When | Read by |
+|----------|------|---------|
+| `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` | Always | Anthropic and OpenAI SDKs |
+| `GOOGLE_GEMINI_BASE_URL` | Always (`GEMINI_API_KEY` placeholder with a credential for `generativelanguage.googleapis.com`) | Python `google-genai` (checked in 3.0.0); other Gemini SDKs not checked |
+| `AZURE_OPENAI_ENDPOINT` | `outbound` names exactly one Azure OpenAI resource host (`AZURE_OPENAI_API_KEY` placeholder with a credential for it) | OpenAI SDK `AzureOpenAI` (checked in Python `openai` 3.46; it appends `/openai/...`). `OPENAI_API_VERSION` is still yours to set |
+| `AWS_ENDPOINT_URL_BEDROCK_RUNTIME`, `AWS_ENDPOINT_URL_BEDROCK` | A `sigv4` credential for a `bedrock-runtime.*` / `bedrock.*` host, with `AWS_REGION`, `AWS_DEFAULT_REGION` and placeholder `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` (SDKs refuse to sign without keys; the broker replaces the signature) | AWS SDKs with service-specific endpoints (checked with boto3/botocore 1.35, which keeps the `/egress/...` path prefix); other SDKs not checked |
+
+Vertex AI has no standard base-URL variable for its regional hosts, so
+none is set.
+
 ## Budgets: what is metered
 
 A token or cost budget (`max_tokens`, `max_cost_usd`) is only as good as

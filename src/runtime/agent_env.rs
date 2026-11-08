@@ -51,6 +51,87 @@ pub fn agent_env(
     env
 }
 
+/// [`agent_env`] plus [`provider_env`] for the spec's network permissions,
+/// under the run's and spec's own variables.
+pub fn agent_env_for(
+    run_env: &[String],
+    spec: &crate::spec::AgentSpec,
+    broker_url: Option<&str>,
+) -> Vec<String> {
+    let mut run: Vec<String> = broker_url
+        .map(|url| provider_env(url, &spec.permissions.network))
+        .unwrap_or_default();
+    run.extend_from_slice(run_env);
+    agent_env(&run, &spec.env, broker_url)
+}
+
+const AZURE_SUFFIXES: [&str; 3] = [
+    ".openai.azure.com",
+    ".cognitiveservices.azure.com",
+    ".services.ai.azure.com",
+];
+
+/// Base-URL variables for SDKs whose endpoint depends on the agent's
+/// permissions: Gemini always; Azure OpenAI when the allowlist names
+/// exactly one resource host; Bedrock (with placeholder AWS keys and the
+/// region) when the broker holds a `sigv4` credential for a
+/// `bedrock-runtime` or `bedrock` host, whose requests it re-signs.
+pub fn provider_env(
+    base_url: &str,
+    network: &crate::spec::agent::NetworkPermissions,
+) -> Vec<String> {
+    const PLACEHOLDER: &str = "injected-by-the-qontain-broker";
+    const GEMINI: &str = "generativelanguage.googleapis.com";
+    let mut env = vec![format!("GOOGLE_GEMINI_BASE_URL={base_url}/egress/{GEMINI}")];
+    if network.credentials.contains_key(GEMINI) {
+        env.push(format!("GEMINI_API_KEY={PLACEHOLDER}"));
+    }
+    let mut azure: Vec<String> = network
+        .outbound
+        .iter()
+        .filter_map(|e| e.compile().ok())
+        .filter(|e| e.host_pattern().scope() != crate::network::broker::HostScope::Subdomains)
+        .map(|e| e.host_pattern().name().to_string())
+        .filter(|name| {
+            AZURE_SUFFIXES
+                .iter()
+                .any(|s| name.ends_with(s) && name.len() > s.len())
+        })
+        .collect();
+    azure.dedup();
+    if let [host] = &azure[..] {
+        env.push(format!("AZURE_OPENAI_ENDPOINT={base_url}/egress/{host}"));
+        if network
+            .credentials
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case(host))
+        {
+            env.push(format!("AZURE_OPENAI_API_KEY={PLACEHOLDER}"));
+        }
+    }
+    let mut aws = false;
+    for (host, credential) in &network.credentials {
+        let Some(sigv4) = &credential.sigv4 else {
+            continue;
+        };
+        let host = host.to_ascii_lowercase();
+        let var = match host.split('.').next() {
+            Some("bedrock-runtime") => "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
+            Some("bedrock") => "AWS_ENDPOINT_URL_BEDROCK",
+            _ => continue,
+        };
+        env.push(format!("{var}={base_url}/egress/{host}"));
+        if !aws && let Some(region) = sigv4.region_for(&host) {
+            env.push(format!("AWS_REGION={region}"));
+            env.push(format!("AWS_DEFAULT_REGION={region}"));
+            env.push(format!("AWS_ACCESS_KEY_ID={PLACEHOLDER}"));
+            env.push(format!("AWS_SECRET_ACCESS_KEY={PLACEHOLDER}"));
+            aws = true;
+        }
+    }
+    env
+}
+
 /// The image's configured environment under the agent's own: an agent
 /// variable replaces the image's variable of the same name. Without a PATH
 /// from either, Docker's default applies. Docker merges the image
@@ -99,6 +180,46 @@ mod tests {
             "one entry, the explicit one"
         );
         assert!(get(&agent_env(&[], &HashMap::new(), None), "ANTHROPIC_API_KEY").is_empty());
+    }
+
+    #[test]
+    fn provider_variables_follow_the_permissions_and_yield_to_explicit_ones() {
+        let network: crate::spec::agent::NetworkPermissions = serde_yaml::from_str(
+            "outbound: [=myres.openai.azure.com, openai.azure.com, bedrock-runtime.eu-west-1.amazonaws.com, generativelanguage.googleapis.com]\n\
+             credentials:\n  bedrock-runtime.eu-west-1.amazonaws.com: {sigv4: {service: bedrock}}\n  myres.openai.azure.com: {header: api-key, from_env: K}\n",
+        )
+        .unwrap();
+        let env = provider_env("http://b", &network);
+        for expected in [
+            "GOOGLE_GEMINI_BASE_URL=http://b/egress/generativelanguage.googleapis.com",
+            "AZURE_OPENAI_ENDPOINT=http://b/egress/myres.openai.azure.com",
+            "AZURE_OPENAI_API_KEY=injected-by-the-qontain-broker",
+            "AWS_ENDPOINT_URL_BEDROCK_RUNTIME=http://b/egress/bedrock-runtime.eu-west-1.amazonaws.com",
+            "AWS_REGION=eu-west-1",
+            "AWS_ACCESS_KEY_ID=injected-by-the-qontain-broker",
+        ] {
+            assert!(env.contains(&expected.to_string()), "{expected}: {env:?}");
+        }
+        assert!(!env.iter().any(|e| e.starts_with("GEMINI_API_KEY=")));
+
+        let plain = provider_env("http://b", &Default::default());
+        assert_eq!(
+            plain,
+            ["GOOGLE_GEMINI_BASE_URL=http://b/egress/generativelanguage.googleapis.com"]
+        );
+
+        let mut spec: crate::spec::AgentSpec = serde_yaml::from_str(
+            "name: a\nversion: \"1\"\nruntime: {base: busybox}\nmodel: m\nentrypoint: x\n",
+        )
+        .unwrap();
+        spec.permissions.network = network;
+        let env = agent_env_for(&["AWS_REGION=us-west-2".into()], &spec, Some("http://b"));
+        let regions: Vec<_> = env
+            .iter()
+            .filter(|e| e.starts_with("AWS_REGION="))
+            .collect();
+        assert_eq!(regions, ["AWS_REGION=us-west-2"]);
+        assert!(agent_env_for(&[], &spec, None).is_empty());
     }
 
     #[test]

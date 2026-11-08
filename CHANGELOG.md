@@ -120,6 +120,11 @@ first commit.
 - `budget.period: day|month`: `max_tokens` and `max_cost_usd` apply per UTC
   calendar day or month, across runs; that usage is kept in `usage.json`
   and not reset when a new run starts.
+- `sigv4` broker-held credentials for AWS (Bedrock): the broker drops the
+  agent's signature and `X-Amz-*` headers and signs the request it sends.
+  Brokered agents get `AWS_ENDPOINT_URL_BEDROCK_RUNTIME` (with the region
+  and placeholder keys) for such a host, `GOOGLE_GEMINI_BASE_URL`, and
+  `AZURE_OPENAI_ENDPOINT` when one Azure resource is allowlisted.
 - Price overrides in `~/.qontain/prices.yaml` and a compose file's or
   broker config's `prices:` (model id or `prefix*` to per-million rates);
   metered egress events record `price_source` (`builtin`, `override`,

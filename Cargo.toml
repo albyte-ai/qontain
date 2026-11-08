@@ -34,6 +34,8 @@ axum = "0.8"
 futures-util = "0.3"
 # Already in the tree through tracing-subscriber; used for wire schema `pattern`.
 regex = "1"
+# Already in the tree through rustls; HMAC and SHA-256 for SigV4.
+ring = "0.17"
 qontain-docker = { path = "crates/qontain-docker", optional = true }
 qontain-oci = { path = "crates/qontain-oci" }
 

@@ -97,6 +97,11 @@ impl HostPattern {
         })
     }
 
+    /// The host name, without `=`, `*.` or port.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     pub fn scope(&self) -> HostScope {
         self.scope
     }
