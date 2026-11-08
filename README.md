@@ -47,6 +47,8 @@ trust:
 - **A flight recorder.** Every egress, tool call, denial and message is
   logged per run, and a run can be replayed offline against its recorded
   responses.
+- **Keys stay outside the agent.** The broker holds provider API keys and
+  sets them on the way out; the agent never sees them.
 - **No changes to the agent.** Anthropic and OpenAI SDKs reach the broker
   through `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL`, which qontain sets.
 
@@ -132,6 +134,8 @@ permissions:
   network:
     outbound:                # reachable through the broker: metered and budgeted
       - api.anthropic.com
+    credentials:             # held by the broker, never passed to the agent
+      api.anthropic.com: {header: x-api-key, from_env: ANTHROPIC_API_KEY}
     direct: []               # IPv4 addresses/CIDRs for non-HTTP needs; not metered
   tools_allowed: [web-search]
 
@@ -146,11 +150,19 @@ entrypoint: agent.py
 ```
 
 ```bash
-qontain build -t researcher:0.1                                   # OCI artifact: spec + code
-sudo qontain run researcher:0.1 -e ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY"
-qontain events                                                    # what it did, and what was refused
-qontain push researcher:0.1 ghcr.io/you/researcher:0.1            # any OCI registry
+sudo --preserve-env=ANTHROPIC_API_KEY qontain run --file Qontainfile
+qontain events                                          # what it did, and what was refused
+qontain build -t researcher:0.1                         # OCI artifact: spec + code
+qontain push researcher:0.1 ghcr.io/you/researcher:0.1  # any OCI registry
 ```
+
+The broker reads `ANTHROPIC_API_KEY` from qontain's own environment
+(`sudo` clears it, so pass it through) and sets it on requests to
+`api.anthropic.com`. Inside the agent the variable holds a placeholder, so
+the SDK starts as usual. Built and pulled images never carry
+`credentials:`, because a shared image must not be able to send your key
+to a host it chooses. Grant credentials in the Qontainfile you run with
+`--file` or in a compose file.
 
 Under sudo, qontain keeps its state in your own `~/.qontain`, so the image
 you built is found and `qontain events` without sudo shows the run.
@@ -289,12 +301,19 @@ Limitations:
   are refused there unless `QONTAIN_ALLOW_DOCKER_EGRESS=1`.
 - **The Linux microVM column is the default network mode.**
   `QONTAIN_MICROVM_NETWORK=vsock` runs Linux microVMs the macOS way, with no
-  network device; it is there to test the macOS model on Linux, not as a
-  hardened mode of its own.
+  network device. Its VMM runs in the namespace sandbox with no network at
+  all and a minimal filesystem view, so it needs root. It is
+  there to test the macOS model on Linux.
 - **The macOS VMM is not sandboxed by default.** `QONTAIN_MACOS_SANDBOX=1`
   confines it (no IP networking, no new programs, writes only to the agent's
   own files); it is opt-in until verified on more Macs.
-- **No secret management.** An agent can read whatever is in its environment.
+- **Credentials cover HTTP headers only.** The broker holds keys for
+  allowlisted API hosts. Anything passed with `-e` or `env:` is readable by
+  the agent, and hosts without a configured credential get the agent's own
+  headers.
+- **Read-only volumes on macOS are enforced in the guest.** On Linux the
+  host enforces `:ro`; on macOS the guest kernel does, with the agent
+  running under `no_new_privs`.
 - **Single node.** State, budgets and the circuit breaker are per broker
   process.
 
@@ -305,6 +324,14 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
 - **Authentication.** With `QONTAIN_BROKER_TOKEN` set, agents must present it;
   the SDKs send it as `X-Qontain-Token`, leaving the agent's own
   `Authorization` header for its upstream API.
+- **Credentials.** `permissions.network.credentials` maps an allowlisted
+  host to a header and a source (`from_env` or `from_file`). The broker
+  drops whatever credentials the agent sends to that host and sets its own.
+  Events record only `credential_injected: true`.
+- **Budgets fail closed.** Under a token or cost budget, a provider endpoint
+  the broker cannot meter (batch APIs, file uploads) is refused with `403`
+  unless listed in `permissions.network.unmetered`. Each budgeted agent may
+  have at most 16 requests in flight (`budget.max_concurrent_requests`).
 - **Kill switches.** `qontain kill-all` stops every agent on a host. A circuit
   breaker halts all egress at a combined spend ceiling and can be reset only
   with the operator's `QONTAIN_CONTROL_TOKEN`.
