@@ -119,6 +119,27 @@ pub(crate) fn choose(
     }
 }
 
+/// What `start_agent` would refuse about `spec` on this host, checked
+/// before anything starts: the backend choice, and for a vsock microVM its
+/// volumes (directories only).
+pub(crate) fn preflight(spec: &crate::spec::agent::AgentSpec) -> Result<()> {
+    let choice = choose(
+        &spec.runtime.isolation,
+        Capabilities::current(),
+        downgrade_allowed(),
+    )?;
+    #[cfg(krun_any)]
+    if choice.backend == Backend::VsockVm {
+        for volume in &spec.volumes {
+            let mount = crate::spec::agent::VolumeMount::parse(volume)?;
+            vsock_plan::check_shareable(&mount.host, &mount.container)?;
+        }
+    }
+    #[cfg(not(krun_any))]
+    let _ = choice;
+    Ok(())
+}
+
 pub(crate) fn downgrade_allowed() -> bool {
     std::env::var(ALLOW_DOWNGRADE_ENV).is_ok_and(|v| v == "1")
 }

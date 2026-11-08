@@ -226,6 +226,10 @@ impl Orchestrator {
     ) -> Result<Launched> {
         let order = compose.startup_order()?;
         broker_session::wire_targets(compose)?;
+        for agent_name in &order {
+            let spec = compose.agents[agent_name].to_agent_spec(agent_name)?;
+            super::preflight(&spec).map_err(|e| e.context(format!("agent {agent_name}")))?;
+        }
 
         // Agents that at least one other agent depends on. These must be
         // ready (not merely started) before their dependents launch.
