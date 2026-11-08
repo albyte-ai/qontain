@@ -1,7 +1,7 @@
 //! Phase 3 broker tests: channels (wires), tool brokering, flight recorder,
 //! and replay mode.
 
-use qontain::network::broker::{AgentPolicy, EgressBroker, ReplayCache, Wire};
+use qontain::network::broker::{AgentPolicy, EgressBroker, ReplayCache, Wire, WireKey};
 use qontain::spec::{Budget, BudgetAction};
 use qontain::state::events::{EventKind, EventLog, Outcome};
 use qontain::state::usage::UsageStore;
@@ -65,6 +65,7 @@ async fn channel_message_routes_along_declared_wire() {
             channel: "findings".into(),
             to_agent: "coder".into(),
             to_addr: receiver.to_string(),
+            key: WireKey::generate().unwrap(),
             schema: None,
         })
         .await
@@ -442,6 +443,7 @@ async fn schema_wire_delivers_conforming_and_rejects_nonconforming() {
             channel: "findings".into(),
             to_agent: "coder".into(),
             to_addr: receiver.to_string(),
+            key: WireKey::generate().unwrap(),
             schema: Some(serde_json::json!({
                 "type": "object",
                 "required": ["topic", "confidence"],
@@ -513,6 +515,7 @@ async fn schema_rejections_are_recorded_in_flight_recorder() {
             channel: "findings".into(),
             to_agent: "coder".into(),
             to_addr: receiver.to_string(),
+            key: WireKey::generate().unwrap(),
             schema: Some(serde_json::json!({"type": "object", "required": ["topic"]})),
         })
         .await
@@ -652,6 +655,7 @@ async fn tool_and_channel_responses_over_the_body_limit_are_refused() {
                 channel: channel.into(),
                 to_agent: "peer".into(),
                 to_addr: to.to_string(),
+                key: WireKey::generate().unwrap(),
                 schema: None,
             })
             .await
@@ -702,6 +706,7 @@ async fn a_channel_whose_destination_drops_the_connection_is_a_502() {
             channel: "out".into(),
             to_agent: "peer".into(),
             to_addr: dead.to_string(),
+            key: WireKey::generate().unwrap(),
             schema: None,
         })
         .await
@@ -730,6 +735,7 @@ async fn a_channel_can_be_wired_to_one_destination_only() {
         channel: "out".into(),
         to_agent: to.into(),
         to_addr: "127.0.0.1:1".into(),
+        key: WireKey::generate().unwrap(),
         schema: None,
     };
     broker.try_add_wire(wire("b")).await.unwrap();
@@ -784,4 +790,74 @@ async fn replay_serves_the_recorded_content_type_and_refuses_truncated_recording
 
     // GET to the same path is a different request and was never recorded.
     assert_eq!(client.get(&url).send().await.unwrap().status(), 410);
+}
+
+/// The broker signs a delivery so that the receiving agent's SDK accepts
+/// it, while a local process posting straight to the agent's port with a
+/// claimed sender is refused before the handler runs.
+#[tokio::test]
+async fn wire_deliveries_are_signed_and_direct_posts_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = WireKey::generate().unwrap();
+    let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = received.clone();
+    let agent = qontain_sdk::AgentBuilder::new("writer")
+        .port(0)
+        .wire_key(key.expose())
+        .channel("findings", move |message, source| {
+            seen.lock().unwrap().push((message, source));
+            async move { serde_json::json!({"ack": true}) }
+        })
+        .build()
+        .bind()
+        .await
+        .unwrap();
+    let agent_port = agent.local_addr().port();
+    tokio::spawn(agent.serve());
+
+    let usage = UsageStore::with_path(dir.path().join("usage.json")).unwrap();
+    let broker = EgressBroker::new_insecure_for_tests(usage);
+    broker
+        .try_register(loopback_policy("researcher", None, vec![]))
+        .await
+        .unwrap();
+    broker
+        .try_add_wire(Wire {
+            from_agent: "researcher".into(),
+            channel: "findings".into(),
+            to_agent: "writer".into(),
+            to_addr: format!("127.0.0.1:{agent_port}"),
+            schema: None,
+            key: key.clone(),
+        })
+        .await
+        .unwrap();
+    let addr = serve(broker).await;
+    let client = reqwest::Client::new();
+
+    let delivered = client
+        .post(format!("http://{addr}/channels/findings"))
+        .body(r#"{"topic":"t"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(delivered.status(), 200);
+    assert_eq!(
+        *received.lock().unwrap(),
+        vec![(
+            serde_json::json!({"topic": "t"}),
+            Some("researcher".to_string())
+        )]
+    );
+
+    let forged = client
+        .post(format!("http://127.0.0.1:{agent_port}/channels/findings"))
+        .header("x-qontain-source-agent", "researcher")
+        .header("x-qontain-channel", "findings")
+        .body(r#"{"topic":"forged"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forged.status(), 401);
+    assert_eq!(received.lock().unwrap().len(), 1);
 }

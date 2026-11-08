@@ -456,6 +456,12 @@ wires:
 }
 
 #[test]
+fn the_wire_key_cannot_be_set_from_the_compose_file() {
+    let e = rejected("agents:\n  a:\n    image: a\n    env: {QONTAIN_WIRE_KEY: guessable}\n");
+    assert!(e.contains("set by qontain"), "{e}");
+}
+
+#[test]
 fn wire_with_unknown_source_agent_fails_validation() {
     let yaml = r#"
 agents:

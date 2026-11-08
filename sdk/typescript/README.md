@@ -44,6 +44,13 @@ means the broker could not be reached or did not answer within `timeoutMs`;
 The broker token is sent as `X-Qontain-Token`, so `Authorization` stays free for
 the agent's own API keys. `callTool(name)` with no arguments sends JSON `null`.
 
+A channel receiver runs only for deliveries the broker signed with this
+agent's `QONTAIN_WIRE_KEY` (set by qontain; `new Agent(name, port, wireKey)`
+overrides it) within the last 300 seconds and not seen before; anything else
+gets 401, so a local process posting to the agent's port cannot pose as
+another agent. Without a key every delivery is refused. Plain routes are not
+signed: anything that can reach the port can call them.
+
 `Agent` answers request bodies over 8 MiB with 413. Throw
 `new AgentError(status, message)` from a handler to reply with that status; any
 other error is logged with `console.error` and the caller gets a 500 with a

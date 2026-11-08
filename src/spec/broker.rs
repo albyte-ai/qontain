@@ -58,6 +58,47 @@ pub struct WireConfig {
     pub to_addr: String,
     #[serde(default)]
     pub schema: Option<serde_json::Value>,
+    /// Where the key deliveries are signed with is read from. The
+    /// destination agent must be given the same key as `QONTAIN_WIRE_KEY`.
+    pub key: WireKeySource,
+}
+
+/// A wire key's source, exactly one of the two.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireKeySource {
+    /// A variable of the broker's own environment.
+    #[serde(default)]
+    pub from_env: Option<String>,
+    /// A file holding the key (surrounding whitespace is trimmed).
+    #[serde(default)]
+    pub from_file: Option<String>,
+}
+
+impl WireKeySource {
+    fn validate(&self) -> anyhow::Result<()> {
+        match (&self.from_env, &self.from_file) {
+            (Some(var), None) if !var.is_empty() && !var.contains('=') => Ok(()),
+            (None, Some(path)) if !path.trim().is_empty() => Ok(()),
+            _ => anyhow::bail!("key: set one of from_env (a variable name) and from_file"),
+        }
+    }
+
+    /// Read the key. Errors name the source, never the key.
+    pub fn resolve(&self) -> anyhow::Result<crate::network::broker::WireKey> {
+        self.validate()?;
+        let secret = match (&self.from_env, &self.from_file) {
+            (Some(var), _) => std::env::var(var)
+                .map_err(|_| anyhow::anyhow!("key: environment variable {var} is not set"))?,
+            (None, Some(path)) => std::fs::read_to_string(path)
+                .map_err(|e| anyhow::anyhow!("key: cannot read from_file {path}: {e}"))?,
+            (None, None) => unreachable!("validated"),
+        };
+        crate::network::broker::WireKey::from_secret(&secret).map_err(|e| {
+            let source = self.from_env.as_deref().or(self.from_file.as_deref());
+            anyhow::anyhow!("key from {}: {e}", source.unwrap_or_default())
+        })
+    }
 }
 
 impl WireConfig {
@@ -120,7 +161,20 @@ impl BrokerConfig {
         }
         let wires: Vec<WireSpec> = self.wires.iter().map(WireConfig::wire_spec).collect();
         validate_wires(&wires, |agent| names.contains(agent))?;
+        let mut keys: HashMap<&str, &WireKeySource> = HashMap::new();
         for wire in &self.wires {
+            wire.key
+                .validate()
+                .map_err(|e| anyhow::anyhow!("wire '{}': {e}", wire.from))?;
+            if keys
+                .insert(&wire.to, &wire.key)
+                .is_some_and(|other| other != &wire.key)
+            {
+                anyhow::bail!(
+                    "wires to '{}' use different keys; the agent verifies deliveries with one",
+                    wire.to
+                );
+            }
             let port = wire
                 .to_addr
                 .rsplit_once(':')
@@ -165,6 +219,7 @@ wires:
   - from: researcher.findings
     to: coder
     to_addr: "10.0.0.6:8080"
+    key: {from_env: CODER_WIRE_KEY}
 "#,
         )
         .unwrap();
@@ -210,13 +265,42 @@ wires:
     #[test]
     fn wires_must_reference_declared_agents() {
         let e = err(
-            "agents:\n  - name: a\n    source_ips: [10.0.0.1]\nwires:\n  - from: a.out\n    to: ghost\n    to_addr: 10.0.0.9:80\n",
+            "agents:\n  - name: a\n    source_ips: [10.0.0.1]\nwires:\n  - from: a.out\n    to: ghost\n    to_addr: 10.0.0.9:80\n    key: {from_env: K}\n",
         );
         assert!(e.contains("'ghost' which is not defined"), "{e}");
         let e = err(
-            "agents:\n  - name: a\n    source_ips: [10.0.0.1]\nwires:\n  - from: a.out\n    to: a\n    to_addr: nowhere\n",
+            "agents:\n  - name: a\n    source_ips: [10.0.0.1]\nwires:\n  - from: a.out\n    to: a\n    to_addr: nowhere\n    key: {from_env: K}\n",
         );
         assert!(e.contains("host:port"), "{e}");
+    }
+
+    #[test]
+    fn wires_need_one_key_source_per_destination() {
+        let wires = |rest: &str| {
+            format!(
+                "agents:\n  - name: a\n    source_ips: [10.0.0.1]\n  - name: b\n    \
+                 source_ips: [10.0.0.2]\nwires:\n{rest}"
+            )
+        };
+        let e = err(&wires(
+            "  - from: a.x\n    to: b\n    to_addr: 10.0.0.2:80\n",
+        ));
+        assert!(e.contains("key"), "{e}");
+        let e = err(&wires(
+            "  - from: a.x\n    to: b\n    to_addr: 10.0.0.2:80\n    key: {from_env: K, from_file: /k}\n",
+        ));
+        assert!(e.contains("one of from_env"), "{e}");
+        let e = err(&wires(
+            "  - from: a.x\n    to: b\n    to_addr: 10.0.0.2:80\n    key: {from_env: K}\n  \
+             - from: a.y\n    to: b\n    to_addr: 10.0.0.2:80\n    key: {from_env: L}\n",
+        ));
+        assert!(e.contains("different keys"), "{e}");
+        let source = super::WireKeySource {
+            from_env: Some("QONTAIN_TEST_UNSET_WIRE_KEY".into()),
+            from_file: None,
+        };
+        let e = format!("{:#}", source.resolve().unwrap_err());
+        assert!(e.contains("QONTAIN_TEST_UNSET_WIRE_KEY"), "{e}");
     }
 
     #[test]

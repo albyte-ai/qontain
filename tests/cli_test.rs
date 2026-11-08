@@ -821,7 +821,7 @@ fn broker_config_is_validated_before_binding() {
             "budjet",
         ),
         (
-            "agents:\n  - name: a\n    source_ips: [10.0.0.1]\nwires:\n  - from: a.x\n    to: ghost\n    to_addr: 127.0.0.1:1\n",
+            "agents:\n  - name: a\n    source_ips: [10.0.0.1]\nwires:\n  - from: a.x\n    to: ghost\n    to_addr: 127.0.0.1:1\n    key: {from_env: K}\n",
             "ghost",
         ),
     ] {
