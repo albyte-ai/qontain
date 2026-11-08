@@ -21,6 +21,7 @@ mod inflight;
 mod meter_tap;
 mod rate;
 mod replay;
+pub mod sigv4;
 mod tools;
 
 pub use attribution::RegistrationGuard;

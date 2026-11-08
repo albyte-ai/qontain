@@ -34,9 +34,9 @@ pub(crate) async fn start(
     let broker_url = format!("http://{}", qontain_native::BROKER_VIRTUAL_IP);
     let env = agent_env::with_image_env(
         pulled.env,
-        agent_env::agent_env(
+        agent_env::agent_env_for(
             &config.env,
-            &spec.env,
+            spec,
             config.broker.as_ref().map(|_| broker_url.as_str()),
         ),
     );

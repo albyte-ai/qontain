@@ -263,14 +263,18 @@ pub(super) async fn handle_egress(
     url.set_path(&path);
     url.set_query(relay_headers::upstream_query(uri.query(), credential).as_deref());
     let bytes_out = body.len() as u64;
+    let mut upstream_headers = relay_headers::upstream_request(
+        &headers,
+        authenticated.authorization_is_broker_token,
+        credential,
+    );
+    if let Some(credential) = credential {
+        credential.sign(method.as_str(), &url, &mut upstream_headers, &body);
+    }
     let request = state
         .client
         .request(method.clone(), url.clone())
-        .headers(relay_headers::upstream_request(
-            &headers,
-            authenticated.authorization_is_broker_token,
-            credential,
-        ))
+        .headers(upstream_headers)
         .body(body);
 
     let response = match request.send().await {
