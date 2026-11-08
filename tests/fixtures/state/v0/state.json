@@ -1,0 +1,30 @@
+{
+  "agents": {
+    "a1b2c3d4": {
+      "id": "a1b2c3d4",
+      "name": "legacy",
+      "image": "legacy:0.1",
+      "pid": 777,
+      "ports": [[9000, 8080]],
+      "started_at": "2025-06-01T12:00:00Z",
+      "isolation": "container",
+      "cgroup_path": "/sys/fs/cgroup/qontain/legacy",
+      "container_ip": "10.200.0.2"
+    },
+    "e5f6a7b8": {
+      "id": "e5f6a7b8",
+      "name": "budgeted",
+      "image": "budgeted:0.1",
+      "pid": 778,
+      "ports": [],
+      "started_at": "2025-06-01T12:01:00Z",
+      "isolation": "microvm",
+      "cgroup_path": null,
+      "container_ip": "10.200.4.2",
+      "pid_start_time": 1234,
+      "budget": {
+        "max_tokens": 5000
+      }
+    }
+  }
+}
