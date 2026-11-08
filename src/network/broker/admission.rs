@@ -1,8 +1,8 @@
 //! Budget admission for egress: estimate a request's footprint, reserve it
 //! against the agent's budget before sending, and apply `on_exceed`.
 
-use crate::network::provider;
 use crate::network::provider::endpoints::Endpoint;
+use crate::network::provider::prices::{PriceSource, Prices};
 use crate::spec::{Budget, BudgetAction};
 use crate::state::usage::{ReservationId, UsageStore};
 use serde_json::Value;
@@ -28,6 +28,8 @@ pub(super) struct Estimate {
     /// The model the request names (in its URL or body), used to price a
     /// response that does not name one.
     pub model: Option<String>,
+    /// Where the estimate's price came from.
+    pub price_source: PriceSource,
 }
 
 impl Estimate {
@@ -53,7 +55,7 @@ const OUTPUT_LIMITS: &[&str] = &[
 /// it there, else from the body. Whether the request is billed comes from
 /// `endpoint`: a metered endpoint always is, a known-free one never is, and
 /// elsewhere a body naming a model is.
-pub(super) fn estimate(body: &[u8], endpoint: &Endpoint) -> Estimate {
+pub(super) fn estimate(body: &[u8], endpoint: &Endpoint, prices: &Prices) -> Estimate {
     let parsed: Option<Value> = serde_json::from_slice(body).ok();
     let body_model = parsed
         .as_ref()
@@ -74,7 +76,8 @@ pub(super) fn estimate(body: &[u8], endpoint: &Endpoint) -> Estimate {
         .unwrap_or(DEFAULT_MAX_OUTPUT)
         .min(MAX_OUTPUT_ESTIMATE);
     let input_tokens = body.len() as u64 / BYTES_PER_TOKEN;
-    let (in_price, out_price) = provider::price_for(model, input_tokens);
+    let rates = prices.rates(model, input_tokens);
+    let (in_price, out_price) = (rates.input, rates.output);
     Estimate {
         input_tokens,
         output_tokens,
@@ -85,6 +88,7 @@ pub(super) fn estimate(body: &[u8], endpoint: &Endpoint) -> Estimate {
             Endpoint::NotProvider | Endpoint::Unmetered { .. } => body_model.is_some(),
         },
         model: model.map(str::to_string),
+        price_source: rates.source,
     }
 }
 
@@ -136,7 +140,7 @@ mod tests {
     use super::*;
 
     fn generic(body: &[u8]) -> Estimate {
-        estimate(body, &Endpoint::NotProvider)
+        estimate(body, &Endpoint::NotProvider, Prices::builtin())
     }
 
     #[test]
@@ -165,7 +169,11 @@ mod tests {
             provider: "gemini",
             model: Some("gemini-2.5-flash".into()),
         };
-        let e = estimate(br#"{"generationConfig":{"maxOutputTokens":50}}"#, &gemini);
+        let e = estimate(
+            br#"{"generationConfig":{"maxOutputTokens":50}}"#,
+            &gemini,
+            Prices::builtin(),
+        );
         assert!(
             e.generation,
             "a metered endpoint is billed without a body model"
@@ -180,12 +188,17 @@ mod tests {
             model: Some("m".into()),
         };
         assert_eq!(
-            estimate(br#"{"inferenceConfig":{"maxTokens":9}}"#, &bedrock).output_tokens,
+            estimate(
+                br#"{"inferenceConfig":{"maxTokens":9}}"#,
+                &bedrock,
+                Prices::builtin()
+            )
+            .output_tokens,
             9
         );
         let safe = Endpoint::Safe {
             provider: "anthropic",
         };
-        assert!(!estimate(br#"{"model":"claude-haiku-4-5"}"#, &safe).generation);
+        assert!(!estimate(br#"{"model":"claude-haiku-4-5"}"#, &safe, Prices::builtin()).generation);
     }
 }

@@ -328,6 +328,26 @@ fail-closed:
   relayed, so a long stream keeps counting against the budget until it is
   metered; only a reservation nobody refreshes (its request died) expires
   after the TTL.
+- **Prices** are compiled in. To override them (a new model, a negotiated
+  rate), write `~/.qontain/prices.yaml` (in the state directory, so
+  `QONTAIN_HOME` applies), or a top-level `prices:` in a compose file or
+  broker config, which wins over the file:
+
+  ```yaml
+  claude-sonnet-4-5: {input_per_mtok: 2.4, output_per_mtok: 12}
+  "my-finetune-*": {input_per_mtok: 1, output_per_mtok: 4, cache_read_per_mtok: 0.1, cache_write_per_mtok: 1.25}
+  ```
+
+  Keys are model ids, matched after the same normalization as the compiled
+  table (platform and region prefixes, versions and snapshot dates
+  dropped), or prefixes ending in `*`, the longest matching first. Rates
+  are dollars per million tokens, finite and not negative; unknown keys are
+  errors and a file that cannot be parsed fails the start. Cache reads
+  default to a tenth of the input rate, five-minute cache writes to 1.25
+  times it, and one-hour writes cost 1.6 times the cache-write rate. An
+  override wins over the compiled-in price; a model in neither is charged
+  the highest rate of both. Each metered egress event records
+  `price_source`: `builtin`, `override` or `fallback`.
 - Hosts that are not known providers keep the generic treatment: a
   response that reports usage is charged, a request body naming a `model`
   is charged its estimate when the response reports none, and anything else

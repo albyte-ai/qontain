@@ -5,6 +5,7 @@ use super::agent::{
 };
 use super::credentials::{CredentialMap, validate_credential_shapes, validate_unmetered};
 use super::name::{AgentName, parse_wire_source};
+use crate::network::provider::prices::{PriceMap, validate_prices};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -23,6 +24,10 @@ pub struct ComposeSpec {
     /// Messages flow ONLY along declared wires; everything else is denied.
     #[serde(default)]
     pub wires: Vec<WireSpec>,
+    /// Price overrides for this run, over `~/.qontain/prices.yaml`; see
+    /// [`crate::network::provider::prices`].
+    #[serde(default, skip_serializing_if = "PriceMap::is_empty")]
+    pub prices: PriceMap,
 }
 
 /// One wire declaration: `from: researcher.findings` / `to: coder`.
@@ -343,6 +348,7 @@ impl ComposeSpec {
         if self.agents.is_empty() {
             anyhow::bail!("At least one agent must be defined");
         }
+        validate_prices(&self.prices)?;
         if !self.networks.is_empty() {
             anyhow::bail!(
                 "'networks' is not supported yet: every agent gets its own isolated network and \
