@@ -81,10 +81,11 @@ pub(crate) enum Stage {
     Seccomp,
     Exec,
     HideHostAncestor,
+    MountView,
 }
 
 impl Stage {
-    const ALL: [Stage; 34] = [
+    const ALL: [Stage; 35] = [
         Stage::UnshareMountNamespace,
         Stage::PrivateMounts,
         Stage::MountOverlay,
@@ -119,6 +120,7 @@ impl Stage {
         Stage::Seccomp,
         Stage::Exec,
         Stage::HideHostAncestor,
+        Stage::MountView,
     ];
 
     fn from_raw(raw: u32) -> Option<Self> {
@@ -166,6 +168,7 @@ impl Stage {
             Stage::HideHostAncestor => {
                 "hiding the host directory the workload cannot search above the image root"
             }
+            Stage::MountView => "building the VMM's minimal root",
         }
     }
 }

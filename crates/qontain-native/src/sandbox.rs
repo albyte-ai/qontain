@@ -18,6 +18,12 @@
 //!   the agent (seccomp) or the VMM (Landlock), via execve
 //! ```
 //!
+//! A VMM either keeps the sandbox's private copy of the host tree (TSI) or
+//! is pivoted into a minimal root of its own ([`VmmView::Minimal`], for
+//! vsock-only VMs), and a sandbox may have no network at all
+//! ([`SandboxNetwork::None`]): no veth or firewall, only an empty network
+//! namespace, with its uid range from an [`IdLease`].
+//!
 //! Children report failures over a pipe; the parent returns once every
 //! process has exec'd or one has failed. Child1 dies with the thread that
 //! forked it (PR_SET_PDEATHSIG), and the rest of the sandbox with child1.
@@ -27,10 +33,11 @@ use crate::child::{self, Pipe, Reporter, Stage, check};
 use crate::exec::ExecPlan;
 use crate::filesystem::{self, BindMount, Layer, MountPlan, RootfsMode};
 use crate::landlock::{self, WritePolicy};
-use crate::namespace::{self, DEFAULT_WORKLOAD_ID, IdMap};
+use crate::namespace::{self, DEFAULT_WORKLOAD_ID, IdLease, IdMap};
 use crate::network::{self, ContainerNetwork, NetworkConfig};
 use crate::process::{self, Process};
 use crate::seccomp::Policy;
+use crate::view::{ViewDir, ViewPlan, VmmView};
 use anyhow::{Result, anyhow, bail};
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, RawFd};
@@ -81,8 +88,17 @@ pub struct SandboxOptions {
     pub rootfs: RootfsMode,
     /// Host paths the VMM may write besides its root and volumes, e.g. the
     /// directory of its vsock sockets. Enforced with Landlock where the
-    /// kernel has it.
+    /// kernel has it. Only for [`VmmView::HostTree`]: in a minimal view the
+    /// writable paths are its read-write binds.
     pub vmm_writable: Vec<PathBuf>,
+    /// The sandbox's network.
+    pub network: SandboxNetwork,
+    /// What of the host a VMM sees.
+    pub vmm_view: VmmView,
+    /// Host paths handed to the VMM's host uid and gid before it starts
+    /// (symlinks are not followed), e.g. the directory it creates its vsock
+    /// sockets in. qontain still owns their parent directories.
+    pub vmm_owned: Vec<PathBuf>,
 }
 
 impl Default for SandboxOptions {
@@ -92,7 +108,64 @@ impl Default for SandboxOptions {
             gid: DEFAULT_WORKLOAD_ID,
             rootfs: RootfsMode::default(),
             vmm_writable: Vec::new(),
+            network: SandboxNetwork::default(),
+            vmm_view: VmmView::default(),
+            vmm_owned: Vec::new(),
         }
+    }
+}
+
+/// How a sandbox reaches the network.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SandboxNetwork {
+    /// A veth to the host with the agent's firewall chains.
+    #[default]
+    Veth,
+    /// None at all: an empty network namespace (loopback only, down), no
+    /// veth, no firewall rules. For a vsock-only VMM, which talks to the
+    /// host over Unix sockets. Ports, direct destinations and a broker port
+    /// are refused.
+    None,
+}
+
+/// What reserves the sandbox's uid range: its network slot or a lease.
+enum IdRange {
+    Network(ContainerNetwork),
+    Lease(IdLease),
+}
+
+/// Where sandboxes lock their names.
+const NAME_LOCK_DIR: &str = "/run/qontain/names";
+
+/// An exclusive flock on the sandbox's name, held while it lives: a second
+/// sandbox of the name would otherwise take the live one's cgroup, layer
+/// and staging directory for a dead run's leftovers. (A veth used to be
+/// the only such lock, and a sandbox without a network has none.)
+struct NameLock(#[allow(dead_code)] std::fs::File);
+
+impl NameLock {
+    fn acquire(name: &str) -> Result<Self> {
+        Self::acquire_in(Path::new(NAME_LOCK_DIR), name)
+    }
+
+    fn acquire_in(dir: &Path, name: &str) -> Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| anyhow!("Failed to create {}: {e}", dir.display()))?;
+        let path = dir.join(name);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|e| anyhow!("Failed to open {}: {e}", path.display()))?;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            bail!("a sandbox named {name} is already running");
+        }
+        Ok(Self(file))
     }
 }
 
@@ -106,8 +179,10 @@ pub struct NativeContainer {
     // then the network slot (and with it the uid range) and the layer.
     process: Process,
     pub cgroup: Cgroup,
-    _network: ContainerNetwork,
+    _ids: IdRange,
     layer: Option<Layer>,
+    _view_dir: Option<ViewDir>,
+    _name: NameLock,
     container_ip: String,
     id_map: IdMap,
     workload_uid: u32,
@@ -142,45 +217,80 @@ impl NativeContainer {
         if options.uid >= namespace::ID_MAP_SIZE || options.gid >= namespace::ID_MAP_SIZE {
             bail!("workload uid/gid must be below {}", namespace::ID_MAP_SIZE);
         }
+        if options.network == SandboxNetwork::None
+            && (!config.ports.is_empty()
+                || !config.allowed_outbound.is_empty()
+                || config.broker_port.is_some())
+        {
+            bail!("a sandbox without a network cannot publish ports, reach hosts or a broker");
+        }
         let image_root = Path::new(&config.root_path);
-        let payload = Payload::new(config, options, &volumes)?;
+        let view = view_plan(config, options)?;
+        let payload = Payload::new(config, options, &volumes, view.as_ref())?;
         let hostname = CString::new(config.name.as_str())?;
 
         // Host state, each part undone by its Drop if a later step fails.
-        // The network goes first: its veth is named after the sandbox, so
-        // creating it fails while a sandbox of this name is alive, and only
-        // then are a leftover layer and cgroup of that name treated as stale.
-        let network = ContainerNetwork::setup_host_side(&NetworkConfig {
-            container_name: config.name.clone(),
-            allowed_outbound: config.allowed_outbound.clone(),
-            broker_port: config.broker_port,
-        })?;
+        // The name lock goes first: only while it is held are a leftover
+        // layer, cgroup and staging directory of that name treated as stale.
+        let name_lock = NameLock::acquire(&config.name)?;
+        let ids = match options.network {
+            SandboxNetwork::Veth => {
+                IdRange::Network(ContainerNetwork::setup_host_side(&NetworkConfig {
+                    container_name: config.name.clone(),
+                    allowed_outbound: config.allowed_outbound.clone(),
+                    broker_port: config.broker_port,
+                })?)
+            }
+            SandboxNetwork::None => IdRange::Lease(IdLease::acquire()?),
+        };
         let layer = Layer::prepare(&config.name, &options.rootfs)?;
-        let id_map = IdMap::for_slot(network.slot());
+        let id_map = match &ids {
+            IdRange::Network(network) => IdMap::for_slot(network.slot()),
+            IdRange::Lease(lease) => lease.id_map(),
+        };
         let workload_uid = id_map.host_id(options.uid).expect("uid checked above");
+        let workload_gid = id_map.host_id(options.gid).expect("gid checked above");
+        for path in &options.vmm_owned {
+            std::os::unix::fs::lchown(path, Some(workload_uid), Some(workload_gid))
+                .map_err(|e| anyhow!("cannot hand {} to the VMM: {e}", path.display()))?;
+        }
         let cgroup = Cgroup::create(
             &config.name,
             &cgroup_limits(config, image_root, layer.as_ref(), &volumes),
         )?;
-        // A VMM keeps the host tree and runs as the workload uid: its
-        // program must be reachable from there, like the root.
-        let reachable: Vec<PathBuf> = config
-            .vmm
-            .iter()
-            .map(|vmm| PathBuf::from(&vmm.program))
-            .filter(|program| program.is_absolute())
-            .collect();
+        // A VMM keeping the host tree runs as the workload uid: its program
+        // must be reachable from there, like the root. A minimal view binds
+        // both in by their host paths, so it needs no shadows.
+        let shadowed: Vec<PathBuf> = if view.is_some() {
+            Vec::new()
+        } else {
+            std::iter::once(image_root.to_path_buf())
+                .chain(
+                    config
+                        .vmm
+                        .iter()
+                        .map(|vmm| PathBuf::from(&vmm.program))
+                        .filter(|program| program.is_absolute()),
+                )
+                .collect()
+        };
         let mounts = MountPlan::new(
             image_root,
             layer.as_ref(),
+            options.rootfs == RootfsMode::Private,
             &volumes,
             config.vmm.is_none(),
-            &reachable,
+            &shadowed,
         )?;
+        let view_dir = view
+            .as_ref()
+            .map(|_| ViewDir::create(&config.name))
+            .transpose()?;
         let plan = ChildPlan {
             parent: unsafe { libc::getpid() },
             hostname,
             mounts,
+            view,
             payload,
             uid: options.uid,
             gid: options.gid,
@@ -217,7 +327,9 @@ impl NativeContainer {
         }
         id_map.write(pid)?;
         cgroup.add_process(pid as u32)?;
-        network.attach(pid as u32)?;
+        if let IdRange::Network(network) = &ids {
+            network.attach(pid as u32)?;
+        }
         if child::write_byte(go.write.as_raw_fd()).is_err() {
             return Err(reported_failure(&report.read));
         }
@@ -233,22 +345,28 @@ impl NativeContainer {
             }
         }
 
-        let container_ip = network.container_ip();
+        let container_ip = match &ids {
+            IdRange::Network(network) => network.container_ip(),
+            IdRange::Lease(_) => String::new(),
+        };
         tracing::info!(name = %config.name, pid, ip = %container_ip, host_uid = workload_uid, "Native container started");
         Ok(Self {
             pid: pid as u32,
             name: config.name.clone(),
             process,
             cgroup,
-            _network: network,
+            _ids: ids,
             layer,
+            _view_dir: view_dir,
+            _name: name_lock,
             container_ip,
             id_map,
             workload_uid,
         })
     }
 
-    /// The unique IP address assigned to this container (e.g. "10.200.3.2").
+    /// The unique IP address assigned to this container (e.g. "10.200.3.2"),
+    /// or "" for a sandbox without a network.
     pub fn container_ip(&self) -> &str {
         &self.container_ip
     }
@@ -342,11 +460,40 @@ enum Payload {
     },
 }
 
+/// The minimal root of a VMM that asks for one.
+fn view_plan(config: &NativeContainerConfig, options: &SandboxOptions) -> Result<Option<ViewPlan>> {
+    let VmmView::Minimal { root_at, binds } = &options.vmm_view else {
+        return Ok(None);
+    };
+    let Some(vmm) = &config.vmm else {
+        bail!("a minimal root is only for a VMM");
+    };
+    if !options.vmm_writable.is_empty() {
+        bail!("in a minimal VMM root, the writable paths are its read-write binds");
+    }
+    let program = Path::new(&vmm.program);
+    if !program.is_absolute() {
+        bail!("the VMM program must be an absolute path: {}", vmm.program);
+    }
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    ViewPlan::new(
+        &ViewDir::path_for(&config.name),
+        Path::new(&config.root_path),
+        options.rootfs == RootfsMode::ReadOnly,
+        root_at,
+        binds,
+        program,
+        &maps,
+    )
+    .map(Some)
+}
+
 impl Payload {
     fn new(
         config: &NativeContainerConfig,
         options: &SandboxOptions,
         volumes: &[BindMount],
+        view: Option<&ViewPlan>,
     ) -> Result<Self> {
         let Some(vmm) = &config.vmm else {
             return Ok(Payload::Agent {
@@ -356,6 +503,20 @@ impl Payload {
                 seccomp: Policy::container()?,
             });
         };
+        if let Some(view) = view {
+            let landlock = WritePolicy::for_view(view.writable())?;
+            if landlock.is_none() {
+                tracing::warn!(
+                    name = %config.name,
+                    "Landlock (ABI 2+, Linux 5.19+) is unavailable; the VMM's writes are confined by its uid and read-only mounts"
+                );
+            }
+            let program = view.program().to_string_lossy();
+            return Ok(Payload::Vmm {
+                exec: ExecPlan::new(&program, &vmm.args, &vmm.env)?,
+                landlock,
+            });
+        }
         // Writable volumes are mounted beneath the root, so the root's rule
         // covers them; listing their host paths keeps that true if the VMM
         // ever reaches them by their host path.
@@ -388,6 +549,8 @@ struct ChildPlan {
     parent: libc::pid_t,
     hostname: CString,
     mounts: MountPlan,
+    /// A VMM's minimal root, built after `mounts`.
+    view: Option<ViewPlan>,
     payload: Payload,
     uid: u32,
     gid: u32,
@@ -412,6 +575,9 @@ fn child1(plan: &ChildPlan, ready: RawFd, go: RawFd, reporter: Reporter) -> ! {
     }
     filesystem::make_mounts_private().unwrap_or_else(|f| r.fail(f));
     plan.mounts.mount_host_side(r).unwrap_or_else(|f| r.fail(f));
+    if let Some(view) = &plan.view {
+        view.mount_host_side().unwrap_or_else(|f| r.fail(f));
+    }
     unsafe {
         check(
             libc::unshare(namespace::NAMESPACE_FLAGS),
@@ -470,7 +636,9 @@ fn init(plan: &ChildPlan, reporter: Reporter, [lifeline, child1_end]: [RawFd; 2]
             libc::_exit(child::EXIT_SETUP_FAILED);
         }
     }
-    if matches!(plan.payload, Payload::Agent { .. }) {
+    if let Some(view) = &plan.view {
+        view.enter().unwrap_or_else(|f| reporter.fail(f));
+    } else if matches!(plan.payload, Payload::Agent { .. }) {
         plan.mounts
             .enter_root()
             .unwrap_or_else(|f| reporter.fail(f));
@@ -506,5 +674,26 @@ fn run_payload(plan: &ChildPlan, reporter: Reporter) -> ! {
             }
             r.fail(exec.exec())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_live_sandbox_name_cannot_be_taken_twice() {
+        let dir = std::env::temp_dir().join(format!("qontain-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let held = NameLock::acquire_in(&dir, "agent").unwrap();
+        let err = NameLock::acquire_in(&dir, "agent")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("already running"), "{err}");
+        NameLock::acquire_in(&dir, "other").unwrap();
+        drop(held);
+        NameLock::acquire_in(&dir, "agent").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

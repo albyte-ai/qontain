@@ -163,7 +163,8 @@ impl VmLaunch {
         })
     }
 
-    /// The VMM as a plain child process, for vsock-only VMs.
+    /// The VMM as a plain child process: the vsock-only VM on macOS. On
+    /// Linux every VMM runs in the native sandbox, through `into_vmm`.
     pub fn command(&self) -> Result<std::process::Command> {
         let mut command = std::process::Command::new(
             std::env::current_exe().context("cannot locate the qontain binary to run as VMM")?,

@@ -193,7 +193,12 @@ fn volume_access(meta: &std::fs::Metadata, uid: u32, gid: Option<u32>) -> Volume
 /// Fail a start whose read-write volumes the workload cannot write: it
 /// runs as an unprivileged host uid of its own, and qontain never changes
 /// the ownership of the user's directories for it.
-fn check_writable_volumes(volumes: &[VolumeMount], uid: u32, gid: Option<u32>) -> Result<()> {
+/// The vsock VMM runs the same way, so it shares this check.
+pub(super) fn check_writable_volumes(
+    volumes: &[VolumeMount],
+    uid: u32,
+    gid: Option<u32>,
+) -> Result<()> {
     for volume in volumes.iter().filter(|v| !v.read_only) {
         let meta = std::fs::metadata(&volume.host)
             .map_err(|e| anyhow::anyhow!("volume {}: {e}", volume.host))?;
