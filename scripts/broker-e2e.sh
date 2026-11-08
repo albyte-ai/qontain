@@ -8,6 +8,8 @@ set -euo pipefail
 qontain=$(realpath "${1:-target/release/qontain}")
 [ -c /dev/kvm ] || { echo "/dev/kvm not available" >&2; exit 2; }
 
+subnet_prefix=$(echo "${QONTAIN_SUBNET:-10.200.0.0/16}" | cut -d. -f1-2)
+
 work=$(mktemp -d)
 chmod 755 "$work"
 tool_port=19201
@@ -194,7 +196,7 @@ else
   failures=$((failures + 1))
 fi
 
-leftovers=$(( $(ip -br link | grep -c '^qv' || true) + $(iptables -S | grep -c 10.200. || true) + $(iptables -t nat -S | grep -c 10.200. || true) ))
+leftovers=$(( $(ip -br link | grep -c '^qv' || true) + $(iptables -S | grep -cF "$subnet_prefix." || true) + $(iptables -t nat -S | grep -cF "$subnet_prefix." || true) ))
 if [ "$leftovers" -eq 0 ]; then echo "ok   no leftover veths or iptables rules"; else echo "FAIL $leftovers leftovers"; failures=$((failures + 1)); fi
 
 if [ "$failures" -ne 0 ]; then

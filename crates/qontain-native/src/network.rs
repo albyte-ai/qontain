@@ -15,10 +15,6 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::AsRawFd;
 use std::process::Command;
 
-/// Host address agents' broker traffic is redirected to. It lives on the
-/// `qontain0` dummy interface, outside every agent subnet, so the broker can
-/// listen on it before any agent starts and never on a public interface.
-pub const BROKER_HOST_IP: &str = "10.200.0.1";
 const BROKER_INTERFACE: &str = "qontain0";
 
 /// Fixed virtual address agents use to reach the qontain egress broker.
@@ -27,13 +23,13 @@ const BROKER_INTERFACE: &str = "qontain0";
 /// to the host-side broker, so it is knowable before the container starts.
 pub const BROKER_VIRTUAL_IP: &str = "169.254.169.253";
 
-/// Agent subnets are 10.200.<slot>.0/24 for slot 1..=254; 10.200.0.0/24
-/// holds the broker address.
-const SUBNET_PREFIX: [u8; 2] = [10, 200];
+/// The /16 agents get their addresses from.
+pub const SUBNET_ENV: &str = "QONTAIN_SUBNET";
+const DEFAULT_SUBNET: [u8; 2] = [10, 200];
 const SUBNET_PREFIX_LEN: u8 = 24;
-/// Destinations no agent traffic is forwarded to: every agent subnet, and
-/// link-local addresses (instance metadata at 169.254.169.254).
-const NEVER_FORWARDED: [&str; 2] = ["10.200.0.0/16", "169.254.0.0/16"];
+/// Link-local addresses (instance metadata at 169.254.169.254), which no
+/// agent traffic is forwarded to, like the agent range itself.
+const LINK_LOCAL: &str = "169.254.0.0/16";
 const HOST_OCTET: u8 = 1;
 const CONTAINER_OCTET: u8 = 2;
 
@@ -44,22 +40,145 @@ const VETH_CONTAINER_PREFIX: &str = "qvc-";
 const INPUT_CHAIN_PREFIX: &str = "QONTAIN-IN-";
 const FORWARD_CHAIN_PREFIX: &str = "QONTAIN-FWD-";
 
-/// Create `qontain0` with BROKER_HOST_IP if it does not exist yet.
+/// The /16 agent addresses come from: `<a>.<b>.<slot>.0/24` per agent for
+/// slot 1..=254, and `<a>.<b>.0.1` the host address agents' broker traffic
+/// is redirected to. That address lives on the `qontain0` dummy interface,
+/// outside every agent subnet, so the broker can listen on it before any
+/// agent starts and never on a public interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentRange {
+    prefix: [u8; 2],
+}
+
+impl Default for AgentRange {
+    fn default() -> Self {
+        Self {
+            prefix: DEFAULT_SUBNET,
+        }
+    }
+}
+
+impl AgentRange {
+    /// [`SUBNET_ENV`], or 10.200.0.0/16 when it is unset.
+    pub fn from_env() -> Result<Self> {
+        match std::env::var(SUBNET_ENV) {
+            Ok(text) => Self::parse(&text),
+            Err(_) => Ok(Self::default()),
+        }
+    }
+
+    /// A /16 such as `10.200.0.0/16` that is neither loopback, link-local,
+    /// multicast nor reserved.
+    pub fn parse(text: &str) -> Result<Self> {
+        let invalid = |why: &str| anyhow!("{SUBNET_ENV}={text:?} {why}");
+        let (addr, prefix) = text
+            .trim()
+            .split_once('/')
+            .ok_or_else(|| invalid("must be a /16, e.g. 10.200.0.0/16"))?;
+        let addr: Ipv4Addr = addr
+            .parse()
+            .map_err(|_| invalid("is not an IPv4 network, e.g. 10.200.0.0/16"))?;
+        if prefix != "16" {
+            return Err(invalid("must be a /16, e.g. 10.200.0.0/16"));
+        }
+        let [a, b, c, d] = addr.octets();
+        if c != 0 || d != 0 {
+            return Err(invalid(&format!("has host bits set; use {a}.{b}.0.0/16")));
+        }
+        if a == 0 || a == 127 || a >= 224 || (a == 169 && b == 254) {
+            return Err(invalid(
+                "is not usable for agents: pick a private range such as 10.200.0.0/16 or \
+                 172.31.0.0/16",
+            ));
+        }
+        Ok(Self { prefix: [a, b] })
+    }
+
+    /// The host address agents reach the broker at.
+    pub fn broker_ip(&self) -> Ipv4Addr {
+        Ipv4Addr::new(self.prefix[0], self.prefix[1], 0, 1)
+    }
+
+    fn network(&self) -> u32 {
+        u32::from(Ipv4Addr::new(self.prefix[0], self.prefix[1], 0, 0))
+    }
+
+    fn agent(&self, slot: u8) -> Subnet {
+        Subnet { range: *self, slot }
+    }
+
+    /// Refuse a range the host already routes somewhere else: agents would
+    /// shadow those destinations. Routes over qontain's own interfaces and
+    /// the default route do not count.
+    fn ensure_unrouted(&self, proc_net_route: &str) -> Result<()> {
+        if let Some(route) = overlapping_route(self, proc_net_route) {
+            bail!(
+                "the agent subnet {self} overlaps the host route {route}; set {SUBNET_ENV} to a \
+                 /16 this host does not use (e.g. {SUBNET_ENV}=172.31.0.0/16)"
+            );
+        }
+        Ok(())
+    }
+
+    /// [`Self::ensure_unrouted`] against this host's routing table.
+    fn check_host_routes(&self) -> Result<()> {
+        let routes = std::fs::read_to_string("/proc/net/route")
+            .map_err(|e| anyhow!("Failed to read /proc/net/route: {e}"))?;
+        self.ensure_unrouted(&routes)
+    }
+}
+
+impl fmt::Display for AgentRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}.0.0/16", self.prefix[0], self.prefix[1])
+    }
+}
+
+/// The first route in a `/proc/net/route` listing whose destination
+/// overlaps `range`, as `network/prefix on interface`.
+fn overlapping_route(range: &AgentRange, proc_net_route: &str) -> Option<String> {
+    let ours = range.network();
+    let our_mask = u32::MAX << 16;
+    proc_net_route.lines().skip(1).find_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let (iface, dest, mask) = (fields.first()?, fields.get(1)?, fields.get(7)?);
+        if iface.starts_with(VETH_HOST_PREFIX) || *iface == BROKER_INTERFACE {
+            return None;
+        }
+        let word = |hex: &str| {
+            u32::from_str_radix(hex, 16)
+                .ok()
+                .map(|v| u32::from_be_bytes(v.to_ne_bytes()))
+        };
+        let (dest, mask) = (word(dest)?, word(mask)?);
+        if mask == 0 {
+            return None;
+        }
+        let common = mask & our_mask;
+        (dest & common == ours & common)
+            .then(|| format!("{}/{} on {iface}", Ipv4Addr::from(dest), mask.count_ones()))
+    })
+}
+
+/// Create `qontain0` with the broker address of [`AgentRange::from_env`]
+/// if it does not exist yet.
 pub fn ensure_broker_address() -> Result<Ipv4Addr> {
-    let ip: Ipv4Addr = BROKER_HOST_IP.parse()?;
+    let range = AgentRange::from_env()?;
+    let ip = range.broker_ip();
     let exists = Command::new("ip")
         .args(["-4", "-o", "addr", "show", "dev", BROKER_INTERFACE])
         .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains(&format!("inet {BROKER_HOST_IP}/")))
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains(&format!("inet {ip}/")))
         .unwrap_or(false);
     if !exists {
+        range.check_host_routes()?;
         let _ = run_cmd("ip", &["link", "add", BROKER_INTERFACE, "type", "dummy"]);
         run_cmd(
             "ip",
             &[
                 "addr",
                 "replace",
-                &format!("{BROKER_HOST_IP}/32"),
+                &format!("{ip}/32"),
                 "dev",
                 BROKER_INTERFACE,
             ],
@@ -119,12 +238,14 @@ pub fn parse_direct_destinations(entries: &[String]) -> Result<Vec<Ipv4Cidr>> {
 /// One agent's /24.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Subnet {
+    range: AgentRange,
     slot: u8,
 }
 
 impl Subnet {
     fn address(&self, host: u8) -> Ipv4Addr {
-        Ipv4Addr::new(SUBNET_PREFIX[0], SUBNET_PREFIX[1], self.slot, host)
+        let [a, b] = self.range.prefix;
+        Ipv4Addr::new(a, b, self.slot, host)
     }
 
     fn host_ip(&self) -> Ipv4Addr {
@@ -287,8 +408,9 @@ impl RuleSet {
             false,
             established.clone(),
         ));
+        let broker_ip = fw.subnet.range.broker_ip();
         if let Some(port) = fw.broker_port {
-            let mut args = strings(&["-s", &container, "-d", &format!("{BROKER_HOST_IP}/32")]);
+            let mut args = strings(&["-s", &container, "-d", &format!("{broker_ip}/32")]);
             args.extend(strings(&[
                 "-p",
                 "tcp",
@@ -314,8 +436,8 @@ impl RuleSet {
         // Even a `direct` entry as broad as 0.0.0.0/0 must not reach other
         // agents or link-local services such as cloud instance metadata;
         // the jumps of whichever agent started last are evaluated first.
-        for blocked in NEVER_FORWARDED {
-            let args = strings(&["-d", blocked, "-j", "REJECT"]);
+        for blocked in [fw.subnet.range.to_string(), LINK_LOCAL.to_string()] {
+            let args = strings(&["-d", &blocked, "-j", "REJECT"]);
             items.push(rule(Family::V4, "filter", &forward, false, args));
         }
         for dest in fw.direct {
@@ -351,7 +473,7 @@ impl RuleSet {
                 &format!("{BROKER_VIRTUAL_IP}/32"),
             ]);
             args.extend(strings(&["-p", "tcp", "-j", "DNAT", "--to-destination"]));
-            args.push(format!("{BROKER_HOST_IP}:{port}"));
+            args.push(format!("{broker_ip}:{port}"));
             items.push(rule(Family::V4, "nat", "PREROUTING", true, args));
         }
         if !fw.direct.is_empty() {
@@ -405,19 +527,23 @@ pub struct ContainerNetwork {
 }
 
 impl ContainerNetwork {
-    /// Pick a 10.200.<id>.0/24 not assigned to any interface on the host.
-    /// The kernel's address table is the source of truth, so a crashed run
-    /// never leaves a stale reservation behind. Call with `SubnetLock` held
-    /// until the host address is assigned.
+    /// Pick a /24 of the agent range not assigned to any interface on the
+    /// host, refusing a range the host routes elsewhere. The kernel's
+    /// address table is the source of truth, so a crashed run never leaves
+    /// a stale reservation behind. Call with `SubnetLock` held until the
+    /// host address is assigned.
     fn allocate_subnet() -> Result<Subnet> {
+        let range = AgentRange::from_env()?;
+        range.check_host_routes()?;
         let output = Command::new("ip")
             .args(["-4", "-o", "addr", "show"])
             .output()
             .map_err(|e| anyhow!("Failed to run 'ip addr show': {e}"))?;
-        let used = used_subnet_ids(&String::from_utf8_lossy(&output.stdout));
-        let slot = pick_free_subnet_id(&used)
-            .ok_or_else(|| anyhow!("No free 10.200.x.0/24 subnet left on this host"))?;
-        Ok(Subnet { slot })
+        let used = used_subnet_ids(&range, &String::from_utf8_lossy(&output.stdout));
+        let slot = pick_free_subnet_id(&used).ok_or_else(|| {
+            anyhow!("No free /24 left in the agent subnet {range} ({SUBNET_ENV}) on this host")
+        })?;
+        Ok(range.agent(slot))
     }
 
     /// Create the veth pair, address the host end and install the
@@ -711,9 +837,9 @@ impl SubnetLock {
     }
 }
 
-/// Third octets of every 10.200.x.y address in `ip -4 -o addr show` output.
-fn used_subnet_ids(ip_addr_output: &str) -> HashSet<u8> {
-    let prefix = format!("{}.{}.", SUBNET_PREFIX[0], SUBNET_PREFIX[1]);
+/// Third octets of every address of `range` in `ip -4 -o addr show` output.
+fn used_subnet_ids(range: &AgentRange, ip_addr_output: &str) -> HashSet<u8> {
+    let prefix = format!("{}.{}.", range.prefix[0], range.prefix[1]);
     ip_addr_output
         .split_whitespace()
         .filter_map(|token| token.strip_prefix(prefix.as_str()))
@@ -860,7 +986,7 @@ mod tests {
     fn agent_rules(broker: Option<u16>, direct: &[Ipv4Cidr]) -> Vec<Vec<String>> {
         RuleSet::for_agent(&AgentFirewall {
             veth: "qvh-0123456789a",
-            subnet: Subnet { slot: 7 },
+            subnet: AgentRange::default().agent(7),
             broker_port: broker,
             direct,
         })
@@ -1043,12 +1169,14 @@ mod tests {
                       7: qvh-0a1b2c3d4e5    inet 10.200.1.1/24 scope global qvh-0a1b2c3d4e5\n\
                       9: qvh-ffeeddccbba    inet 10.200.3.1/24 scope global qvh-ffeeddccbba\n\
                       2: ens5    inet 10.42.0.88/26 brd 10.42.0.127 scope global ens5\n";
-        let used = used_subnet_ids(output);
+        let used = used_subnet_ids(&AgentRange::default(), output);
         assert_eq!(used, HashSet::from([1, 3]));
+        let other = AgentRange::parse("10.42.0.0/16").unwrap();
+        assert_eq!(used_subnet_ids(&other, output), HashSet::from([0]));
         assert_eq!(pick_free_subnet_id(&used), Some(2));
         assert_eq!(pick_free_subnet_id(&HashSet::new()), Some(1));
         assert_eq!(pick_free_subnet_id(&(1..=254).collect()), None);
-        let subnet = Subnet { slot: 3 };
+        let subnet = AgentRange::default().agent(3);
         assert_eq!(
             (
                 subnet.host_ip().to_string(),
@@ -1057,6 +1185,85 @@ mod tests {
             ("10.200.3.1".into(), "10.200.3.2".into())
         );
         assert_eq!(subnet.cidr(), "10.200.3.0/24");
+    }
+
+    #[test]
+    fn the_agent_range_is_a_validated_slash_16() {
+        let range = AgentRange::parse("172.31.0.0/16").unwrap();
+        assert_eq!(range.to_string(), "172.31.0.0/16");
+        assert_eq!(range.broker_ip().to_string(), "172.31.0.1");
+        assert_eq!(range.agent(9).cidr(), "172.31.9.0/24");
+        assert_eq!(AgentRange::default().to_string(), "10.200.0.0/16");
+        for bad in [
+            "10.200.0.0/24",
+            "10.200.0.0",
+            "10.200.1.0/16",
+            "127.1.0.0/16",
+            "169.254.0.0/16",
+            "224.1.0.0/16",
+            "0.1.0.0/16",
+            "fd00::/16",
+            "ten",
+        ] {
+            let err = AgentRange::parse(bad).unwrap_err().to_string();
+            assert!(err.contains(SUBNET_ENV), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_range_the_host_routes_elsewhere_is_refused() {
+        // eth0 10.189.16.0/20, a default route, docker0 172.17.0.0/16, an
+        // agent veth and qontain0 in the range.
+        let routes = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+            eth0\t00000000\t0110BD0A\t0003\t0\t0\t0\t00000000\t0\t0\t0\n\
+            eth0\t0010BD0A\t00000000\t0001\t0\t0\t0\t00F0FFFF\t0\t0\t0\n\
+            docker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n\
+            qvh-0a1b2c3d4e5\t0001C80A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n\
+            qontain0\t0100C80A\t00000000\t0005\t0\t0\t0\tFFFFFFFF\t0\t0\t0\n";
+        AgentRange::default().ensure_unrouted(routes).unwrap();
+        let docker = AgentRange::parse("172.17.0.0/16").unwrap();
+        let err = docker.ensure_unrouted(routes).unwrap_err().to_string();
+        assert!(err.contains("172.17.0.0/16 on docker0"), "{err}");
+        assert!(err.contains(SUBNET_ENV), "{err}");
+        // A route inside the range, and one containing it.
+        let inside = AgentRange::parse("10.189.0.0/16").unwrap();
+        assert!(inside.ensure_unrouted(routes).is_err());
+        let vpn = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n\
+                   tun0\t0000000A\t00000000\t0001\t0\t0\t0\t000000FF\n";
+        let err = AgentRange::default().ensure_unrouted(vpn).unwrap_err();
+        assert!(err.to_string().contains("10.0.0.0/8 on tun0"), "{err}");
+    }
+
+    #[test]
+    fn rules_follow_the_configured_range() {
+        let range = AgentRange::parse("172.31.0.0/16").unwrap();
+        let rules = joined(
+            &RuleSet::for_agent(&AgentFirewall {
+                veth: "qvh-0123456789a",
+                subnet: range.agent(4),
+                broker_port: Some(4000),
+                direct: &[],
+            })
+            .items
+            .iter()
+            .map(|item| {
+                let mut cmd = vec![item.family().tool().to_string()];
+                cmd.extend(item.install_args());
+                cmd
+            })
+            .collect::<Vec<_>>(),
+        );
+        for needle in [
+            "-s 172.31.4.2/32 -d 172.31.0.1/32 -p tcp --dport 4000 -j ACCEPT",
+            "-A QONTAIN-FWD-0123456789a -d 172.31.0.0/16 -j REJECT",
+            "-s 172.31.4.0/24 -d 169.254.169.253/32 -p tcp -j DNAT --to-destination 172.31.0.1:4000",
+        ] {
+            assert!(
+                rules.iter().any(|r| r.contains(needle)),
+                "{needle}: {rules:#?}"
+            );
+        }
+        assert!(!rules.iter().any(|r| r.contains("10.200.")), "{rules:#?}");
     }
 
     #[test]
