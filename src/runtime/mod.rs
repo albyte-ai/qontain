@@ -52,6 +52,10 @@ pub struct StartConfig {
     /// The run's egress broker. When set, the agent's traffic is routed
     /// through it and standard LLM SDK base-URL variables point at it.
     pub broker: Option<BrokerHandle>,
+    /// A usage file whose record of this agent is cleared once its name is
+    /// claimed, so a new run starts its budget from zero and a refused
+    /// duplicate never touches the live agent's usage.
+    pub reset_usage: Option<std::path::PathBuf>,
 }
 
 /// The egress broker an agent is started against, and the port it serves

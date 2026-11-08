@@ -169,6 +169,10 @@ first commit.
 
 ### Fixed
 
+- Budgets: a second `run` or `compose up` of a live agent's name is refused
+  without resetting that agent's recorded usage; usage is reset only once
+  the new run holds the name. Before, the refused start zeroed it and the
+  live broker's next write refilled the budget.
 - Budgets: `on_exceed` is honoured by the broker, `pause` resumes, bursts
   cannot overshoot a budget, and leaked reservations are swept after 10
   minutes.

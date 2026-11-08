@@ -17,9 +17,12 @@ const STOP_GRACE_SECS: u64 = 3;
 
 pub struct Orchestrator {
     runtime: Arc<dyn Runtime>,
-    /// No broker, no readiness gating, no budget reset: for the mock
-    /// runtime and for tests that drive a fake one.
+    /// No broker, no readiness gating: for the mock runtime and for tests
+    /// that drive a fake one.
     offline: bool,
+    /// The usage file a live run resets each agent's record in, once the
+    /// agent's name is claimed. `None`: no reset.
+    usage: Option<std::path::PathBuf>,
 }
 
 /// What a launched run holds until it is torn down.
@@ -52,9 +55,11 @@ struct Progress {
 
 impl Orchestrator {
     pub async fn new() -> Result<Self> {
+        let offline = crate::mode::mock_runtime();
         Ok(Self {
             runtime: Arc::new(ContainerRuntime::new().await?),
-            offline: crate::mode::mock_runtime(),
+            offline,
+            usage: (!offline).then(UsageStore::default_path).transpose()?,
         })
     }
 
@@ -63,7 +68,14 @@ impl Orchestrator {
         Self {
             runtime,
             offline: true,
+            usage: None,
         }
+    }
+
+    /// Reset each started agent's usage in `path`, as a live run does.
+    pub fn resetting_usage_in(mut self, path: std::path::PathBuf) -> Self {
+        self.usage = Some(path);
+        self
     }
 
     pub async fn up(&self, compose: &ComposeSpec, detach: bool) -> Result<()> {
@@ -241,9 +253,7 @@ impl Orchestrator {
 
         // Budgets are per run: a live run starts every agent from zero.
         // Replay spends nothing, so it leaves recorded usage alone.
-        if !self.offline && replay.is_none() {
-            Self::reset_run_budgets(&UsageStore::new()?, &order)?;
-        }
+        let reset_usage = self.usage.clone().filter(|_| replay.is_none());
         let session = if self.offline {
             None
         } else {
@@ -266,6 +276,7 @@ impl Orchestrator {
                     .collect(),
                 network: None,
                 broker: session.as_ref().map(BrokerSession::handle),
+                reset_usage: reset_usage.clone(),
             };
 
             // Built before the start, so an unreadable credential fails it.
@@ -343,15 +354,6 @@ impl Orchestrator {
             BUDGET_CHECK_INTERVAL,
         );
         budget_monitor::spawn(monitor, agents);
-        Ok(())
-    }
-
-    /// Clear the recorded usage of each agent so a new run starts its
-    /// budgets from zero.
-    pub fn reset_run_budgets(usage: &UsageStore, agents: &[String]) -> Result<()> {
-        for agent in agents {
-            usage.reset(agent)?;
-        }
         Ok(())
     }
 

@@ -298,7 +298,12 @@ pub struct UsageStore {
 
 impl UsageStore {
     pub fn new() -> Result<Self> {
-        Self::with_path(super::paths::qontain_dir()?.join("usage.json"))
+        Self::with_path(Self::default_path()?)
+    }
+
+    /// `~/.qontain/usage.json`.
+    pub fn default_path() -> Result<PathBuf> {
+        Ok(super::paths::qontain_dir()?.join("usage.json"))
     }
 
     pub fn with_path(path: PathBuf) -> Result<Self> {

@@ -84,6 +84,9 @@ impl Runtime for ContainerRuntime {
         let reservation = self
             .claim_name(&name, &instance_id, attribution.map(|a| a.ip().to_string()))
             .await?;
+        if let Some(usage) = &config.reset_usage {
+            crate::state::usage::UsageStore::with_path(usage.clone())?.reset(name.as_str())?;
+        }
         let template = AgentState {
             name: name.to_string(),
             image: spec.runtime.base.clone(),
@@ -826,6 +829,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refused_duplicate_start_leaves_the_live_agents_usage_alone() {
+        let (runtime, dir) = runtime();
+        runtime
+            .state
+            .register_agent(record("held", "worker", std::process::id()))
+            .unwrap();
+        let usage_file = dir.path().join("usage.json");
+        let usage = crate::state::usage::UsageStore::with_path(usage_file.clone()).unwrap();
+        usage.record("worker", 100, 50, 0.25, 0, 0).unwrap();
+        usage.flush().unwrap();
+        let spec = AgentSpec::parse(
+            "name: worker\nversion: \"1\"\nruntime:\n  base: alpine\n  isolation: container\n\
+             model: none\nentrypoint: a\n",
+        )
+        .unwrap();
+        let config = StartConfig {
+            name: "worker".into(),
+            ports: vec![],
+            env: vec![],
+            network: None,
+            broker: None,
+            reset_usage: Some(usage_file.clone()),
+        };
+        let err = runtime.start_agent(&spec, &config).await.unwrap_err();
+        assert!(err.to_string().contains("already running"), "{err}");
+        let fresh = crate::state::usage::UsageStore::with_path(usage_file).unwrap();
+        assert_eq!(fresh.get("worker").unwrap().total_tokens(), 150);
+        assert_eq!(usage.get("worker").unwrap().cost_usd, 0.25);
+    }
+
+    #[tokio::test]
     async fn a_dead_agents_name_can_be_reused() {
         let (runtime, _dir) = runtime();
         runtime
@@ -904,6 +938,7 @@ mod tests {
                 env: vec![],
                 network: None,
                 broker: None,
+                reset_usage: None,
             };
             let err = runtime.start_agent(&spec, &config).await.unwrap_err();
             assert!(
