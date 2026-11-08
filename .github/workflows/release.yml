@@ -1,0 +1,146 @@
+name: Release
+
+# Builds the Linux release binaries for a `v*` tag and publishes them as a
+# GitHub release.
+#
+# What is built, and what is not:
+# - `qontain` for x86_64 and aarch64 Linux (glibc 2.17+), with the default
+#   features (native namespace sandbox), and a `docker` variant that adds the
+#   Docker backend.
+# - `qontain-guest` for x86_64 and aarch64 (static musl), the helper a
+#   vsock-only microVM runs.
+# - No microVM (`--features krun`) build. It links libkrun dynamically, so it
+#   needs libkrun and libkrunfw on the host anyway; `./install.sh` builds
+#   pinned versions of both and qontain against them.
+#
+# All targets are cross-built on one x86_64 runner with cargo-zigbuild, which
+# links against an old glibc so the binaries run on older distributions.
+# The only action used is actions/checkout, pinned to a commit; zig and
+# cargo-zigbuild are pinned by version and wheel hash.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # Oldest glibc the gnu binaries are linked against.
+  GLIBC_FLOOR: "2.17"
+
+jobs:
+  release:
+    name: Build and publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Check the tag matches the crate version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "qontain") | .version')
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal \
+            --target x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+          rustup default stable
+
+      - name: Install zig and cargo-zigbuild
+        run: |
+          cat > "$RUNNER_TEMP/zig-requirements.txt" <<'EOF'
+          ziglang==0.17.1 --hash=sha256:ea6cc5d87b033cf0aedfbc8f9549a908cae6c50ac31f1698188fa48a74524b54
+          cargo-zigbuild==0.24.1 --hash=sha256:238a1ab54a95053a4eadc34775c81f795a8ad75f80bfed63f3f445f518102375
+          EOF
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install --quiet --require-hashes --only-binary :all: \
+            -r "$RUNNER_TEMP/zig-requirements.txt"
+          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
+
+      - name: Build
+        run: |
+          for arch in x86_64 aarch64; do
+            cargo zigbuild --release --locked --target "$arch-unknown-linux-gnu.$GLIBC_FLOOR" \
+              --target-dir target/default
+            cargo zigbuild --release --locked --features docker \
+              --target "$arch-unknown-linux-gnu.$GLIBC_FLOOR" --target-dir target/docker
+            cargo zigbuild --release --locked -p qontain-guest --target "$arch-unknown-linux-musl" \
+              --target-dir target/guest
+          done
+
+      - name: Package
+        run: |
+          mkdir dist
+          pack() { # archive-name binary-path
+            local stage="$RUNNER_TEMP/$1"
+            mkdir -p "$stage"
+            cp "$2" LICENSE README.md "$stage/"
+            tar -C "$RUNNER_TEMP" -czf "dist/$1.tar.gz" "$1"
+          }
+          for arch in x86_64 aarch64; do
+            gnu=$arch-unknown-linux-gnu
+            musl=$arch-unknown-linux-musl
+            pack "qontain-$VERSION-$gnu" "target/default/$gnu/release/qontain"
+            pack "qontain-docker-$VERSION-$gnu" "target/docker/$gnu/release/qontain"
+            pack "qontain-guest-$VERSION-$musl" "target/guest/$musl/release/qontain-guest"
+          done
+          (cd dist && sha256sum -- *.tar.gz > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Smoke-test the x86_64 binary
+        run: |
+          tar -xzf "dist/qontain-$VERSION-x86_64-unknown-linux-gnu.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/qontain-$VERSION-x86_64-unknown-linux-gnu/qontain" --version
+
+      - name: Write release notes
+        run: |
+          # The CHANGELOG section for this version, else a pointer to it.
+          awk -v v="$VERSION" '
+            /^## \[/ { if (on) exit; on = index($0, "[" v "]") > 0; next }
+            on { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          if [ ! -s "$RUNNER_TEMP/notes.md" ]; then
+            echo "See [CHANGELOG.md](CHANGELOG.md)." > "$RUNNER_TEMP/notes.md"
+          fi
+          cat >> "$RUNNER_TEMP/notes.md" <<'EOF'
+
+          ## Binaries
+
+          - `qontain-<version>-<arch>-unknown-linux-gnu.tar.gz`: the native
+            namespace sandbox (glibc 2.17+).
+          - `qontain-docker-...`: the same plus the Docker backend.
+          - `qontain-guest-...`: the helper vsock-only microVMs run.
+
+          These builds have no microVM support: `isolation: microvm` needs
+          libkrun, so build with `./install.sh` for that. Verify downloads
+          with `sha256sum -c SHA256SUMS --ignore-missing`.
+          EOF
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prerelease=()
+          case "$VERSION" in *-*) prerelease=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "qontain $VERSION" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            --verify-tag \
+            "${prerelease[@]}"
