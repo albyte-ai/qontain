@@ -32,6 +32,7 @@ pub enum EventKind {
     EgressDenied,
     ToolCall,
     ChannelMessage,
+    Tunnel,
 }
 
 impl From<EventKind> for events::EventKind {
@@ -41,6 +42,7 @@ impl From<EventKind> for events::EventKind {
             EventKind::EgressDenied => events::EventKind::EgressDenied,
             EventKind::ToolCall => events::EventKind::ToolCall,
             EventKind::ChannelMessage => events::EventKind::ChannelMessage,
+            EventKind::Tunnel => events::EventKind::Tunnel,
         }
     }
 }
@@ -137,6 +139,15 @@ fn summarize(kind: events::EventKind, detail: &serde_json::Value) -> String {
         ),
         events::EventKind::EgressDenied => format!("{} ({})", get("host"), get("reason")),
         events::EventKind::ToolCall => format!("{} -> {}", get("tool"), get("outcome")),
+        events::EventKind::Tunnel => format!(
+            "{}:{} ({}) up={} down={} {}",
+            get("host"),
+            get("port"),
+            get("resolved_ip"),
+            get("bytes_up"),
+            get("bytes_down"),
+            get("end"),
+        ),
         events::EventKind::ChannelMessage => match get("outcome").as_str() {
             "rejected_schema" => format!(
                 "{} -> {} REJECTED by schema: {}",
