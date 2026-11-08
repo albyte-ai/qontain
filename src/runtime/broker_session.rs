@@ -35,7 +35,10 @@ impl BrokerSession {
         }
         let replaying = replay.is_some();
         let mut broker = EgressBroker::new(UsageStore::new()?)
-            .with_control_token(std::env::var("QONTAIN_CONTROL_TOKEN").ok());
+            .with_control_token(std::env::var("QONTAIN_CONTROL_TOKEN").ok())
+            .with_prices(crate::network::provider::prices::Prices::load_default(
+                &compose.prices,
+            )?);
         if let Some(cache) = replay {
             broker = broker.with_replay(cache);
             println!("  REPLAY MODE: serving recorded responses, no live egress");
@@ -95,6 +98,7 @@ impl BrokerSession {
             agents: Default::default(),
             networks: Default::default(),
             wires: Vec::new(),
+            prices: Default::default(),
         };
         Self::start(&compose, None).await
     }

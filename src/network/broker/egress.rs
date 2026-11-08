@@ -167,7 +167,7 @@ pub(super) async fn handle_egress(
         None => None,
     };
 
-    let estimate = admission::estimate(&body, &endpoint);
+    let estimate = admission::estimate(&body, &endpoint, &state.prices);
     // Known-free endpoints (model listings, token counting) reserve nothing.
     let admit_budget = match endpoint {
         Endpoint::Safe { .. } => None,
@@ -417,7 +417,11 @@ impl Meter {
 
         // Charge before the agent sees the end of the body, so usage read
         // right after a response already includes it.
-        let charge = tap.charge(&self.estimate, self.status.is_success() || stream_failed);
+        let charge = tap.charge(
+            &self.estimate,
+            self.status.is_success() || stream_failed,
+            &self.state.prices,
+        );
         let usage = &charge.usage;
         let state = &self.state;
         if let Err(e) = state.usage.record(
@@ -483,6 +487,7 @@ impl Meter {
                 "cache_read_tokens": usage.cache_read_tokens,
                 "cost_usd": usage.cost_usd,
                 "metering": charge.metering.as_str(),
+                "price_source": charge.price_source.map(|s| s.as_str()),
                 "provider": self.provider,
                 "credential_injected": self.credential.is_some(),
                 "bytes_out": self.bytes_out,

@@ -133,6 +133,7 @@ struct BrokerState {
     max_body_bytes: usize,
     in_flight: Arc<inflight::InFlight>,
     rates: rate::RateLimits,
+    prices: Arc<crate::network::provider::prices::Prices>,
     /// Test-only host -> address overrides; see `with_test_resolution`.
     resolve_overrides: Vec<(String, SocketAddr)>,
 }
@@ -206,6 +207,7 @@ impl EgressBroker {
                 ),
                 in_flight: Arc::default(),
                 rates: rate::RateLimits::default(),
+                prices: Arc::default(),
                 resolve_overrides: Vec::new(),
             }),
         }
@@ -265,6 +267,12 @@ impl EgressBroker {
     /// Ceiling for request bodies and buffered tool/channel responses.
     pub fn with_max_body_bytes(mut self, bytes: usize) -> Self {
         self.configure().max_body_bytes = bytes.max(1);
+        self
+    }
+
+    /// Charge at these prices: overrides over the compiled-in table.
+    pub fn with_prices(mut self, prices: crate::network::provider::prices::Prices) -> Self {
+        self.configure().prices = Arc::new(prices);
         self
     }
 

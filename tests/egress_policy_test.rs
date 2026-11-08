@@ -301,3 +301,103 @@ async fn a_day_budget_survives_a_run_reset() {
     assert_eq!(status, 200, "a per-run budget starts over");
     assert_eq!(day_tokens, 0, "no period usage without a period budget");
 }
+
+/// The `(price_source, cost_usd)` of the metered egress event for one
+/// request answered with `response`, at `prices`.
+async fn priced(response: &'static str, prices: &str) -> (serde_json::Value, f64) {
+    let up = upstream_with(response).await;
+    let dir = tempfile::tempdir().unwrap();
+    let events = dir.path().join("run.jsonl");
+    let map: qontain::network::provider::prices::PriceMap = serde_yaml::from_str(prices).unwrap();
+    let broker = EgressBroker::new_insecure_for_tests(
+        UsageStore::with_path(dir.path().join("u.json")).unwrap(),
+    )
+    .with_prices(qontain::network::provider::prices::Prices::from_maps(&[&map]).unwrap());
+    broker
+        .attach_event_log(Arc::new(
+            EventLog::create_at("run", events.clone()).unwrap(),
+        ))
+        .await;
+    broker
+        .try_register(AgentPolicy {
+            agent_name: "a".into(),
+            source_ips: vec!["127.0.0.1".into()],
+            allowed_hosts: vec![format!("127.0.0.1:{}", up.port())],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let (addr, bound) = broker
+        .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    tokio::spawn(bound.serve());
+    let r = reqwest::Client::new()
+        .post(format!(
+            "http://{addr}/egress/127.0.0.1:{}/v1/messages",
+            up.port()
+        ))
+        .body(r#"{"model":"claude-haiku-4-5","max_tokens":10}"#)
+        .send()
+        .await
+        .unwrap();
+    r.bytes().await.unwrap();
+    let event = EventLog::read_at(&events)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == EventKind::Egress)
+        .unwrap();
+    (
+        event.detail["price_source"].clone(),
+        event.detail["cost_usd"].as_f64().unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn overrides_price_metered_responses_and_the_event_says_so() {
+    const USAGE: &str =
+        r#"{"model":"claude-haiku-4-5","usage":{"input_tokens":1000000,"output_tokens":1000000}}"#;
+    let (source, cost) = priced(USAGE, "{}").await;
+    assert_eq!(source, "builtin");
+    assert!((cost - 6.0).abs() < 1e-9, "{cost}");
+
+    let (source, cost) = priced(
+        USAGE,
+        "\"claude-haiku-*\": {input_per_mtok: 0.5, output_per_mtok: 1.5}",
+    )
+    .await;
+    assert_eq!(source, "override");
+    assert!((cost - 2.0).abs() < 1e-9, "{cost}");
+
+    let (source, _) = priced(
+        r#"{"model":"nobody-knows","usage":{"input_tokens":1,"output_tokens":1}}"#,
+        "{}",
+    )
+    .await;
+    assert_eq!(source, "fallback");
+
+    let (source, _) = priced("not metered", "{}").await;
+    assert_eq!(
+        source, "builtin",
+        "charged its estimate, priced at the body's model"
+    );
+}
+
+#[test]
+fn compose_and_broker_config_prices_are_validated() {
+    let compose = "agents:\n  a:\n    image: busybox:latest\nprices:\n  my-model: {input_per_mtok: 1, output_per_mtok: 2}\n";
+    let spec = qontain::spec::ComposeSpec::parse(compose).unwrap();
+    assert_eq!(spec.prices["my-model"].output_per_mtok, 2.0);
+    let bad = compose.replace("output_per_mtok: 2", "output_per_mtok: -2");
+    assert!(qontain::spec::ComposeSpec::parse(&bad).is_err());
+    let typo = compose.replace("output_per_mtok", "output");
+    assert!(qontain::spec::ComposeSpec::parse(&typo).is_err());
+    let config = BrokerConfig::parse(
+        "agents: []\nprices:\n  \"gpt-*\": {input_per_mtok: 1, output_per_mtok: 2, cache_read_per_mtok: 0.1}\n",
+    )
+    .unwrap();
+    assert_eq!(config.prices.len(), 1);
+    assert!(
+        BrokerConfig::parse("prices:\n  \"*\": {input_per_mtok: 1, output_per_mtok: 1}\n").is_err()
+    );
+}

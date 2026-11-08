@@ -120,6 +120,10 @@ first commit.
 - `budget.period: day|month`: `max_tokens` and `max_cost_usd` apply per UTC
   calendar day or month, across runs; that usage is kept in `usage.json`
   and not reset when a new run starts.
+- Price overrides in `~/.qontain/prices.yaml` and a compose file's or
+  broker config's `prices:` (model id or `prefix*` to per-million rates);
+  metered egress events record `price_source` (`builtin`, `override`,
+  `fallback`).
 
 ### Changed
 

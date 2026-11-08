@@ -125,7 +125,10 @@ pub async fn build_broker(
     let broker = EgressBroker::new(UsageStore::new()?)
         .with_auth_token(token)
         .with_control_token(std::env::var("QONTAIN_CONTROL_TOKEN").ok())
-        .with_metrics_auth(metrics_auth);
+        .with_metrics_auth(metrics_auth)
+        .with_prices(qontain::network::provider::prices::Prices::load_default(
+            &config.prices,
+        )?);
 
     let run_id = format!("broker-{}", &uuid::Uuid::new_v4().to_string()[..8]);
     let log = std::sync::Arc::new(qontain::state::events::EventLog::create(&run_id)?);
@@ -235,6 +238,7 @@ mod tests {
             agents: vec![agent("a"), agent("b")],
             wires: vec![],
             max_total_cost_usd: None,
+            prices: Default::default(),
         };
         let broker = EgressBroker::new_insecure_for_tests(usage_store(&dir));
         let err = apply_config(&shared_ip, &broker).await.unwrap_err();
@@ -250,6 +254,7 @@ mod tests {
             agents: vec![],
             wires: vec![wire(), wire()],
             max_total_cost_usd: None,
+            prices: Default::default(),
         };
         let broker = EgressBroker::new_insecure_for_tests(usage_store(&dir));
         let err = apply_config(&duplicate_wire, &broker).await.unwrap_err();
