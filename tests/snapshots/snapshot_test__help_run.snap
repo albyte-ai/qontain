@@ -1,0 +1,21 @@
+---
+source: tests/snapshot_test.rs
+expression: "qontain(home.path(), &args)"
+---
+Run an agent in its sandbox (microVM, namespace sandbox or docker)
+
+Usage: qontain run [OPTIONS] [IMAGE]
+
+Arguments:
+  [IMAGE]  Agent image to run (name:tag); not needed with --file
+
+Options:
+  -n, --name <NAME>                    Name for this agent instance: lowercase letters, digits, '-' and '_'
+  -p, --port <PORT>                    Port mappings host:container, published on 127.0.0.1 (default: the spec's `ports`)
+  -e, --env <ENV>                      Environment variables KEY=VALUE
+  -v, --volume <VOLUME>                Host mounts host:container[:ro|rw] (host paths must exist)
+      --budget-tokens <BUDGET_TOKENS>  Token budget limit
+      --budget-cost <BUDGET_COST>      Cost budget limit (USD)
+  -d, --detach                         Run in detached mode
+  -f, --file <FILE>                    Run from a Qontainfile instead of an image
+  -h, --help                           Print help

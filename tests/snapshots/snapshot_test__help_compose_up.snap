@@ -1,0 +1,12 @@
+---
+source: tests/snapshot_test.rs
+expression: "qontain(home.path(), &args)"
+---
+Start all agents defined in the compose file
+
+Usage: qontain compose up [OPTIONS]
+
+Options:
+  -f, --file <FILE>  Path to compose file [default: qontain-compose.yaml]
+  -d, --detach       Run in detached mode
+  -h, --help         Print help

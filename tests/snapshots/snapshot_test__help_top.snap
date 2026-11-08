@@ -1,0 +1,13 @@
+---
+source: tests/snapshot_test.rs
+expression: "qontain(home.path(), &args)"
+---
+Live per-agent usage: tokens, cost, requests, tool calls, budget left
+
+Usage: qontain top [OPTIONS]
+
+Options:
+  -f, --file <FILE>    Compose file whose budgets are shown next to usage (default: ./qontain-compose.yaml when it exists, else every registered agent)
+  -w, --watch <WATCH>  Refresh continuously every N seconds (0 = print once and exit) [default: 0]
+      --json           Output as JSON
+  -h, --help           Print help

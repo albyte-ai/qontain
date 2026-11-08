@@ -1,0 +1,17 @@
+---
+source: tests/snapshot_test.rs
+expression: "qontain(home.path(), &args)"
+---
+Show the flight recorder for a run (egress, tool calls, channel messages)
+
+Usage: qontain events [OPTIONS] [RUN_ID]
+
+Arguments:
+  [RUN_ID]  Run ID to show events for (defaults to the most recent run)
+
+Options:
+  -l, --list           List available runs instead of showing events
+  -a, --agent <AGENT>  Filter by agent name
+  -k, --kind <KIND>    Filter by event kind [possible values: egress, egress_denied, tool_call, channel_message]
+      --json           Output JSON: one event per line, or an array of runs with --list
+  -h, --help           Print help

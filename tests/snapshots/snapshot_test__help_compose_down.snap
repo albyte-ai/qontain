@@ -1,0 +1,11 @@
+---
+source: tests/snapshot_test.rs
+expression: "qontain(home.path(), &args)"
+---
+Stop all agents
+
+Usage: qontain compose down [OPTIONS]
+
+Options:
+  -f, --file <FILE>  [default: qontain-compose.yaml]
+  -h, --help         Print help
