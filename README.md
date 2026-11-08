@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="docs/assets/logo.svg" alt="qontain" width="260">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
+    <img src="docs/assets/logo-light.svg" alt="qontain" width="300">
+  </picture>
 </p>
 
 <p align="center"><b>A runtime that runs AI agents like untrusted code.</b></p>
