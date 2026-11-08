@@ -1,21 +1,35 @@
-//! A vsock-only microVM run as a plain child process: the only microVM path
-//! on macOS, and opt-in on Linux (QONTAIN_MICROVM_NETWORK=vsock). The guest
-//! has no network device; `qontain-guest` relays the broker and published
-//! ports over vsock.
+//! A vsock-only microVM: the only microVM path on macOS, and opt-in on
+//! Linux (QONTAIN_MICROVM_NETWORK=vsock). The guest has no network device;
+//! `qontain-guest` relays the broker and published ports over vsock.
+//!
+//! On Linux the VMM runs in qontain-native's sandbox, confined like the TSI
+//! VMM and more: its own user namespace and unprivileged host uid, no
+//! network at all (an empty network namespace), a cgroup, a minimal root
+//! holding only the agent's root, its sockets, its volumes (read-only ones
+//! bound read-only, so a guest that gains root still cannot write them),
+//! the shared libraries and /dev/kvm, Landlock where the kernel has it,
+//! and the VMM's own seccomp filter. On macOS it is a plain child process,
+//! optionally under a sandbox profile (QONTAIN_MACOS_SANDBOX=1).
 
-use super::vsock_plan::{self, Volume};
+use super::vsock_plan::{self, Volume, VsockPlan};
 use crate::runtime::microvm;
 use crate::runtime::paths::RuntimePaths;
 use crate::runtime::port_forward::{PortForwarder, Target};
 use crate::runtime::rootfs::AgentRoot;
-use crate::runtime::sandbox_registry::{BlockingDrop, ChildProcess, Sandbox, release};
+use crate::runtime::sandbox_registry::{BlockingDrop, Sandbox, release};
 use crate::runtime::{AbortOnDrop, StartConfig, agent_env};
 use crate::spec::AgentSpec;
-use crate::spec::agent::PortMapping;
+use crate::spec::agent::{PortMapping, VolumeMount};
 use crate::state::AgentState;
 use anyhow::{Context, Result};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+
+/// How the VMM sees the host's files on this platform.
+#[cfg(krun_sandbox)]
+const VIEW: vsock_plan::VmmView = vsock_plan::VmmView::Minimal;
+#[cfg(not(krun_sandbox))]
+const VIEW: vsock_plan::VmmView = vsock_plan::VmmView::Host;
 
 pub(crate) async fn start(
     spec: &AgentSpec,
@@ -28,6 +42,12 @@ pub(crate) async fn start(
     anyhow::ensure!(
         microvm::microvm_supported(),
         "isolation: microvm needs a hypervisor (/dev/kvm on Linux)"
+    );
+    #[cfg(krun_sandbox)]
+    anyhow::ensure!(
+        nix::unistd::geteuid().is_root(),
+        "vsock microVMs on Linux run their VMM in the native sandbox, which needs root \
+         (namespaces, cgroups and a dedicated uid): run qontain with sudo"
     );
     let (memory_mb, vcpus) = match crate::runtime::isolation::IsolationBackend::from_spec(spec)? {
         crate::runtime::isolation::IsolationBackend::MicroVM(vm) => (vm.memory_mb, vm.vcpus),
@@ -50,9 +70,9 @@ pub(crate) async fn start(
 
     // What the sandbox releases after the VMM is gone, in this order.
     let mut held: BlockingDrop<Vec<Box<dyn Send>>> = BlockingDrop::new(Vec::new());
+    let sockets = SocketDir::create(&vsock_plan::sockets_dir(&run_dir))?;
     if let Some(broker) = &config.broker {
         let socket = vsock_plan::broker_socket(&run_dir);
-        let _ = std::fs::remove_file(&socket);
         let listener = broker.broker.bind_unix(&socket, attribution).await?;
         held.get_mut()
             .push(Box::new(AbortOnDrop(tokio::spawn(async move {
@@ -63,28 +83,28 @@ pub(crate) async fn start(
         held.get_mut().push(Box::new(SocketFile(socket)));
     }
 
-    let volumes: Vec<Volume> = spec
+    let mounts: Vec<VolumeMount> = spec
         .volumes
         .iter()
-        .map(|v| {
-            let mount = crate::spec::agent::VolumeMount::parse(v)?;
-            Ok(Volume {
-                host: mount.host,
-                guest: mount.container,
-                read_only: mount.read_only,
-            })
-        })
+        .map(|v| VolumeMount::parse(v))
         .collect::<Result<_>>()?;
+    let volumes: Vec<Volume> = mounts
+        .iter()
+        .map(|mount| Volume {
+            host: mount.host.clone(),
+            guest: mount.container.clone(),
+            read_only: mount.read_only,
+        })
+        .collect();
     let plan = vsock_plan::plan(
         &run_dir,
+        root.get().path(),
         config.broker.is_some(),
         &volumes,
         ports,
         &spec.entrypoint,
+        VIEW,
     );
-    for (_, socket) in &plan.forwards {
-        let _ = std::fs::remove_file(socket);
-    }
     let env = agent_env::with_image_env(
         image_env,
         agent_env::agent_env(
@@ -96,10 +116,10 @@ pub(crate) async fn start(
     let launch = microvm::VmLaunch {
         vcpus: vcpus.min(u32::from(u8::MAX)) as u8,
         memory_mb,
-        root_path: root.get().path().to_string_lossy().into_owned(),
+        root_path: plan.root.clone(),
         workdir: spec.workdir.clone().unwrap_or_else(|| "/".to_string()),
         exec_path: microvm::GUEST_HELPER_PATH.to_string(),
-        args: plan.helper_args,
+        args: plan.helper_args.clone(),
         env,
         ports: vec![],
         volumes: vec![],
@@ -113,32 +133,35 @@ pub(crate) async fn start(
                 })
                 .collect(),
         ),
-        writable: plan.writable,
-        shares: plan.shares,
+        writable: plan.writable.clone(),
+        shares: plan.shares.clone(),
         sandbox: microvm::sandbox_requested(),
     };
 
-    let limits = VmmLimits::create(&config.name, memory_mb, vcpus);
-    let mut command = launch.command()?;
-    confine_vmm(&mut command, limits.as_ref())?;
-    // Spawned from the spawner thread: PR_SET_PDEATHSIG fires when the
-    // forking thread exits, so it must be one that lives as long as we do.
-    let child = crate::runtime::spawner::on_spawner(move || command.spawn())
-        .await?
-        .context("cannot start the microVM")?;
-    let pid = child.id();
-    let mut sandbox = Sandbox::new(ChildProcess::new(child));
+    let vmm = Vmm {
+        name: &config.name,
+        root: root.get().path(),
+        sockets: sockets.path(),
+        broker_socket: config
+            .broker
+            .as_ref()
+            .map(|_| vsock_plan::broker_socket(&run_dir)),
+        memory_mb,
+        vcpus,
+        mounts: &mounts,
+        plan: &plan,
+    };
+    let (mut sandbox, cgroup) = vmm.spawn(launch).await?;
+    let pid = sandbox.process.pid();
     let forwards: Vec<(u16, Target)> = plan
         .forwards
         .into_iter()
         .map(|(host, socket)| (host, Target::Unix(socket)))
         .collect();
     let published = PortForwarder::start_targets(&forwards).await;
+    held.get_mut().push(Box::new(sockets));
     sandbox.resources = held.into_inner();
-    if let Some(limits) = limits {
-        state.cgroup_path = Some(limits.path().to_string_lossy().into_owned());
-        sandbox.hold(limits);
-    }
+    state.cgroup_path = cgroup;
     sandbox.hold(root.into_inner());
     match published {
         Ok(published) => sandbox.resources.insert(0, Box::new(published)),
@@ -155,6 +178,111 @@ pub(crate) async fn start(
     state.container_ip = Some(attribution.ip().to_string());
     tracing::info!(agent = %config.name, pid, "Agent started in a vsock-only microVM");
     Ok((state, sandbox))
+}
+
+/// Everything the VMM is started from. macOS only needs the launch itself.
+#[cfg_attr(not(krun_sandbox), allow(dead_code))]
+struct Vmm<'a> {
+    name: &'a str,
+    root: &'a Path,
+    sockets: &'a Path,
+    broker_socket: Option<PathBuf>,
+    memory_mb: u32,
+    vcpus: u32,
+    mounts: &'a [VolumeMount],
+    plan: &'a VsockPlan,
+}
+
+/// The VMM's cgroup allows this many tasks: its vCPU, virtio and vsock
+/// threads.
+#[cfg(krun_sandbox)]
+const VMM_PIDS_MAX: u64 = 1024;
+
+impl Vmm<'_> {
+    /// Start the VMM in qontain-native's sandbox with no network and a
+    /// minimal root. Returns the sandbox and its cgroup.
+    #[cfg(krun_sandbox)]
+    async fn spawn(&self, launch: microvm::VmLaunch) -> Result<(Sandbox, Option<String>)> {
+        use qontain_native::{
+            NativeContainer, NativeContainerConfig, RootfsMode, SandboxNetwork, SandboxOptions,
+            ViewBind, VmmView,
+        };
+        let config = NativeContainerConfig {
+            name: self.name.to_string(),
+            root_path: self.root.to_string_lossy().into_owned(),
+            entrypoint: String::new(),
+            args: vec![],
+            env: vec![],
+            workdir: "/".to_string(),
+            memory_bytes: (u64::from(self.memory_mb) + u64::from(super::VMM_MEMORY_OVERHEAD_MB))
+                * 1024
+                * 1024,
+            cpu_millicores: self.vcpus.saturating_mul(1000),
+            pids_max: VMM_PIDS_MAX,
+            ports: vec![],
+            volumes: vec![],
+            allowed_outbound: vec![],
+            broker_port: None,
+            vmm: Some(launch.into_vmm()?),
+        };
+        // The VMM creates the published ports' sockets and connects to the
+        // broker's, as its own uid.
+        let owned: Vec<PathBuf> = std::iter::once(self.sockets.to_path_buf())
+            .chain(self.broker_socket.clone())
+            .collect();
+        let options = SandboxOptions {
+            network: SandboxNetwork::None,
+            // The agent's root is its own overlay (or copy), never the cache.
+            rootfs: RootfsMode::Private,
+            vmm_view: VmmView::Minimal {
+                root_at: PathBuf::from(vsock_plan::VIEW_ROOT),
+                binds: self
+                    .plan
+                    .binds
+                    .iter()
+                    .map(|b| ViewBind {
+                        host: b.host.clone(),
+                        at: b.at.clone(),
+                        read_only: b.read_only,
+                    })
+                    .collect(),
+            },
+            vmm_owned: owned,
+            ..SandboxOptions::default()
+        };
+        // Forks and waits on pipes, and the sandbox's PR_SET_PDEATHSIG is
+        // tied to the forking thread: the spawner thread lives as we do.
+        let container = crate::runtime::spawner::on_spawner(move || {
+            NativeContainer::start_with(&config, &options)
+        })
+        .await?
+        .context("cannot start the microVM")?;
+        let uid = container.workload_host_uid();
+        let gid = container
+            .id_map()
+            .host_id(qontain_native::namespace::DEFAULT_WORKLOAD_ID);
+        let cgroup = container.cgroup.path().to_string_lossy().into_owned();
+        let sandbox = Sandbox::new(container);
+        if let Err(e) = super::native::check_writable_volumes(self.mounts, uid, gid) {
+            release(sandbox).await;
+            return Err(e);
+        }
+        Ok((sandbox, Some(cgroup)))
+    }
+
+    /// macOS: the VMM as a plain child process in its own process group
+    /// (a terminal's Ctrl+C is ours to handle, not the VMM's).
+    #[cfg(not(krun_sandbox))]
+    async fn spawn(&self, launch: microvm::VmLaunch) -> Result<(Sandbox, Option<String>)> {
+        use crate::runtime::sandbox_registry::ChildProcess;
+        use std::os::unix::process::CommandExt;
+        let mut command = launch.command()?;
+        command.process_group(0);
+        let child = crate::runtime::spawner::on_spawner(move || command.spawn())
+            .await?
+            .context("cannot start the microVM")?;
+        Ok((Sandbox::new(ChildProcess::new(child)), None))
+    }
 }
 
 /// Write the guest helper into the agent's own root, never the cache,
@@ -178,99 +306,53 @@ impl Drop for SocketFile {
     }
 }
 
-/// The VMM's cgroup on Linux, with the agent's limits plus headroom for the
-/// VMM itself. Needs root; without it the VMM runs unconfined, with a
-/// warning.
-#[cfg(krun_sandbox)]
-struct VmmLimits(qontain_native::cgroup::Cgroup);
+/// The agent's sockets directory, created empty and private (0700) and
+/// removed with the agent. On Linux it is handed to the VMM's uid.
+struct SocketDir(PathBuf);
 
-#[cfg(krun_sandbox)]
-impl VmmLimits {
-    fn create(agent: &str, memory_mb: u32, vcpus: u32) -> Option<Self> {
-        if !nix::unistd::geteuid().is_root() {
-            eprintln!(
-                "warning: not running as root, so microVM agent {agent} runs without cgroup \
-                 limits; run qontain with sudo to apply them"
-            );
-            return None;
+impl SocketDir {
+    fn create(path: &Path) -> Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        // Left by an agent that died: nothing in it is ours to keep.
+        if std::fs::symlink_metadata(path).is_ok() {
+            std::fs::remove_dir_all(path)
+                .with_context(|| format!("cannot remove stale {}", path.display()))?;
         }
-        let limits = qontain_native::cgroup::CgroupLimits {
-            memory_bytes: (u64::from(memory_mb) + u64::from(super::VMM_MEMORY_OVERHEAD_MB))
-                * 1024
-                * 1024,
-            cpu_quota_us: u64::from(vcpus) * 100_000,
-            cpu_period_us: 100_000,
-            pids_max: 1024,
-            io_max_read_bps: None,
-            io_max_write_bps: None,
-            io_devices: Vec::new(),
-        };
-        match qontain_native::cgroup::Cgroup::create(&format!("vm-{agent}"), &limits) {
-            Ok(cgroup) => Some(Self(cgroup)),
-            Err(e) => {
-                eprintln!("warning: microVM agent {agent} runs without cgroup limits: {e}");
-                None
-            }
-        }
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(path)
+            .with_context(|| format!("cannot create {}", path.display()))?;
+        Ok(Self(path.to_path_buf()))
     }
 
     fn path(&self) -> &Path {
-        self.0.path()
+        &self.0
     }
 }
 
-#[cfg(not(krun_sandbox))]
-struct VmmLimits(std::convert::Infallible);
-
-#[cfg(not(krun_sandbox))]
-impl VmmLimits {
-    fn create(_agent: &str, _memory_mb: u32, _vcpus: u32) -> Option<Self> {
-        None
-    }
-
-    fn path(&self) -> &Path {
-        match self.0 {}
+impl Drop for SocketDir {
+    fn drop(&mut self) {
+        // Does not follow symlinks the VMM may have left in it.
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
-/// Put the VMM in its own process group (a terminal's Ctrl+C is ours to
-/// handle, not the VMM's), make it die with us, and on Linux move it into
-/// its cgroup before it runs anything.
-fn confine_vmm(command: &mut std::process::Command, limits: Option<&VmmLimits>) -> Result<()> {
-    use std::os::unix::process::CommandExt;
-    command.process_group(0);
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        let procs = limits
-            .map(|l| std::ffi::CString::new(l.path().join("cgroup.procs").as_os_str().as_bytes()))
-            .transpose()?;
-        // Only async-signal-safe calls between fork and exec.
-        unsafe {
-            command.pre_exec(move || {
-                use nix::libc;
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::getppid() == 1 {
-                    return Err(std::io::Error::other("parent exited"));
-                }
-                if let Some(procs) = &procs {
-                    let fd = libc::open(procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-                    if fd < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    let written = libc::write(fd, b"0".as_ptr().cast(), 1);
-                    libc::close(fd);
-                    if written != 1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                }
-                Ok(())
-            });
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sockets_dir_starts_empty_and_private_and_goes_with_the_agent() {
+        use std::os::unix::fs::PermissionsExt;
+        let run = tempfile::tempdir().unwrap();
+        let path = vsock_plan::sockets_dir(run.path());
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("port-1.sock"), "stale").unwrap();
+        let dir = SocketDir::create(&path).unwrap();
+        assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        drop(dir);
+        assert!(!path.exists());
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = limits;
-    Ok(())
 }

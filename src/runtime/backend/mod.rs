@@ -24,7 +24,8 @@ pub const ALLOW_DOWNGRADE_ENV: &str = "QONTAIN_ALLOW_ISOLATION_DOWNGRADE";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Backend {
     Docker,
-    /// A vsock-only microVM run as a plain child process.
+    /// A vsock-only microVM: on Linux its VMM is in a network-less native
+    /// sandbox, on macOS a plain child process.
     VsockVm,
     /// The native namespace sandbox; `vm` boots a TSI microVM inside it.
     Native {

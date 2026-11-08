@@ -31,14 +31,15 @@ impl SandboxProcess for qontain_native::NativeContainer {
     }
 }
 
-/// A plain child process (the vsock-only VMM), killed and reaped on drop.
-#[cfg(any(krun_any, test))]
+/// A plain child process (the macOS vsock-only VMM), killed and reaped on
+/// drop.
+#[cfg(any(krun_macos, test))]
 pub(crate) struct ChildProcess {
     child: std::process::Child,
     status: Option<i32>,
 }
 
-#[cfg(any(krun_any, test))]
+#[cfg(any(krun_macos, test))]
 impl ChildProcess {
     pub(crate) fn new(child: std::process::Child) -> Self {
         Self {
@@ -48,7 +49,7 @@ impl ChildProcess {
     }
 }
 
-#[cfg(any(krun_any, test))]
+#[cfg(any(krun_macos, test))]
 impl SandboxProcess for ChildProcess {
     fn pid(&self) -> u32 {
         self.child.id()
@@ -71,7 +72,7 @@ impl SandboxProcess for ChildProcess {
     }
 }
 
-#[cfg(any(krun_any, test))]
+#[cfg(any(krun_macos, test))]
 impl Drop for ChildProcess {
     fn drop(&mut self) {
         if self.status.is_none() {

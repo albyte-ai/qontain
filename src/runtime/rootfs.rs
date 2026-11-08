@@ -3,9 +3,11 @@
 //! later agent started from the same image.
 //!
 //! - Linux: an overlayfs on the host, lower = the cached image, upper and
-//!   work directories in the agent's run directory. Mounting needs
-//!   privilege; without it the image is copied (reflinked where the
-//!   filesystem supports it).
+//!   work directories in the agent's run directory, nosuid and nodev, so
+//!   the image's setuid programs never run with privilege on the host.
+//!   Mounting needs privilege; without it the image is copied (reflinked
+//!   where the filesystem supports it). The confined vsock VMM is given
+//!   this root as its guest's, and sees it nosuid and nodev as well.
 //! - macOS: an APFS clone (`cp -c`), which shares blocks until written.
 //!
 //! Only the vsock microVM backend builds a whole root this way; the native
@@ -137,7 +139,7 @@ fn mount_overlay(image: &Path, layout: &RootLayout) -> Result<()> {
             source.as_ptr(),
             target.as_ptr(),
             source.as_ptr(),
-            nix::libc::MS_NODEV,
+            nix::libc::MS_NODEV | nix::libc::MS_NOSUID,
             options.as_ptr().cast(),
         )
     };
