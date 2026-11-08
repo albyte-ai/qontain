@@ -32,6 +32,7 @@ fn policy(up: &SocketAddr) -> AgentPolicy {
         allowed_hosts: vec![format!("127.0.0.1:{}", up.port())],
         budget: None,
         tools_allowed: vec![],
+        ..Default::default()
     }
 }
 

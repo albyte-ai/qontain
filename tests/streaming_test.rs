@@ -49,6 +49,7 @@ async fn streaming_response_arrives_incrementally() {
             allowed_hosts: vec![format!("127.0.0.1:{}", up.port())],
             budget: None,
             tools_allowed: vec![],
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -130,6 +131,7 @@ async fn streamed_sse_usage_is_metered_from_tail() {
             allowed_hosts: vec![format!("127.0.0.1:{}", up.port())],
             budget: None,
             tools_allowed: vec![],
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -219,6 +221,7 @@ async fn meter(up: SocketAddr, request_body: &'static str) -> Metered {
             allowed_hosts: vec![format!("127.0.0.1:{}", up.port())],
             budget: None,
             tools_allowed: vec![],
+            ..Default::default()
         })
         .await
         .unwrap();

@@ -2,6 +2,7 @@
 //! against the agent's budget before sending, and apply `on_exceed`.
 
 use crate::network::provider;
+use crate::network::provider::endpoints::Endpoint;
 use crate::spec::{Budget, BudgetAction};
 use crate::state::usage::{ReservationId, UsageStore};
 use serde_json::Value;
@@ -20,10 +21,13 @@ pub(super) struct Estimate {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cost: f64,
-    /// The body names a model: this is a generation request a provider
-    /// bills for, so a response that cannot be metered is charged this
-    /// estimate rather than nothing.
+    /// A request a provider bills for: a metered endpoint of a known
+    /// provider, or elsewhere a body naming a model. A response that
+    /// cannot be metered is charged this estimate rather than nothing.
     pub generation: bool,
+    /// The model the request names (in its URL or body), used to price a
+    /// response that does not name one.
+    pub model: Option<String>,
 }
 
 impl Estimate {
@@ -32,21 +36,40 @@ impl Estimate {
     }
 }
 
+/// Where requests put their output limit: Anthropic and OpenAI at the top
+/// level, Bedrock Converse in `inferenceConfig`, Gemini in
+/// `generationConfig`.
+const OUTPUT_LIMITS: &[&str] = &[
+    "/max_tokens",
+    "/max_completion_tokens",
+    "/max_output_tokens",
+    "/inferenceConfig/maxTokens",
+    "/generationConfig/maxOutputTokens",
+];
+
 /// Input tokens from the body size, output tokens from the request's limit
-/// (`max_tokens`, `max_completion_tokens` or `max_output_tokens`), priced at
-/// the requested model's rate (or the highest known rate).
-pub(super) fn estimate(body: &[u8]) -> Estimate {
+/// (see [`OUTPUT_LIMITS`]), priced at the requested model's rate (or the
+/// highest known rate). The model comes from the URL for providers that put
+/// it there, else from the body. Whether the request is billed comes from
+/// `endpoint`: a metered endpoint always is, a known-free one never is, and
+/// elsewhere a body naming a model is.
+pub(super) fn estimate(body: &[u8], endpoint: &Endpoint) -> Estimate {
     let parsed: Option<Value> = serde_json::from_slice(body).ok();
-    let model = parsed
+    let body_model = parsed
         .as_ref()
         .and_then(|v| v.get("model"))
         .and_then(Value::as_str);
+    let url_model = match endpoint {
+        Endpoint::Metered { model, .. } => model.as_deref(),
+        _ => None,
+    };
+    let model = url_model.or(body_model);
     let output_tokens = parsed
         .as_ref()
         .and_then(|v| {
-            ["max_tokens", "max_completion_tokens", "max_output_tokens"]
+            OUTPUT_LIMITS
                 .iter()
-                .find_map(|k| v.get(*k).and_then(Value::as_u64))
+                .find_map(|k| v.pointer(k).and_then(Value::as_u64))
         })
         .unwrap_or(DEFAULT_MAX_OUTPUT)
         .min(MAX_OUTPUT_ESTIMATE);
@@ -56,7 +79,12 @@ pub(super) fn estimate(body: &[u8]) -> Estimate {
         input_tokens,
         output_tokens,
         cost: (input_tokens as f64 * in_price + output_tokens as f64 * out_price) / 1_000_000.0,
-        generation: model.is_some(),
+        generation: match endpoint {
+            Endpoint::Metered { .. } => true,
+            Endpoint::Safe { .. } => false,
+            Endpoint::NotProvider | Endpoint::Unmetered { .. } => body_model.is_some(),
+        },
+        model: model.map(str::to_string),
     }
 }
 
@@ -106,22 +134,57 @@ pub(super) fn admit(
 mod tests {
     use super::*;
 
+    fn generic(body: &[u8]) -> Estimate {
+        estimate(body, &Endpoint::NotProvider)
+    }
+
     #[test]
     fn estimate_reads_the_output_limit_and_clamps_absurd_values() {
-        let e = estimate(br#"{"model":"claude-haiku-4-5","max_tokens":100}"#);
+        let e = generic(br#"{"model":"claude-haiku-4-5","max_tokens":100}"#);
         assert_eq!(e.output_tokens, 100);
         assert!(e.generation);
+        assert_eq!(e.model.as_deref(), Some("claude-haiku-4-5"));
         let expected = (e.input_tokens as f64 * 1.0 + 100.0 * 5.0) / 1e6;
         assert!((e.cost - expected).abs() < 1e-12);
 
-        let e = estimate(br#"{"max_completion_tokens":7}"#);
+        let e = generic(br#"{"max_completion_tokens":7}"#);
         assert_eq!(e.output_tokens, 7);
         assert!(!e.generation);
 
-        let e = estimate(format!(r#"{{"max_tokens":{}}}"#, u64::MAX).as_bytes());
+        let e = generic(format!(r#"{{"max_tokens":{}}}"#, u64::MAX).as_bytes());
         assert_eq!(e.output_tokens, MAX_OUTPUT_ESTIMATE);
         assert!(e.tokens() < u64::MAX);
 
-        assert_eq!(estimate(b"not json").output_tokens, DEFAULT_MAX_OUTPUT);
+        assert_eq!(generic(b"not json").output_tokens, DEFAULT_MAX_OUTPUT);
+    }
+
+    #[test]
+    fn the_endpoint_decides_whether_a_request_is_billed() {
+        let gemini = Endpoint::Metered {
+            provider: "gemini",
+            model: Some("gemini-2.5-flash".into()),
+        };
+        let e = estimate(br#"{"generationConfig":{"maxOutputTokens":50}}"#, &gemini);
+        assert!(
+            e.generation,
+            "a metered endpoint is billed without a body model"
+        );
+        assert_eq!(e.output_tokens, 50);
+        assert_eq!(e.model.as_deref(), Some("gemini-2.5-flash"));
+        let expected = (e.input_tokens as f64 * 0.30 + 50.0 * 2.50) / 1e6;
+        assert!((e.cost - expected).abs() < 1e-12);
+
+        let bedrock = Endpoint::Metered {
+            provider: "bedrock",
+            model: Some("m".into()),
+        };
+        assert_eq!(
+            estimate(br#"{"inferenceConfig":{"maxTokens":9}}"#, &bedrock).output_tokens,
+            9
+        );
+        let safe = Endpoint::Safe {
+            provider: "anthropic",
+        };
+        assert!(!estimate(br#"{"model":"claude-haiku-4-5"}"#, &safe).generation);
     }
 }

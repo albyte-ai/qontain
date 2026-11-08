@@ -2,12 +2,14 @@
 //! the response while streaming it to the agent.
 
 use super::admission::{self, Admission, Estimate};
+use super::inflight::{Refresher, Slot};
 use super::meter_tap::{Metering, Tap};
 use super::replay::Recorded;
 use super::{
     BrokerState, UNKNOWN_AGENT, auth, deny, egress_host, headers as relay_headers, next_req_id,
 };
 use crate::network::metrics::Surface;
+use crate::network::provider::endpoints::{self, Endpoint};
 use crate::state::events::{EventKind, Outcome};
 use crate::state::usage::ReservationId;
 use axum::body::{Body, Bytes};
@@ -68,14 +70,15 @@ pub(super) async fn handle_egress(
     };
 
     let refuse = |agent: &str, outcome: Outcome, reason: &str, status, message: &str| {
-        tracing::warn!(%req_id, %agent, host = %raw_host, reason, "Egress denied");
+        tracing::warn!(%req_id, %agent, host = %raw_host, %path, reason, "Egress denied");
         state.metrics.denied(Surface::Egress);
         state.log(
             EventKind::EgressDenied,
             outcome,
             agent,
             serde_json::json!({
-                "req_id": req_id, "host": raw_host, "reason": reason, "source_ip": source_ip,
+                "req_id": req_id, "host": raw_host, "path": path, "method": method.as_str(),
+                "reason": reason, "source_ip": source_ip,
             }),
         );
         deny(status, message)
@@ -110,11 +113,57 @@ pub(super) async fn handle_egress(
         );
     }
 
-    let estimate = admission::estimate(&body);
+    let budget = policy.policy.budget.as_ref();
+    let endpoint = endpoints::classify(&host, method.as_str(), &path);
+    // Under a token or cost budget, a provider endpoint the broker cannot
+    // meter would be free spend: refuse it unless the spec allows it.
+    if let Endpoint::Unmetered { provider, what } = &endpoint
+        && budget.is_some_and(|b| b.limits_spend())
+        && !policy.allows_unmetered(&host, &path)
+    {
+        return refuse(
+            agent,
+            Outcome::DeniedBudget,
+            "unmetered_endpoint",
+            StatusCode::FORBIDDEN,
+            &format!(
+                "unmetered endpoint under a budget: {method} /{path} is a {provider} {what}, \
+                 whose cost the broker cannot count against this agent's budget; allow it with \
+                 permissions.network.unmetered: [{host}/{path}] if the spend is acceptable"
+            ),
+        );
+    }
+    // Bound how many estimates a burst can be admitted on at once.
+    let slot: Option<Slot> = match budget {
+        Some(b) => match state.in_flight.acquire(agent, b.concurrency_limit()) {
+            Some(slot) => Some(slot),
+            None => {
+                return refuse(
+                    agent,
+                    Outcome::DeniedBudget,
+                    "concurrency_limit",
+                    StatusCode::TOO_MANY_REQUESTS,
+                    &format!(
+                        "too many concurrent requests: this agent's budget allows {} in flight \
+                         (budget.max_concurrent_requests); retry when one completes",
+                        b.concurrency_limit()
+                    ),
+                );
+            }
+        },
+        None => None,
+    };
+
+    let estimate = admission::estimate(&body, &endpoint);
+    // Known-free endpoints (model listings, token counting) reserve nothing.
+    let admit_budget = match endpoint {
+        Endpoint::Safe { .. } => None,
+        _ => budget,
+    };
     let (reservation, over_budget) = match admission::admit(
         &state.usage,
         agent,
-        policy.policy.budget.as_ref(),
+        admit_budget,
         &estimate,
     ) {
         Ok(Admission::Admitted {
@@ -154,6 +203,8 @@ pub(super) async fn handle_egress(
             state.usage.release_egress(agent, id);
         }
     };
+    let refresher = reservation.map(|id| Refresher::start(state.clone(), agent.to_string(), id));
+    let credential = policy.credential_for(&host);
 
     if let Some(cache) = state.replay.get() {
         release(reservation);
@@ -167,7 +218,7 @@ pub(super) async fn handle_egress(
         return deny(StatusCode::FORBIDDEN, "invalid egress host");
     };
     url.set_path(&path);
-    url.set_query(uri.query());
+    url.set_query(relay_headers::upstream_query(uri.query(), credential).as_deref());
     let bytes_out = body.len() as u64;
     let request = state
         .client
@@ -175,13 +226,16 @@ pub(super) async fn handle_egress(
         .headers(relay_headers::upstream_request(
             &headers,
             authenticated.authorization_is_broker_token,
+            credential,
         ))
         .body(body);
 
     let response = match request.send().await {
         Ok(r) => r,
         Err(e) => {
-            tracing::error!(%req_id, %agent, %url, error = %e, "Upstream request failed");
+            // Without the query, which may carry an agent-supplied key.
+            let target = format!("{}://{host}/{path}", state.upstream_scheme);
+            tracing::error!(%req_id, %agent, url = %target, error = %e.without_url(), "Upstream request failed");
             state.metrics.upstream_error(Surface::Egress);
             release(reservation);
             return deny(StatusCode::BAD_GATEWAY, "upstream request failed");
@@ -210,6 +264,10 @@ pub(super) async fn handle_egress(
         reservation,
         over_budget,
         bytes_out,
+        provider: endpoint.provider(),
+        credential: credential.cloned(),
+        _slot: slot,
+        _refresher: refresher,
     };
     tokio::spawn(meter.run(response, tx));
 
@@ -264,6 +322,14 @@ struct Meter {
     reservation: Option<ReservationId>,
     over_budget: bool,
     bytes_out: u64,
+    /// The known provider the host belongs to.
+    provider: Option<&'static str>,
+    /// The held credential the broker set on the request, if any.
+    credential: Option<super::Credential>,
+    /// The agent's concurrency slot, held until the response is metered.
+    _slot: Option<Slot>,
+    /// Keeps the reservation alive while the response is relayed.
+    _refresher: Option<Refresher>,
 }
 
 impl Meter {
@@ -354,9 +420,14 @@ impl Meter {
                 "cache_read_tokens": usage.cache_read_tokens,
                 "cost_usd": usage.cost_usd,
                 "metering": charge.metering.as_str(),
+                "provider": self.provider,
+                "credential_injected": self.credential.is_some(),
                 "bytes_out": self.bytes_out,
                 "bytes_in": tap.total(),
-                "response_body": String::from_utf8_lossy(tap.head()),
+                "response_body": match &self.credential {
+                    Some(c) => c.redact(&String::from_utf8_lossy(tap.head())).into_owned(),
+                    None => String::from_utf8_lossy(tap.head()).into_owned(),
+                },
                 "response_truncated": tap.truncated(),
             }),
         );

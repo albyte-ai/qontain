@@ -1,7 +1,7 @@
 //! Which agent a request comes from: the policy table keyed by source IP,
 //! and the wait for agents whose policy is not registered yet.
 
-use super::{AgentPolicy, BrokerState, UNKNOWN_AGENT, host};
+use super::{AgentPolicy, BrokerState, Credential, UNKNOWN_AGENT, host};
 use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -17,6 +17,8 @@ const REGISTRATION_GRACE: std::time::Duration = std::time::Duration::from_secs(5
 pub(super) struct Registered {
     pub policy: AgentPolicy,
     pub allowed_hosts: Vec<String>,
+    /// `unmetered` as (host, path prefix).
+    pub unmetered: Vec<(String, String)>,
 }
 
 impl Registered {
@@ -26,6 +28,33 @@ impl Registered {
 
     pub fn allows(&self, host: &str) -> bool {
         host::host_allowed(&self.allowed_hosts, host)
+    }
+
+    /// The credential the broker injects for `host`, if any.
+    pub fn credential_for(&self, host: &str) -> Option<&Credential> {
+        self.policy.credentials.iter().find(|c| c.applies_to(host))
+    }
+
+    /// Whether the agent's spec allows this unmetered endpoint: an entry
+    /// for the host (any port) whose prefix is a whole-segment prefix of
+    /// `path`. A path with `.` or `..` segments never matches: the upstream
+    /// could resolve it outside the prefix.
+    pub fn allows_unmetered(&self, host: &str, path: &str) -> bool {
+        let without_port = |h: &str| h.rsplit_once(':').map_or(h, |(name, _)| name).to_string();
+        let name = without_port(host);
+        let path = path.trim_start_matches('/');
+        if path.split('/').any(|s| s == "." || s == "..") {
+            return false;
+        }
+        self.unmetered.iter().any(|(h, prefix)| {
+            let prefix = prefix.trim_end_matches('/');
+            without_port(h) == name
+                && (prefix.is_empty()
+                    || path == prefix
+                    || path
+                        .strip_prefix(prefix)
+                        .is_some_and(|rest| rest.starts_with('/')))
+        })
     }
 }
 
@@ -41,8 +70,31 @@ impl Attribution {
         if policy.agent_name == UNKNOWN_AGENT {
             anyhow::bail!("'{UNKNOWN_AGENT}' is reserved and cannot name an agent");
         }
+        let mut hosts = std::collections::HashSet::new();
+        for credential in &policy.credentials {
+            if !hosts.insert(credential.host()) {
+                anyhow::bail!(
+                    "agent '{}' has two credentials for {}",
+                    policy.agent_name,
+                    credential.host()
+                );
+            }
+        }
+        let unmetered = policy
+            .unmetered
+            .iter()
+            .map(|entry| {
+                crate::spec::credentials::split_unmetered(entry).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "agent '{}': invalid unmetered entry {entry:?}",
+                        policy.agent_name
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         let registered = Arc::new(Registered {
             allowed_hosts: host::normalize_allowlist(&policy.allowed_hosts),
+            unmetered,
             policy,
         });
         let agent = registered.agent().to_string();

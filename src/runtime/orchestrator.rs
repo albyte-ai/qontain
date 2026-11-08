@@ -1,4 +1,4 @@
-use crate::network::broker::{AgentPolicy, ReplayCache};
+use crate::network::broker::ReplayCache;
 use crate::runtime::broker_session::{self, BrokerSession};
 use crate::runtime::budget_monitor::{self, BudgetMonitor, MonitoredAgent};
 use crate::runtime::signals::StopSignals;
@@ -264,6 +264,11 @@ impl Orchestrator {
                 broker: session.as_ref().map(BrokerSession::handle),
             };
 
+            // Built before the start, so an unreadable credential fails it.
+            let policy = session
+                .as_ref()
+                .map(|s| s.agent_policy(agent_name, &spec, &config.env))
+                .transpose()?;
             // Held until the policy is registered; a failed start drops it
             // and ends the broker's wait for this agent.
             let registration = session.as_ref().map(BrokerSession::expect_agent);
@@ -274,17 +279,11 @@ impl Orchestrator {
                 started.map_err(|e| e.context(format!("cannot start agent {agent_name}")))?;
             progress.started.push(agent_id.clone());
 
-            if let Some(session) = &session {
+            if let (Some(session), Some(policy)) = (&session, policy) {
                 broker_session::register_agent_policy(
                     session.broker(),
                     self.runtime.agent_state(&agent_id).ok().flatten(),
-                    AgentPolicy {
-                        agent_name: agent_name.clone(),
-                        source_ips: vec![],
-                        allowed_hosts: spec.permissions.network.outbound.clone(),
-                        budget: spec.budget.clone(),
-                        tools_allowed: spec.broker_tools(),
-                    },
+                    policy,
                 )
                 .await
                 .map_err(|e| {

@@ -1,6 +1,7 @@
 use clap::Args;
-use qontain::network::broker::{AgentPolicy, EgressBroker, Wire};
+use qontain::network::broker::{AgentPolicy, Credential, EgressBroker, Wire};
 use qontain::spec::broker::BrokerConfig;
+use qontain::spec::credentials::resolve_credentials;
 use qontain::spec::name::parse_wire_source;
 use qontain::state::usage::UsageStore;
 use std::net::SocketAddr;
@@ -70,18 +71,29 @@ fn check_bind(addr: SocketAddr, auth_on: bool, insecure_public_bind: bool) -> an
     )
 }
 
-/// Register a config's agents and wires on a broker.
+/// Register a config's agents and wires on a broker. Every agent's
+/// credentials are read from this process's environment or files first, so
+/// a missing secret fails the start before anything is registered.
 pub async fn apply_config(config: &BrokerConfig, broker: &EgressBroker) -> anyhow::Result<()> {
+    let mut policies = Vec::with_capacity(config.agents.len());
     for agent in &config.agents {
-        broker
-            .try_register(AgentPolicy {
-                agent_name: agent.name.clone(),
-                source_ips: agent.source_ips.clone(),
-                allowed_hosts: agent.outbound.clone(),
-                budget: agent.budget.clone(),
-                tools_allowed: agent.tools.clone(),
-            })
-            .await?;
+        let credentials = resolve_credentials(&agent.credentials)
+            .map_err(|e| anyhow::anyhow!("agent '{}': {e}", agent.name))?
+            .iter()
+            .map(Credential::from_resolved)
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        policies.push(AgentPolicy {
+            agent_name: agent.name.clone(),
+            source_ips: agent.source_ips.clone(),
+            allowed_hosts: agent.outbound.clone(),
+            budget: agent.budget.clone(),
+            tools_allowed: agent.tools.clone(),
+            credentials,
+            unmetered: agent.unmetered.clone(),
+        });
+    }
+    for policy in policies {
+        broker.try_register(policy).await?;
     }
     for wire in &config.wires {
         let (from_agent, channel) = parse_wire_source(&wire.from)?;
@@ -214,6 +226,8 @@ mod tests {
             outbound: vec![],
             tools: vec![],
             budget: None,
+            credentials: Default::default(),
+            unmetered: vec![],
         };
         let shared_ip = BrokerConfig {
             agents: vec![agent("a"), agent("b")],

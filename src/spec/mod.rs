@@ -2,6 +2,7 @@ pub mod agent;
 pub mod broker;
 pub mod budget;
 pub mod compose;
+pub mod credentials;
 pub mod name;
 pub mod schema;
 

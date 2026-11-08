@@ -11,6 +11,11 @@ pub struct Budget {
     pub max_duration_secs: Option<u64>,
     #[serde(default)]
     pub max_tool_calls: Option<u64>,
+    /// Egress requests the agent may have in flight at once (default
+    /// [`DEFAULT_MAX_CONCURRENT_REQUESTS`]). Each is admitted on its
+    /// estimate, so this bounds how far a burst can overshoot the budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_requests: Option<u32>,
     #[serde(default = "default_action")]
     pub on_exceed: BudgetAction,
 }
@@ -24,11 +29,27 @@ pub enum BudgetAction {
     Pause,
 }
 
+/// In-flight egress requests allowed per budgeted agent when the budget
+/// does not set `max_concurrent_requests`.
+pub const DEFAULT_MAX_CONCURRENT_REQUESTS: u32 = 16;
+
 fn default_action() -> BudgetAction {
     BudgetAction::Stop
 }
 
 impl Budget {
+    /// Whether the budget limits tokens or cost: what egress metering
+    /// counts against.
+    pub fn limits_spend(&self) -> bool {
+        self.max_tokens.is_some() || self.max_cost_usd.is_some()
+    }
+
+    /// The cap on in-flight egress requests.
+    pub fn concurrency_limit(&self) -> u32 {
+        self.max_concurrent_requests
+            .unwrap_or(DEFAULT_MAX_CONCURRENT_REQUESTS)
+    }
+
     /// Every limit that is set must be usable: costs finite and above zero,
     /// counts and durations above zero. A NaN limit never trips and a zero
     /// one denies everything.
@@ -42,6 +63,10 @@ impl Budget {
             ("max_tokens", self.max_tokens),
             ("max_duration_secs", self.max_duration_secs),
             ("max_tool_calls", self.max_tool_calls),
+            (
+                "max_concurrent_requests",
+                self.max_concurrent_requests.map(u64::from),
+            ),
         ] {
             if value == Some(0) {
                 anyhow::bail!("budget {field} must be greater than 0");
@@ -223,11 +248,23 @@ mod tests {
             "max_tokens: 0",
             "max_duration_secs: 0",
             "max_tool_calls: 0",
+            "max_concurrent_requests: 0",
         ] {
             assert!(budget(yaml).is_err(), "{yaml} accepted");
         }
         budget("max_cost_usd: 0.01\nmax_tokens: 1\nmax_duration_secs: 1\nmax_tool_calls: 1")
             .unwrap();
+    }
+
+    #[test]
+    fn concurrency_defaults_and_spend_limits() {
+        let b = budget("max_tool_calls: 3").unwrap();
+        assert_eq!(b.concurrency_limit(), DEFAULT_MAX_CONCURRENT_REQUESTS);
+        assert!(!b.limits_spend());
+        let b = budget("max_cost_usd: 1\nmax_concurrent_requests: 2").unwrap();
+        assert_eq!(b.concurrency_limit(), 2);
+        assert!(b.limits_spend());
+        assert!(budget("max_tokens: 1").unwrap().limits_spend());
     }
 
     #[test]
