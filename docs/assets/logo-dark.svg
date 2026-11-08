@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="360" height="96" viewBox="0 0 360 96" role="img" aria-label="qontain">
+<g fill="none" stroke="#e6edf3" stroke-width="5" stroke-linejoin="round" stroke-linecap="round">
+<path d="M48 8 L84 28 L84 68 L48 88 L12 68 L12 28 Z"/>
+<path d="M12 28 L48 48 L84 28 M48 48 L48 88"/>
+</g>
+<circle cx="48" cy="28" r="7" fill="#58a6ff"/>
+<text x="106" y="63" font-family="ui-sans-serif,-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="46" font-weight="650" fill="#e6edf3" letter-spacing="-0.5">qontain</text>
+</svg>
