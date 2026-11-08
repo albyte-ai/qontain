@@ -113,6 +113,17 @@ first commit.
 - `permissions.network.unmetered` to allow a provider endpoint the broker
   cannot meter under a budget, and `budget.max_concurrent_requests`
   (default 16).
+- Forward-proxy mode on every broker listener, so pip, npm, curl and SDKs
+  without a base-URL variable reach allowlisted hosts. `CONNECT host:443`
+  (or an explicit `host:port` entry) is tunnelled after the broker resolves
+  the host itself and refuses private, loopback, link-local and reserved
+  addresses; known provider hosts are not tunnelled for an agent with a
+  token or cost budget or a held credential for them. Tunnels are capped
+  per agent, time out when idle (5 minutes) or after an hour, and are
+  recorded as `tunnel` events with bytes and duration, but are not
+  metered. Absolute-form `http://` requests are handled as `/egress`
+  (sent over HTTPS). Brokered agents get `HTTPS_PROXY`, `HTTP_PROXY` and
+  `NO_PROXY` (and lowercase forms) pointing at the broker.
 
 ### Changed
 
