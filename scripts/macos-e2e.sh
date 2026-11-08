@@ -8,7 +8,8 @@
 # Setup installs libkrun and libkrunfw from the slp/krun Homebrew tap and the
 # aarch64-unknown-linux-musl Rust target. On Linux the same checks run against
 # vsock-only VMs, given QONTAIN and QONTAIN_GUEST, which is how this script is
-# tested without a Mac.
+# tested without a Mac; there the VMM runs in the native sandbox, so the
+# script needs root, and it also checks that confinement.
 set -euo pipefail
 
 os=$(uname -s)
@@ -41,6 +42,7 @@ if [ "$os" = Darwin ]; then
 else
   : "${QONTAIN:?set QONTAIN to a qontain built with --features krun}"
   : "${QONTAIN_GUEST:?set QONTAIN_GUEST to the qontain-guest binary}"
+  [ "$(id -u)" = 0 ] || { echo "on Linux, vsock VMs run their VMM in the native sandbox: run as root" >&2; exit 2; }
   export QONTAIN_MICROVM_NETWORK=vsock
   qontain=$QONTAIN
   host_ip=$(hostname -I | awk '{print $1}')
@@ -159,6 +161,25 @@ qontainfile mac-bg trap.sh
 "$qontain" run -d --file "$work/mac-bg.yaml" --name mac-bg mac-bg > "$work/bg.start" 2>&1 || true
 log=$(sed -n 's/.*log \(.*\))$/\1/p' "$work/bg.start")
 if wait_for "$log" trap-ready 60; then pass "agent keeps running after run -d"; else fail "agent not running after run -d: $(cat "$work/bg.start")"; fi
+if [ "$os" != Darwin ]; then
+  # The VMM is the only process whose arguments name the hidden subcommand.
+  vmm=$(pgrep -f -- "__krun-exec" | head -1 || true)
+  uid=$( [ -n "$vmm" ] && ps -o uid= -p "$vmm" | tr -d ' ' || true)
+  # Sandbox uids start at 0x40000000.
+  if [ -n "$uid" ] && [ "$uid" -ge 1073741824 ]; then pass "the VMM runs as sandbox uid $uid, not root"; else fail "VMM uid: ${uid:-no VMM found}"; fi
+  if [ -n "$vmm" ] && [ -d "/proc/$vmm/root/vm/root" ] && [ ! -e "/proc/$vmm/root/home" ] && [ ! -e "/proc/$vmm/root/etc/passwd" ]; then
+    pass "the VMM sees only its minimal root"
+  else
+    fail "the VMM's root: $(ls "/proc/$vmm/root/" 2> /dev/null | tr '\n' ' ')"
+  fi
+  links=$( [ -n "$vmm" ] && tail -n +3 "/proc/$vmm/net/dev" | cut -d: -f1 | tr -d ' ' | tr '\n' ' ' || true)
+  if [ "$links" = "lo " ]; then pass "the VMM has no network but loopback"; else fail "the VMM's network devices: ${links:-unknown}"; fi
+  ro=$( [ -n "$vmm" ] && awk '$5 == "/vm/volumes/0" { print $6 }' "/proc/$vmm/mountinfo" || true)
+  case "$ro" in
+    ro,*|ro) pass "the read-only volume is mounted read-only on the host side" ;;
+    *) fail "the read-only volume's host-side mount options: ${ro:-not mounted}" ;;
+  esac
+fi
 "$qontain" stop mac-bg > /dev/null 2>&1 || true
 stopped=0
 for _ in $(seq 30); do pgrep -f "run --name mac-bg " > /dev/null || { stopped=1; break; }; sleep 1; done
