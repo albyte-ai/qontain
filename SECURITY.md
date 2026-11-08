@@ -16,7 +16,8 @@ Known limits are documented in the
 [security model](README.md#security-model) and are not vulnerabilities in
 themselves: docker-backend agents can reach host services unless qontain
 runs as root on Linux (and on macOS can open direct connections), and on
-macOS the VMM process is sandboxed only with `QONTAIN_MACOS_SANDBOX=1`.
+macOS the VMM process is confined by a sandbox profile rather than
+namespaces, and not at all with `QONTAIN_MACOS_SANDBOX=0`.
 
 ## Reporting
 

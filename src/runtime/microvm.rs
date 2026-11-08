@@ -29,7 +29,7 @@ pub struct VmLaunch {
     /// (virtio-fs tag, host directory) pairs the guest mounts itself.
     #[serde(default)]
     pub shares: Vec<(String, String)>,
-    /// macOS: confine the VMM with a sandbox profile (QONTAIN_MACOS_SANDBOX=1).
+    /// macOS: confine the VMM with a sandbox profile (off with QONTAIN_MACOS_SANDBOX=0).
     #[serde(default)]
     pub sandbox: bool,
     /// Directories the sandboxed VMM may write: the agent's run directory
@@ -38,9 +38,13 @@ pub struct VmLaunch {
     pub writable: Vec<String>,
 }
 
-/// Whether to confine macOS VMMs; opt-in until it has more mileage.
+/// Whether to confine macOS VMMs: yes unless `QONTAIN_MACOS_SANDBOX=0`.
 pub fn sandbox_requested() -> bool {
-    cfg!(target_os = "macos") && std::env::var("QONTAIN_MACOS_SANDBOX").is_ok_and(|v| v == "1")
+    cfg!(target_os = "macos") && sandbox_setting(std::env::var("QONTAIN_MACOS_SANDBOX").ok())
+}
+
+fn sandbox_setting(value: Option<String>) -> bool {
+    value.as_deref() != Some("0")
 }
 
 /// The sandbox profile for a VMM that may write only `writable`: no IP
@@ -283,6 +287,14 @@ fn install_stop_handlers(_vm: &qontain_krun::MicroVM) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_macos_vmm_sandbox_is_on_unless_set_to_0() {
+        assert!(sandbox_setting(None));
+        assert!(sandbox_setting(Some("1".into())));
+        assert!(sandbox_setting(Some(String::new())));
+        assert!(!sandbox_setting(Some("0".into())));
+    }
 
     #[test]
     fn the_sandbox_profile_confines_writes_and_networking() {

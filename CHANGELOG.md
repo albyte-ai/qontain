@@ -34,8 +34,10 @@ first commit.
   under a seccomp deny-list (no exec, no credential changes) and, on Linux
   5.19+, Landlock. The guest helper drops the agent to an unprivileged uid
   and bounds each relay to 64 connections. vsock microVMs get their own
-  root per agent instead of writing into the shared image cache. An opt-in
-  macOS VMM sandbox (`QONTAIN_MACOS_SANDBOX=1`).
+  root per agent instead of writing into the shared image cache. macOS
+  VMMs run under a sandbox profile by default (**Breaking** for setups
+  that relied on the VMM reaching the network or writing elsewhere;
+  `QONTAIN_MACOS_SANDBOX=0` turns it off).
 - **No silent downgrade.** `isolation: microvm` on a host or build without
   microVM support is refused unless `QONTAIN_ALLOW_ISOLATION_DOWNGRADE=1`.
   Brokered docker agents where docker cannot confine egress (Docker Desktop
