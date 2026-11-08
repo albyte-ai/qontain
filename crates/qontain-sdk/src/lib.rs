@@ -9,6 +9,8 @@
 
 pub mod agent;
 pub mod broker;
+pub mod wire;
 
 pub use agent::{Agent, AgentBuilder, AgentError, BoundAgent, IntoReply};
 pub use broker::{Broker, BrokerError, DenialKind};
+pub use wire::{WireVerifier, sign_delivery};

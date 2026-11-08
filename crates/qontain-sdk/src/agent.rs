@@ -11,8 +11,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 pub const HEALTH_PATH: &str = "/health";
-/// Header the broker sets to the sending agent's name on channel messages.
-pub const SOURCE_HEADER: &str = "x-qontain-source-agent";
+pub use crate::wire::SOURCE_HEADER;
+use crate::wire::{WIRE_KEY_ENV, WireVerifier};
 /// Larger request bodies are refused with 413.
 pub const MAX_BODY_BYTES: usize = 8 << 20;
 
@@ -109,16 +109,24 @@ type Route = Arc<
     dyn Fn(Bytes, Option<String>) -> Pin<Box<dyn Future<Output = Response> + Send>> + Send + Sync,
 >;
 
+/// A handler path, whether its deliveries must be signed (channels), and
+/// the handler.
+type RouteEntry = (String, bool, Route);
+
+type RouteState = (Route, Option<Arc<WireVerifier>>, String);
+
 pub struct Agent {
     pub name: String,
     pub port: u16,
-    routes: Vec<(String, Route)>,
+    routes: Vec<RouteEntry>,
+    verifier: Arc<WireVerifier>,
 }
 
 pub struct AgentBuilder {
     name: String,
     port: u16,
-    routes: Vec<(String, Route)>,
+    routes: Vec<RouteEntry>,
+    wire_key: Option<String>,
 }
 
 impl AgentBuilder {
@@ -127,7 +135,16 @@ impl AgentBuilder {
             name: name.to_string(),
             port: 8080,
             routes: Vec::new(),
+            wire_key: None,
         }
+    }
+
+    /// The key channel deliveries are verified with. Default: the
+    /// `QONTAIN_WIRE_KEY` qontain sets; without one every delivery is
+    /// refused with 401.
+    pub fn wire_key(mut self, key: impl Into<String>) -> Self {
+        self.wire_key = Some(key.into());
+        self
     }
 
     pub fn port(mut self, port: u16) -> Self {
@@ -147,13 +164,14 @@ impl AgentBuilder {
             let f = f.clone();
             Box::pin(async move { f(body.to_vec()).await.into_reply() })
         });
-        self.routes.push((path.to_string(), route));
+        self.routes.push((path.to_string(), false, route));
         self
     }
 
     /// Receive messages the broker delivers on wire channel `name`:
-    /// `f(message, source_agent)`. A body that is not JSON is refused with
-    /// 400; an empty one arrives as `null`.
+    /// `f(message, source_agent)`. A delivery the broker did not sign for
+    /// this agent is refused with 401, a body that is not JSON with 400; an
+    /// empty one arrives as `null`.
     pub fn channel<F, Fut, R>(mut self, name: &str, f: F) -> Self
     where
         F: Fn(Value, Option<String>) -> Fut + Send + Sync + 'static,
@@ -177,15 +195,17 @@ impl AgentBuilder {
                 f(message, source).await.into_reply()
             })
         });
-        self.routes.push((format!("/channels/{name}"), route));
+        self.routes.push((format!("/channels/{name}"), true, route));
         self
     }
 
     pub fn build(self) -> Agent {
+        let key = self.wire_key.or_else(|| std::env::var(WIRE_KEY_ENV).ok());
         Agent {
             name: self.name,
             port: self.port,
             routes: self.routes,
+            verifier: Arc::new(WireVerifier::new(key)),
         }
     }
 }
@@ -214,7 +234,7 @@ impl Agent {
     /// duplicate, so report those as errors first.
     fn validate_routes(&self) -> Result<()> {
         let mut seen = std::collections::HashSet::new();
-        for (path, _) in &self.routes {
+        for (path, _, _) in &self.routes {
             if !path.starts_with('/') {
                 anyhow::bail!("Handler path {:?} must start with '/'", path);
             }
@@ -232,19 +252,28 @@ impl Agent {
     pub async fn bind(self) -> Result<BoundAgent> {
         self.validate_routes()?;
         let mut router = axum::Router::new().route(HEALTH_PATH, get(|| async { "ok" }));
-        for (path, route) in self.routes {
+        for (path, signed, route) in self.routes {
+            let state: RouteState = (route, signed.then(|| self.verifier.clone()), path.clone());
             router = router.route(
                 &path,
                 post(
-                    |State(route): State<Route>, headers: HeaderMap, body: Bytes| async move {
-                        let source = headers
-                            .get(SOURCE_HEADER)
-                            .and_then(|v| v.to_str().ok())
-                            .map(str::to_string);
-                        route(body, source).await
+                    |State((route, verifier, path)): State<RouteState>,
+                     headers: HeaderMap,
+                     body: Bytes| async move {
+                        let Some(verifier) = verifier else {
+                            return route(body, None).await;
+                        };
+                        let now = crate::wire::now_secs();
+                        match verifier.check("POST", &path, &headers, &body, now) {
+                            Ok(sender) => route(body, Some(sender)).await,
+                            Err(refused) => {
+                                tracing::warn!(%path, refused, "Refused a wire delivery");
+                                AgentError::new(401, refused).into_reply()
+                            }
+                        }
                     },
                 )
-                .with_state(route),
+                .with_state(state),
             );
         }
         let router = router.layer(DefaultBodyLimit::max(MAX_BODY_BYTES));

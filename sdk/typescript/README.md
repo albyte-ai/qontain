@@ -32,8 +32,9 @@ LLM SDKs need no changes: qontain sets `ANTHROPIC_BASE_URL` and
 `OPENAI_BASE_URL` to the broker. For other APIs use
 `broker.egressUrl("api.example.com", "v1/items")`.
 
-Errors: `BrokerAuthError` (401), `PolicyDenied` (403), `ReplayExhausted` (410),
-`SchemaViolation` (422, `detail` has the reason), `BudgetExceeded` (429),
+Errors: `BrokerAuthError` (401), `PolicyDenied` (403), `ReplayDivergence`
+(409, strict replay has no recorded response to this request; `detail.differed`
+says why), `ReplayExhausted` (410), `SchemaViolation` (422, `detail` has the reason), `BudgetExceeded` (429),
 `ToolUnavailable` (501), `UpstreamError` (502), `BrokerUnavailable` (503). All
 extend `BrokerDenied` (`isDenial` is true) and `BrokerError`, which is also
 thrown as-is for error statuses that did not come from broker policy.
@@ -43,6 +44,13 @@ means the broker could not be reached or did not answer within `timeoutMs`;
 
 The broker token is sent as `X-Qontain-Token`, so `Authorization` stays free for
 the agent's own API keys. `callTool(name)` with no arguments sends JSON `null`.
+
+A channel receiver runs only for deliveries the broker signed with this
+agent's `QONTAIN_WIRE_KEY` (set by qontain; `new Agent(name, port, wireKey)`
+overrides it) within the last 300 seconds and not seen before; anything else
+gets 401, so a local process posting to the agent's port cannot pose as
+another agent. Without a key every delivery is refused. Plain routes are not
+signed: anything that can reach the port can call them.
 
 `Agent` answers request bodies over 8 MiB with 413. Throw
 `new AgentError(status, message)` from a handler to reply with that status; any

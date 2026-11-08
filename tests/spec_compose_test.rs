@@ -474,6 +474,12 @@ wires:
 }
 
 #[test]
+fn the_wire_key_cannot_be_set_from_the_compose_file() {
+    let e = rejected("agents:\n  a:\n    image: a\n    env: {QONTAIN_WIRE_KEY: guessable}\n");
+    assert!(e.contains("set by qontain"), "{e}");
+}
+
+#[test]
 fn wire_with_unknown_source_agent_fails_validation() {
     let yaml = r#"
 agents:
@@ -609,4 +615,36 @@ fn the_aggregate_cost_ceiling_is_validated() {
         ));
         assert!(err.contains("max_total_cost_usd"), "{bad}: {err}");
     }
+}
+
+#[test]
+fn record_is_metadata_or_full_and_images_cannot_lower_it() {
+    use qontain::spec::{AgentSpec, RecordMode};
+    let compose = ComposeSpec::parse(
+        "agents:\n  a:\n    image: a\n    record: metadata\n  b:\n    image: b\n",
+    )
+    .unwrap();
+    assert_eq!(compose.agents["a"].record, Some(RecordMode::Metadata));
+    assert_eq!(
+        compose.agents["b"].to_agent_spec("b").unwrap().record,
+        RecordMode::Full
+    );
+    let e = rejected("agents:\n  a:\n    image: a\n    record: everything\n");
+    assert!(e.contains("everything"), "{e}");
+
+    let qontainfile = "name: a\nversion: \"1\"\nruntime:\n  base: alpine:3.22\nmodel: none\n\
+                       entrypoint: run.sh\nrecord: metadata\n";
+    assert_eq!(
+        AgentSpec::parse(qontainfile).unwrap().record,
+        RecordMode::Metadata
+    );
+    let config = serde_json::to_vec(&AgentSpec::parse(qontainfile).unwrap()).unwrap();
+    let from_image = AgentSpec::from_image_config("a:1", &config).unwrap();
+    assert_eq!(from_image.record, RecordMode::Full);
+
+    let broker = qontain::spec::broker::BrokerConfig::parse(
+        "agents:\n  - name: a\n    source_ips: [10.0.0.1]\n    record: metadata\n",
+    )
+    .unwrap();
+    assert_eq!(broker.agents[0].record, RecordMode::Metadata);
 }

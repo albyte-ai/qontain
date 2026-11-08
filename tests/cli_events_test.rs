@@ -656,3 +656,48 @@ fn a_supervisor_whose_state_vanished_exits() {
         panic!("supervisor {pid} kept running without its state");
     }
 }
+
+#[test]
+fn verify_checks_the_hash_chain() {
+    use qontain::state::events::{EventKind, EventLog, Outcome};
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join(".qontain/events/run-v.jsonl");
+    let log = EventLog::create_at("run-v", path.clone()).unwrap();
+    for host in ["a.example", "b.example", "c.example"] {
+        log.append(
+            EventKind::Egress,
+            Outcome::Ok,
+            "researcher",
+            serde_json::json!({ "host": host }),
+        );
+    }
+    let verify = |run: &str| {
+        qontain_bin()
+            .env("HOME", home.path())
+            .args(["events", "--verify", run])
+            .output()
+            .unwrap()
+    };
+
+    let intact = verify("run-v");
+    let stdout = String::from_utf8_lossy(&intact.stdout);
+    assert!(intact.status.success(), "{stdout}");
+    assert!(stdout.contains("3 events, hash chain intact"), "{stdout}");
+
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replace("b.example", "evil.example")).unwrap();
+    let broken = verify("run-v");
+    assert!(!broken.status.success());
+    let stdout = String::from_utf8_lossy(&broken.stdout);
+    assert!(
+        stdout.contains("line 3 (seq 2): prev_hash does not match"),
+        "{stdout}"
+    );
+    assert!(String::from_utf8_lossy(&broken.stderr).contains("hash chain broken"));
+
+    // Logs from before the chain existed are reported as unchained.
+    seed_events(home.path(), "run-old");
+    let old = verify("run-old");
+    assert!(!old.status.success());
+    assert!(String::from_utf8_lossy(&old.stdout).contains("no prev_hash"));
+}

@@ -73,6 +73,12 @@ first commit.
   cannot enforce.
 - **Pinned microVM dependencies.** `install.sh` verifies the libkrunfw
   tarball's SHA256 and the libkrun commit before installing them.
+- **Signed wire deliveries.** The broker signs each delivery with a per-run
+  key only the receiving agent gets (`QONTAIN_WIRE_KEY`), and the SDKs
+  refuse unsigned, forged, stale or replayed deliveries with 401 before the
+  channel handler runs. **Breaking**: a standalone broker config needs
+  `key:` on every wire, and SDK channel receivers without a key refuse all
+  deliveries.
 
 ### Added
 
@@ -124,6 +130,23 @@ first commit.
   metered. Absolute-form `http://` requests are handled as `/egress`
   (sent over HTTPS). Brokered agents get `HTTPS_PROXY`, `HTTP_PROXY` and
   `NO_PROXY` (and lowercase forms) pointing at the broker.
+- Flight recorder: a hash chain over each run's events (`qontain events
+  --verify <run>`), a per-run byte cap past which bodies are dropped
+  (`QONTAIN_EVENTS_MAX_BYTES`, default 256 MiB, marked by a
+  `recorder_truncated` event), and a fail-closed mode
+  (`QONTAIN_RECORDER_REQUIRED=1`) that refuses with 503 what cannot be
+  recorded.
+- Replay is offline for tools too, and strict by default: `compose replay`
+  answers tool calls from the recording instead of calling the backend,
+  and answers egress and tool calls only when the query and request body
+  match the recording, refusing anything else with 409 and a
+  `replay_divergence` event. **Breaking**: `--loose` restores the old
+  ordered matching. The SDKs map 409 to `ReplayDivergence`.
+- The flight recorder keeps what the agent sent: the query string without
+  API-key parameters, the request body's SHA-256 and first 256 KiB (with
+  held credentials redacted), tool arguments and results, and wire
+  messages. `record: metadata` (Qontainfile, compose service, broker
+  config agent) keeps the hashes without bodies; `full` is the default.
 
 ### Changed
 

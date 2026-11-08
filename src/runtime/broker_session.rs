@@ -1,14 +1,16 @@
 //! The egress broker for one run: started, bound where agents reach it,
 //! and shut down with the session.
 
+use crate::network::broker::wire_auth::WIRE_KEY_ENV;
 use crate::network::broker::{
-    AgentPolicy, Credential, EgressBroker, RegistrationGuard, ReplayCache, Wire,
+    AgentPolicy, Credential, EgressBroker, RegistrationGuard, ReplayCache, Wire, WireKey,
 };
 use crate::runtime::{AbortOnDrop, BrokerHandle};
 use crate::spec::credentials::{credential_env_conflicts, resolve_credentials};
 use crate::spec::{AgentSpec, ComposeSpec};
 use crate::state::usage::UsageStore;
 use anyhow::{Context, Result};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -20,6 +22,8 @@ pub struct BrokerSession {
     token: Option<String>,
     /// Replay answers from a recording, so no upstream credential is used.
     replay: bool,
+    /// The key each wire destination verifies its deliveries with.
+    wire_keys: HashMap<String, WireKey>,
     _listeners: Vec<AbortOnDrop>,
 }
 
@@ -58,6 +62,10 @@ impl BrokerSession {
         broker.attach_event_log(log).await;
         println!("  Flight recorder: {run_id}");
 
+        let wire_keys: HashMap<String, WireKey> = wires
+            .iter()
+            .map(|w| (w.to_agent.clone(), w.key.clone()))
+            .collect();
         for wire in wires {
             broker.try_add_wire(wire).await?;
         }
@@ -104,6 +112,7 @@ impl BrokerSession {
             port,
             token,
             replay: replaying,
+            wire_keys,
             _listeners: listeners,
         })
     }
@@ -119,6 +128,14 @@ impl BrokerSession {
             max_total_cost_usd: None,
         };
         Self::start(&compose, None).await
+    }
+
+    /// The `QONTAIN_WIRE_KEY=...` entry for an agent wires deliver to. Only
+    /// that agent may be given it: it lets its holder forge deliveries.
+    pub fn wire_key_env(&self, agent: &str) -> Option<String> {
+        self.wire_keys
+            .get(agent)
+            .map(|key| format!("{WIRE_KEY_ENV}={}", key.expose()))
     }
 
     pub fn broker(&self) -> &Arc<EgressBroker> {
@@ -198,6 +215,7 @@ pub fn agent_policy(name: &str, spec: &AgentSpec, run_env: &[String]) -> Result<
         tools_allowed: spec.broker_tools(),
         credentials,
         unmetered: network.unmetered.clone(),
+        record: spec.record,
     })
 }
 
@@ -221,8 +239,10 @@ pub async fn register_agent_policy(
 
 /// The compose wires as broker routes. A wire goes to the first port its
 /// target publishes on the host, so a target that publishes none is an
-/// error, not a guess.
+/// error, not a guess. Every wire to one agent is signed with the same
+/// fresh key.
 pub fn wire_targets(compose: &ComposeSpec) -> Result<Vec<Wire>> {
+    let mut keys: HashMap<&str, WireKey> = HashMap::new();
     compose
         .wires
         .iter()
@@ -247,6 +267,14 @@ pub fn wire_targets(compose: &ComposeSpec) -> Result<Vec<Wire>> {
                 to_agent: wire.to.clone(),
                 to_addr: format!("127.0.0.1:{port}"),
                 schema: wire.schema.clone(),
+                key: match keys.get(wire.to.as_str()) {
+                    Some(key) => key.clone(),
+                    None => {
+                        let key = WireKey::generate()?;
+                        keys.insert(&wire.to, key.clone());
+                        key
+                    }
+                },
             })
         })
         .collect()
@@ -387,6 +415,24 @@ mod tests {
         assert_eq!(
             (wires[0].from_agent.as_str(), wires[0].channel.as_str()),
             ("a", "findings")
+        );
+    }
+
+    #[test]
+    fn each_destination_gets_its_own_key_for_every_wire_to_it() {
+        let compose = ComposeSpec::parse(
+            "agents:\n  a:\n    image: a\n    ports: [\"18210:8080\"]\n  b:\n    image: b\n    \
+             ports: [\"18211:8080\"]\nwires:\n  - from: a.x\n    to: b\n  - from: a.y\n    to: b\n  \
+             - from: b.z\n    to: a\n",
+        )
+        .unwrap();
+        let wires = wire_targets(&compose).unwrap();
+        assert_eq!(wires[0].key.expose(), wires[1].key.expose());
+        assert_ne!(wires[0].key.expose(), wires[2].key.expose());
+        assert_ne!(
+            wire_targets(&compose).unwrap()[0].key.expose(),
+            wires[0].key.expose(),
+            "a new key per run"
         );
     }
 

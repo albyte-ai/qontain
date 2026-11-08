@@ -37,6 +37,7 @@ wires:
   - from: a.findings
     to: b
     to_addr: "127.0.0.1:18099"
+    key: {from_env: QONTAIN_TEST_WIRE_KEY}
 "#,
     )
     .unwrap();
@@ -45,6 +46,7 @@ wires:
     let port = 19733;
     let mut child = bin()
         .env("HOME", dir.path())
+        .env("QONTAIN_TEST_WIRE_KEY", "k".repeat(32))
         .args([
             "broker",
             "--config",
