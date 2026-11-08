@@ -4,7 +4,7 @@
 //! the agent, the flight recorder, logs, metrics, the usage file, tool
 //! backends or channel destinations.
 
-use qontain::network::broker::{AgentPolicy, EgressBroker, Wire};
+use qontain::network::broker::{AgentPolicy, EgressBroker, Wire, WireKey};
 use qontain::runtime::broker_session::agent_policy;
 use qontain::spec::AgentSpec;
 use qontain::state::events::{EventKind, EventLog};
@@ -325,6 +325,7 @@ async fn the_secret_never_reaches_events_logs_metrics_usage_tools_or_channels() 
             channel: "out".into(),
             to_agent: "dest".into(),
             to_addr: dest.to_string(),
+            key: WireKey::generate().unwrap(),
             schema: None,
         }],
     )
@@ -646,4 +647,78 @@ async fn a_rotated_key_file_is_used_without_restarting_the_agent() {
     let seen = seen.lock().unwrap().clone();
     assert_eq!(header(&seen[0], "x-api-key"), ["sk-before-rotation-1"]);
     assert_eq!(header(&seen[1], "x-api-key"), ["sk-after-rotation-2"]);
+}
+
+#[tokio::test]
+async fn the_recorder_keeps_what_the_agent_sent_with_keys_and_secrets_removed() {
+    let secret = "sk-request-secret-41c2d7";
+    set_secret("QONTAIN_IT_CRED_REQUEST", secret);
+    let up = reflecting_server().await;
+    let host = format!("echo.example:{}", up.port());
+    let mut policy = agent_policy(
+        "agent",
+        &spec(
+            &[&host],
+            "    credentials:\n      echo.example: {header: x-api-key, from_env: QONTAIN_IT_CRED_REQUEST}\n",
+        ),
+        &[],
+    )
+    .unwrap();
+    policy.source_ips = vec!["127.0.0.1".into()];
+    let b = broker(vec![policy], &[("echo.example", up)], |b| b).await;
+    let body = format!(r#"{{"prompt":"hello","leaked":"{secret}"}}"#);
+    let r = reqwest::Client::new()
+        .post(format!(
+            "http://{}/egress/{host}/v1/run?key=agent-key&q=1&api_key=x",
+            b.addr
+        ))
+        .body(body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let _ = r.text().await.unwrap();
+    let events = EventLog::read_at(&b.events).unwrap();
+    let d = &events[0].detail;
+    assert_eq!(d["query"], "q=1");
+    assert_eq!(
+        d["request_sha256"],
+        qontain::state::events::sha256_hex(body.as_bytes())
+    );
+    let recorded = d["request_body"].as_str().unwrap();
+    assert!(recorded.contains(r#""prompt":"hello""#), "{recorded}");
+    assert!(recorded.contains("<redacted>"), "{recorded}");
+    assert_eq!(d["request_truncated"], false);
+    let raw = std::fs::read_to_string(&b.events).unwrap();
+    assert!(!raw.contains(secret), "{raw}");
+    assert!(!raw.contains("agent-key"), "{raw}");
+}
+
+#[tokio::test]
+async fn record_metadata_keeps_hashes_but_no_bodies() {
+    let up = reflecting_server().await;
+    let host = format!("echo.example:{}", up.port());
+    let mut spec = spec(&[&host], "");
+    spec.record = qontain::spec::RecordMode::Metadata;
+    let mut policy = agent_policy("agent", &spec, &[]).unwrap();
+    policy.source_ips = vec!["127.0.0.1".into()];
+    let b = broker(vec![policy], &[("echo.example", up)], |b| b).await;
+    let r = reqwest::Client::new()
+        .post(format!("http://{}/egress/{host}/v1/run?q=2", b.addr))
+        .body("private prompt")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let _ = r.text().await.unwrap();
+    let events = EventLog::read_at(&b.events).unwrap();
+    let d = &events[0].detail;
+    assert_eq!(d["query"], "q=2");
+    assert_eq!(
+        d["request_sha256"],
+        qontain::state::events::sha256_hex(b"private prompt")
+    );
+    for field in ["request_body", "response_body", "request_truncated"] {
+        assert!(d.get(field).is_none(), "{field} recorded: {d}");
+    }
 }

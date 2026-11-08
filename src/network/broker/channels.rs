@@ -1,10 +1,11 @@
 //! `/channels/{channel}`: agent-to-agent messages, along declared wires
 //! only. The broker finds the wire whose source is the calling agent and
 //! whose channel matches, checks the payload against the wire's schema, and
-//! delivers it to the destination agent.
+//! delivers it to the destination agent, signed (see `wire_auth`).
 
 use super::{
-    BrokerState, UNKNOWN_AGENT, auth, deny, deny_with_detail, read_capped, relay, relay_failed,
+    BrokerState, UNKNOWN_AGENT, auth, deny, deny_with_detail, merge, read_capped, record_body,
+    recorder_failed, relay, relay_failed, wire_auth,
 };
 use crate::network::metrics::Surface;
 use crate::state::events::{EventKind, Outcome};
@@ -31,6 +32,10 @@ pub(super) async fn handle_channel(
             "broker circuit breaker tripped: channels halted",
         );
     }
+    if let Some(refused) = state.recorder_unavailable() {
+        state.metrics.denied(Surface::Channel);
+        return refused;
+    }
     if let Err(response) = auth::check(state.auth_token.as_deref(), &headers) {
         state.metrics.denied(Surface::Channel);
         return *response;
@@ -48,6 +53,12 @@ pub(super) async fn handle_channel(
         );
     };
     let agent = policy.agent();
+    let mut message = serde_json::json!({});
+    record_body(&mut message, "message", &body, policy.policy.record, None);
+    let log = |outcome, mut detail: serde_json::Value| {
+        merge(&mut detail, &message);
+        state.log(EventKind::ChannelMessage, outcome, agent, detail)
+    };
 
     let wire = state
         .wires
@@ -57,10 +68,8 @@ pub(super) async fn handle_channel(
         .cloned();
     let Some(wire) = wire else {
         tracing::warn!(%agent, %channel, "Channel denied: no declared wire");
-        state.log(
-            EventKind::ChannelMessage,
+        log(
             Outcome::DeniedNoWire,
-            agent,
             serde_json::json!({"channel": channel}),
         );
         return denied(
@@ -73,10 +82,8 @@ pub(super) async fn handle_channel(
         let parsed: serde_json::Value = match serde_json::from_slice(&body) {
             Ok(v) => v,
             Err(e) => {
-                state.log(
-                    EventKind::ChannelMessage,
+                log(
                     Outcome::RejectedNotJson,
-                    agent,
                     serde_json::json!({
                         "channel": channel, "to_agent": wire.to_agent, "error": e.to_string(),
                     }),
@@ -91,10 +98,8 @@ pub(super) async fn handle_channel(
         if !violations.is_empty() {
             tracing::warn!(%agent, %channel, ?violations, "Channel payload rejected by schema");
             state.metrics.denied(Surface::Channel);
-            state.log(
-                EventKind::ChannelMessage,
+            log(
                 Outcome::RejectedSchema,
-                agent,
                 serde_json::json!({
                     "channel": channel, "to_agent": wire.to_agent, "violations": violations,
                 }),
@@ -107,13 +112,32 @@ pub(super) async fn handle_channel(
         }
     }
 
-    let url = format!("http://{}/channels/{}", wire.to_addr, channel);
+    let path = format!("/channels/{channel}");
+    let url = format!("http://{}{path}", wire.to_addr);
     let bytes = body.len();
+    let delivery_id = uuid::Uuid::new_v4().simple().to_string();
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let signature = wire_auth::Delivery {
+        method: "POST",
+        path: &path,
+        sender: agent,
+        channel: &channel,
+        timestamp,
+        id: &delivery_id,
+        body: &body,
+    }
+    .sign(&wire.key);
     let mut request = state
         .client
         .post(&url)
-        .header("x-qontain-source-agent", agent)
-        .header("x-qontain-channel", &channel)
+        .header(wire_auth::SOURCE_HEADER, agent)
+        .header(wire_auth::CHANNEL_HEADER, &channel)
+        .header(wire_auth::TIMESTAMP_HEADER, timestamp.to_string())
+        .header(wire_auth::DELIVERY_HEADER, &delivery_id)
+        .header(wire_auth::SIGNATURE_HEADER, signature)
         .body(body);
     if let Some(ct) = headers.get(header::CONTENT_TYPE) {
         request = request.header(header::CONTENT_TYPE, ct);
@@ -121,10 +145,8 @@ pub(super) async fn handle_channel(
     let delivery_failed = |error: &dyn std::fmt::Display| {
         tracing::error!(%agent, %url, %error, "Channel delivery failed");
         state.metrics.upstream_error(Surface::Channel);
-        state.log(
-            EventKind::ChannelMessage,
+        log(
             Outcome::DeliveryFailed,
-            agent,
             serde_json::json!({"channel": channel, "to_agent": wire.to_agent, "bytes": bytes}),
         );
     };
@@ -146,13 +168,13 @@ pub(super) async fn handle_channel(
     };
 
     state.metrics.admitted(Surface::Channel);
-    state.log(
-        EventKind::ChannelMessage,
+    if !log(
         Outcome::Ok,
-        agent,
         serde_json::json!({
             "channel": channel, "to_agent": wire.to_agent, "bytes": bytes, "status": status.as_u16(),
         }),
-    );
+    ) {
+        return recorder_failed();
+    }
     relay(status, content_type, reply)
 }

@@ -43,7 +43,7 @@ directory, so root never trusts that user's files.
 |------|----------|------------|
 | `~/.qontain/state.json` | Running agents (id, pid, ports, container IP) | runtime |
 | `~/.qontain/usage.json` | Per-agent token/cost/tool/byte totals for the current run (reset when a live `run` or `compose up` has claimed the agent's name; a start refused because the name is taken leaves it alone) | egress broker (atomic write + advisory `flock`) |
-| `~/.qontain/events/<run>.jsonl` | Flight recorder (append-only, newest 100 runs kept) | broker |
+| `~/.qontain/events/<run>.jsonl` | Flight recorder (append-only and hash-chained, newest 100 runs kept; see [Flight recorder](#flight-recorder)) | broker |
 | `~/.qontain/supervisors/*.json` | Detached-supervisor registry | `compose up --detach` |
 | `~/.qontain/run/<agent>/` | One directory per live agent: a vsock microVM's own root (an overlay or copy of the cached image, with the guest helper installed in it), its broker and published-port sockets, and the name claim held while it starts. Removed when the agent stops; leftovers of crashed runs are reconciled on the next start. Native agents' writable layers live under `/run/qontain/layers/<agent>` instead. | runtime |
 | `~/.qontain/logs/` | `run-<agent>.log` for detached agents, `supervisor-*.log` for detached compose runs | `run -d`, `compose up -d` |
@@ -159,6 +159,8 @@ platform you already have.
 | `QONTAIN_BROKER_TOKEN` | When set, the broker (`run`, `compose up` and `qontain broker`) requires the token on egress, channel and tool routes, sent as `X-Qontain-Token: <token>` (what the Python, TypeScript and Rust SDKs send) or `Authorization: Bearer <token>` (proxy requests: `Proxy-Authorization`, see "Forward proxy" below); `/healthz` and `/metrics` stay open. `run` and `compose` give it to their agents as `QONTAIN_BROKER_TOKEN`; a provider SDK pointed at the broker through `ANTHROPIC_BASE_URL`/`OPENAI_BASE_URL` does not send it, so add the header to its requests. A `qontain broker` sidecar's agents set the variable themselves. Unset/empty = auth off. |
 | `QONTAIN_CONTROL_TOKEN` | Operator credential for `POST /control/breaker` (trip or reset the circuit breaker). Never give it to agents. Unset: the breaker cannot be changed over HTTP. |
 | `QONTAIN_METRICS_AUTH` | Set to `1` to also require the bearer token on `/metrics` (it exposes fleet spend/token totals). Off by default so Prometheus scraping works; needs `QONTAIN_BROKER_TOKEN`. `/healthz` is always open. |
+| `QONTAIN_EVENTS_MAX_BYTES` | Bytes one run's flight recorder log may reach before it stops recording bodies (default 256 MiB). Past it every event is still recorded, without its `*_body` fields, and one `recorder_truncated` event marks the point. |
+| `QONTAIN_RECORDER_REQUIRED` | Set to `1` to fail closed when the flight recorder cannot write: a tool call or channel message whose event cannot be written gets `503` instead of its result, an egress response whose event cannot be written is cut off, and after a failed write every egress, tool and channel request is refused with `503` until the broker restarts. Off by default: a failed write is logged and the request goes ahead. |
 | `QONTAIN_TOOL_<NAME>` | Host-side HTTP endpoint backing a broker tool (e.g. `QONTAIN_TOOL_WEB_SEARCH=http://127.0.0.1:9201`). |
 | `QONTAIN_ALLOW_ISOLATION_DOWNGRADE` | Set to `1` to let an `isolation: microvm` agent run in the namespace sandbox when this host or build cannot run microVMs (no `krun` feature or no `/dev/kvm`). qontain warns. Without it such a start fails. |
 | `QONTAIN_ALLOW_DOCKER_EGRESS` | Set to `1` to run brokered docker agents where docker cannot confine their egress (Docker Desktop on macOS). They can then bypass the broker, so its allowlist and budgets do not hold. Refused without it. |
@@ -340,3 +342,102 @@ fail-closed:
   response that reports usage is charged, a request body naming a `model`
   is charged its estimate when the response reports none, and anything else
   is free. Budgets still count tool calls and duration for every agent.
+
+## Flight recorder
+
+Each run's log is one JSON object per line. Every event carries `seq`, and
+`prev_hash`, the SHA-256 of the line before it (all zeros for the first), so
+`qontain events --verify <run>` can show a line that was edited, removed or
+reordered, or a line that is not an event; it exits non-zero when the chain
+is broken. It cannot show events cut off the end of the log, or a log
+rewritten as a whole by someone who can write `~/.qontain`: the chain makes
+tampering evident, it does not prevent it. Logs written before the chain
+existed verify as unchained.
+
+What an event keeps of the traffic is set per agent with `record:` (a
+Qontainfile's top level, a compose service, an agent of the standalone
+broker config):
+
+- `full` (the default): egress events carry the query string without
+  API-key parameters (`key`, `api_key`, `api-key`), the SHA-256 of the
+  whole request body (`request_sha256`), its first 256 KiB
+  (`request_body`, `request_truncated`) and of the response
+  (`response_body`, `response_truncated`), with a broker-held credential
+  redacted from both bodies. Tool events carry the arguments
+  (`request_*`) and the result (`response_*`); channel events carry the
+  message (`message_*`).
+- `metadata`: the same events, query and hashes, without any `*_body`
+  field. Such a run cannot be replayed.
+
+An image's own `record:` is ignored, as are its credentials: only the
+Qontainfile you run with `--file`, the compose file or the broker config
+sets it. `qontain events` prints one compact line per event; `--json` shows
+every field. The dashboard never shows bodies.
+
+## Replay
+
+`qontain compose replay <run-id>` starts the compose file's agents against
+a broker that answers egress and tool calls from the run's recording. It
+never contacts an upstream or a tool backend, reads no credentials and
+spends no budget. Wires between agents are delivered live.
+
+- **Strict** (the default): a request is answered with a recorded response
+  to the same agent, method, host and path (or tool), with the same query
+  string (API-key parameters removed) and the same request body by
+  SHA-256, in recorded order among identical requests. Anything else gets
+  `409` (`ReplayDivergence` in the SDKs) with `detail.differed`:
+  `request_body`, `query`, `no_recording` (nothing recorded, or nothing
+  left, for that target) or `unhashed_recording` (recorded before request
+  hashes existed), and a `replay_divergence` event naming the request and
+  what was expected. Strict replay detects divergence; it does not
+  generate new answers for changed requests.
+- **Loose** (`--loose`): each target's recorded responses are served in
+  order whatever was sent; when they run out the request gets `410`. This
+  is the only mode for recordings without request hashes.
+
+A response the recorder kept only in part (over 256 KiB) is refused with
+`409`, and runs recorded with `record: metadata`, or past the byte cap,
+have no bodies to replay.
+
+## Wires
+
+A wire delivers to the first port its destination publishes, on
+`127.0.0.1`: every backend needs a `ports:` mapping on a wire's target, and
+a wire to an agent without one is refused at start. Delivering to the
+agent's sandbox address instead is not implemented yet.
+
+Any local process can connect to that port, so the sender header alone
+proves nothing. Every delivery is signed:
+
+- For each run, qontain generates a random key per receiving agent and
+  passes it to that agent alone as `QONTAIN_WIRE_KEY`. Senders never get
+  it; it is not written to events, logs or state files. `QONTAIN_WIRE_KEY`
+  in a compose `env:` or a spec's `env` is an error.
+- The broker sends `x-qontain-source-agent`, `x-qontain-channel`,
+  `x-qontain-timestamp` (unix seconds), `x-qontain-delivery` (a random id)
+  and `x-qontain-signature: v1=<hex>`, the HMAC-SHA256 under the key of
+  `qontain-wire-v1`, the method, the path, the sender, the channel, the
+  timestamp, the delivery id and the hex SHA-256 of the body, joined with
+  `\n`.
+- The Python, TypeScript and Rust SDKs check the signature in constant
+  time, refuse a timestamp more than 300 seconds off, a delivery id they
+  have seen, and a repeated signed header, and answer 401 before the
+  channel handler runs. Without `QONTAIN_WIRE_KEY` they refuse every
+  delivery. An agent that does not use an SDK must do the same checks
+  itself, or it can be sent forged messages.
+- Plain request routes on the same port (`route`, `handler`) are not
+  signed: anything that can reach the port can call them.
+
+The standalone broker does not start agents, so each wire in its config
+names where its key comes from, and the operator gives the destination the
+same value as `QONTAIN_WIRE_KEY`:
+
+```yaml
+wires:
+  - from: researcher.findings
+    to: writer
+    to_addr: 10.0.0.6:8080
+    key: {from_env: WRITER_WIRE_KEY}   # or {from_file: /run/secrets/writer-wire-key}; 32+ characters
+```
+
+Wires to the same agent must use the same key source.

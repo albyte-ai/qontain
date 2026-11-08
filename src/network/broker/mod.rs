@@ -23,15 +23,17 @@ mod meter_tap;
 mod proxy;
 mod replay;
 mod tools;
+pub mod wire_auth;
 
 pub use attribution::RegistrationGuard;
 pub use auth::TOKEN_HEADER;
 pub use credentials::{Credential, RELOAD_INTERVAL as CREDENTIAL_RELOAD_INTERVAL};
 pub use host::{egress_host, host_allowed};
-pub use replay::ReplayCache;
+pub use replay::{ReplayCache, ReplayMode};
+pub use wire_auth::WireKey;
 
 use crate::network::metrics::BrokerMetrics;
-use crate::spec::Budget;
+use crate::spec::{Budget, RecordMode};
 use crate::state::events::{EventKind, EventLog, Outcome};
 use crate::state::usage::UsageStore;
 use anyhow::Result;
@@ -55,6 +57,8 @@ pub struct Wire {
     /// Optional payload contract. Non-conforming messages are rejected
     /// with 422 before delivery and recorded in the flight recorder.
     pub schema: Option<serde_json::Value>,
+    /// Signs each delivery; only the destination agent holds it.
+    pub key: WireKey,
 }
 
 /// Per-agent egress policy registered with the broker at agent start.
@@ -77,6 +81,8 @@ pub struct AgentPolicy {
     /// `host/path-prefix` endpoints of known providers this agent may call
     /// under a token or cost budget although the broker cannot meter them.
     pub unmetered: Vec<String>,
+    /// What the flight recorder keeps of this agent's requests.
+    pub record: RecordMode,
 }
 
 /// The agent label for requests no registered agent can be found for. Agent
@@ -120,6 +126,8 @@ struct BrokerState {
     tunnels: Arc<inflight::InFlight>,
     tunnel_idle: std::time::Duration,
     tunnel_max: std::time::Duration,
+    /// Refuse what cannot be recorded (`QONTAIN_RECORDER_REQUIRED=1`).
+    recorder_required: bool,
     /// Test-only host -> address overrides; see `with_test_resolution`.
     resolve_overrides: Vec<(String, SocketAddr)>,
 }
@@ -141,10 +149,27 @@ fn upstream_client(resolve: &[(String, SocketAddr)]) -> reqwest::Client {
 }
 
 impl BrokerState {
-    fn log(&self, kind: EventKind, outcome: Outcome, agent: &str, detail: serde_json::Value) {
-        if let Some(log) = self.events.get() {
-            log.append(kind, outcome, agent, detail);
-        }
+    /// Record an event. False if it was not recorded and the recorder is
+    /// required, in which case the caller must not report success.
+    fn log(
+        &self,
+        kind: EventKind,
+        outcome: Outcome,
+        agent: &str,
+        detail: serde_json::Value,
+    ) -> bool {
+        let recorded = self
+            .events
+            .get()
+            .is_some_and(|log| log.try_append(kind, outcome, agent, detail).is_ok());
+        recorded || !self.recorder_required
+    }
+
+    /// The refusal for every request while a required recorder cannot
+    /// write.
+    fn recorder_unavailable(&self) -> Option<Response<Body>> {
+        let healthy = self.events.get().is_some_and(|log| log.healthy());
+        (self.recorder_required && !healthy).then(recorder_failed)
     }
 
     fn is_tripped(&self) -> bool {
@@ -195,6 +220,8 @@ impl EgressBroker {
                 tunnels: Arc::default(),
                 tunnel_idle: proxy::DEFAULT_TUNNEL_IDLE,
                 tunnel_max: proxy::DEFAULT_TUNNEL_MAX,
+                recorder_required: std::env::var("QONTAIN_RECORDER_REQUIRED")
+                    .is_ok_and(|v| v == "1"),
                 resolve_overrides: Vec::new(),
             }),
         }
@@ -267,6 +294,13 @@ impl EgressBroker {
         let state = self.configure();
         state.tunnel_idle = idle;
         state.tunnel_max = max;
+        self
+    }
+
+    /// Refuse requests, with 503, whose events the flight recorder cannot
+    /// write. Default: `QONTAIN_RECORDER_REQUIRED=1`.
+    pub fn with_recorder_required(mut self, required: bool) -> Self {
+        self.configure().recorder_required = required;
         self
     }
 
@@ -483,6 +517,14 @@ fn deny(status: StatusCode, message: &str) -> Response<Body> {
     )
 }
 
+fn recorder_failed() -> Response<Body> {
+    deny(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "flight recorder unavailable: this broker refuses what it cannot record \
+         (QONTAIN_RECORDER_REQUIRED=1)",
+    )
+}
+
 fn deny_with_detail(
     status: StatusCode,
     message: &str,
@@ -504,6 +546,44 @@ fn deny_body(status: StatusCode, body: serde_json::Value) -> Response<Body> {
         axum::http::HeaderValue::from_static("application/json"),
     );
     response
+}
+
+/// Add `{name}_sha256` of the whole body to an event's detail and, under
+/// `record: full`, its first [`MAX_RECORDED_BODY`] bytes as `{name}_body`
+/// (with a held credential redacted) and `{name}_truncated`.
+fn record_body(
+    detail: &mut serde_json::Value,
+    name: &str,
+    body: &[u8],
+    mode: RecordMode,
+    credential: Option<&Credential>,
+) {
+    let Some(map) = detail.as_object_mut() else {
+        return;
+    };
+    map.insert(
+        format!("{name}_sha256"),
+        crate::state::events::sha256_hex(body).into(),
+    );
+    if mode.is_full() {
+        let head = String::from_utf8_lossy(&body[..body.len().min(MAX_RECORDED_BODY)]);
+        let head = match credential {
+            Some(c) => c.redact(&head).into_owned(),
+            None => head.into_owned(),
+        };
+        map.insert(format!("{name}_body"), head.into());
+        map.insert(
+            format!("{name}_truncated"),
+            (body.len() > MAX_RECORDED_BODY).into(),
+        );
+    }
+}
+
+/// Copy `extra`'s fields into `detail`.
+fn merge(detail: &mut serde_json::Value, extra: &serde_json::Value) {
+    if let (Some(detail), Some(extra)) = (detail.as_object_mut(), extra.as_object()) {
+        detail.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
 }
 
 /// Why a buffered relay (tool backend, destination agent) failed.

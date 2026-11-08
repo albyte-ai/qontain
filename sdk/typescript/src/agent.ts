@@ -1,13 +1,86 @@
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { createServer, type IncomingHttpHeaders, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 
 export const HEALTH_PATH = "/health";
 export const SOURCE_HEADER = "x-qontain-source-agent";
+export const CHANNEL_HEADER = "x-qontain-channel";
+export const TIMESTAMP_HEADER = "x-qontain-timestamp";
+export const DELIVERY_HEADER = "x-qontain-delivery";
+export const SIGNATURE_HEADER = "x-qontain-signature";
+export const WIRE_KEY_ENV = "QONTAIN_WIRE_KEY";
+export const MAX_SKEW_SECS = 300;
 export const MAX_BODY_BYTES = 8 << 20;
 
 export type Handler = (body: unknown) => unknown | Promise<unknown>;
 export type ChannelHandler = (message: unknown, sourceAgent: string | undefined) => unknown | Promise<unknown>;
 
-type Route = (body: unknown, source: string | undefined) => unknown | Promise<unknown>;
+type Route = {
+  signed: boolean;
+  fn: (body: unknown, source: string | undefined) => unknown | Promise<unknown>;
+};
+
+/** The signature the broker sends with a wire delivery. */
+export function signDelivery(
+  key: string,
+  method: string,
+  path: string,
+  sender: string,
+  channel: string,
+  timestamp: string,
+  delivery: string,
+  body: Uint8Array,
+): string {
+  const bodyHash = createHash("sha256").update(body).digest("hex");
+  const canonical = ["qontain-wire-v1", method, path, sender, channel, timestamp, delivery, bodyHash].join("\n");
+  return `v1=${createHmac("sha256", key).update(canonical).digest("hex")}`;
+}
+
+/**
+ * Checks that a delivery was signed by the broker with this agent's wire
+ * key, recently, and not seen before.
+ */
+export class WireVerifier {
+  readonly #key: string | undefined;
+  readonly #seen = new Map<string, number>();
+
+  constructor(key: string | undefined) {
+    this.#key = key || undefined;
+  }
+
+  /** undefined if the delivery is authentic, else why it is refused. */
+  check(
+    method: string,
+    path: string,
+    headers: IncomingHttpHeaders,
+    body: Uint8Array,
+    nowSecs = Date.now() / 1000,
+  ): string | undefined {
+    if (this.#key === undefined) return `${WIRE_KEY_ENV} is not set: wire deliveries cannot be verified`;
+    const [sender, channel, timestamp, delivery, signature] = [
+      SOURCE_HEADER,
+      CHANNEL_HEADER,
+      TIMESTAMP_HEADER,
+      DELIVERY_HEADER,
+      SIGNATURE_HEADER,
+    ].map((h) => single(headers[h]));
+    if (!sender || !channel || !timestamp || !delivery || !signature) return "unsigned wire delivery";
+    if (!/^[0-9]+$/.test(timestamp)) return "invalid wire delivery timestamp";
+    if (Math.abs(nowSecs - Number(timestamp)) > MAX_SKEW_SECS) return "stale wire delivery";
+    const expected = Buffer.from(signDelivery(this.#key, method, path, sender, channel, timestamp, delivery, body));
+    const given = Buffer.from(signature);
+    if (expected.length !== given.length || !timingSafeEqual(expected, given)) {
+      return "invalid wire delivery signature";
+    }
+    for (const [id, at] of this.#seen) if (nowSecs - at > 2 * MAX_SKEW_SECS) this.#seen.delete(id);
+    if (this.#seen.has(delivery)) return "replayed wire delivery";
+    this.#seen.set(delivery, nowSecs);
+    return undefined;
+  }
+}
+
+function single(value: string | string[] | undefined): string | undefined {
+  return Array.isArray(value) ? value[0] : value;
+}
 
 /** Throw from a handler to reply `status` with `message` to the caller. */
 export class AgentError extends Error {
@@ -23,41 +96,48 @@ export class AgentError extends Error {
 /**
  * HTTP server for an agent's declared ports: request handlers, wire
  * (channel) receivers, and the `/health` endpoint qontain probes.
+ *
+ * Channel deliveries are verified with `wireKey` (default: the
+ * `QONTAIN_WIRE_KEY` qontain sets) before the handler runs; without a key
+ * every delivery is refused.
  */
 export class Agent {
   readonly name: string;
   readonly port: number;
   private readonly routes = new Map<string, Route>();
+  readonly #verifier: WireVerifier;
 
-  constructor(name: string, port = 8080) {
+  constructor(name: string, port = 8080, wireKey: string | undefined = process.env[WIRE_KEY_ENV]) {
     this.name = name;
     this.port = port;
+    this.#verifier = new WireVerifier(wireKey);
   }
 
   /** Register `fn(body) -> reply` for POST `path`. */
   route(path: string, fn: Handler): this {
-    this.add(path, (body) => fn(body));
+    this.add(path, { signed: false, fn: (body) => fn(body) });
     return this;
   }
 
   /** Register `fn(message, sourceAgent) -> reply` for wire channel `name`. */
   channel(name: string, fn: ChannelHandler): this {
-    this.add(`/channels/${name}`, fn);
+    this.add(`/channels/${name}`, { signed: true, fn });
     return this;
   }
 
-  private add(path: string, fn: Route): void {
+  private add(path: string, route: Route): void {
     if (!path.startsWith("/")) throw new Error(`handler path "${path}" must start with '/'`);
     if (path === HEALTH_PATH) throw new Error(`handler path "${HEALTH_PATH}" is reserved for the health check`);
     if (this.routes.has(path)) throw new Error(`duplicate handler path "${path}"`);
-    this.routes.set(path, fn);
+    this.routes.set(path, route);
   }
 
   /** Start listening; resolves once bound (port 0 picks a free port). */
   listen(port = this.port, host = "0.0.0.0"): Promise<Server> {
     const routes = new Map(this.routes);
+    const verifier = this.#verifier;
     const server = createServer((req, res) => {
-      handle(routes, req, res).catch((e: unknown) => {
+      handle(routes, verifier, req, res).catch((e: unknown) => {
         if (e instanceof AgentError) return replyError(res, e.status, e.message);
         console.error(`qontain agent: handler for ${req.url} failed:`, e);
         replyError(res, 500, "internal error");
@@ -70,7 +150,12 @@ export class Agent {
   }
 }
 
-async function handle(routes: Map<string, Route>, req: IncomingMessage, res: ServerResponse): Promise<void> {
+async function handle(
+  routes: Map<string, Route>,
+  verifier: WireVerifier,
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<void> {
   const path = (req.url ?? "/").split("?")[0];
   if (req.method === "GET" && path === HEALTH_PATH) return reply(res, 200, "ok", "text/plain");
   const route = req.method === "POST" ? routes.get(path) : undefined;
@@ -82,8 +167,16 @@ async function handle(routes: Map<string, Route>, req: IncomingMessage, res: Ser
     res.on("finish", () => req.socket.destroy());
     return replyError(res, 413, `request body over ${MAX_BODY_BYTES} bytes`);
   }
-  const source = req.headers[SOURCE_HEADER];
-  const result = await route(decode(raw), Array.isArray(source) ? source[0] : source);
+  let source: string | undefined;
+  if (route.signed) {
+    const refused = verifier.check("POST", path, req.headers, raw);
+    if (refused !== undefined) {
+      console.warn(`qontain agent: refused a wire delivery to ${path}: ${refused}`);
+      return replyError(res, 401, refused);
+    }
+    source = single(req.headers[SOURCE_HEADER]);
+  }
+  const result = await route.fn(decode(raw), source);
 
   if (result === undefined || result === null) return reply(res, 204, "", "text/plain");
   if (result instanceof Uint8Array) return reply(res, 200, result, "application/octet-stream");

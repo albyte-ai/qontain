@@ -34,6 +34,8 @@ export class BrokerAuthError extends BrokerDenied {}
 export class PolicyDenied extends BrokerDenied {}
 /** Replay mode has no more recorded responses for this agent. */
 export class ReplayExhausted extends BrokerDenied {}
+/** Strict replay has no recorded response to this request (`detail.differed` says why), or only a truncated one. */
+export class ReplayDivergence extends BrokerDenied {}
 /** The channel message does not match the wire's JSON schema. */
 export class SchemaViolation extends BrokerDenied {}
 /** Token, cost or tool-call budget is used up. */
@@ -62,6 +64,7 @@ export class BrokerNotConfigured extends BrokerError {
 const BY_STATUS: Record<number, typeof BrokerDenied> = {
   401: BrokerAuthError,
   403: PolicyDenied,
+  409: ReplayDivergence,
   410: ReplayExhausted,
   422: SchemaViolation,
   429: BudgetExceeded,

@@ -45,8 +45,9 @@ fn check_bind(addr: SocketAddr, auth_on: bool, insecure_public_bind: bool) -> an
 }
 
 /// Register a config's agents and wires on a broker. Every agent's
-/// credentials are read from this process's environment or files first, so
-/// a missing secret fails the start before anything is registered.
+/// credentials and every wire key are read from this process's environment
+/// or files first, so a missing secret fails the start before anything is
+/// registered.
 pub async fn apply_config(config: &BrokerConfig, broker: &EgressBroker) -> anyhow::Result<()> {
     let mut policies = Vec::with_capacity(config.agents.len());
     for agent in &config.agents {
@@ -63,22 +64,29 @@ pub async fn apply_config(config: &BrokerConfig, broker: &EgressBroker) -> anyho
             tools_allowed: agent.tools.clone(),
             credentials,
             unmetered: agent.unmetered.clone(),
+            record: agent.record,
+        });
+    }
+    let mut wires = Vec::with_capacity(config.wires.len());
+    for wire in &config.wires {
+        let (from_agent, channel) = parse_wire_source(&wire.from)?;
+        wires.push(Wire {
+            from_agent: from_agent.to_string(),
+            channel,
+            to_agent: wire.to.clone(),
+            to_addr: wire.to_addr.clone(),
+            schema: wire.schema.clone(),
+            key: wire
+                .key
+                .resolve()
+                .map_err(|e| anyhow::anyhow!("wire '{}': {e}", wire.from))?,
         });
     }
     for policy in policies {
         broker.try_register(policy).await?;
     }
-    for wire in &config.wires {
-        let (from_agent, channel) = parse_wire_source(&wire.from)?;
-        broker
-            .try_add_wire(Wire {
-                from_agent: from_agent.to_string(),
-                channel,
-                to_agent: wire.to.clone(),
-                to_addr: wire.to_addr.clone(),
-                schema: wire.schema.clone(),
-            })
-            .await?;
+    for wire in wires {
+        broker.try_add_wire(wire).await?;
     }
     Ok(())
 }
@@ -199,6 +207,7 @@ mod tests {
             budget: None,
             credentials: Default::default(),
             unmetered: vec![],
+            record: Default::default(),
         };
         let shared_ip = BrokerConfig {
             agents: vec![agent("a"), agent("b")],
@@ -209,11 +218,17 @@ mod tests {
         let err = apply_config(&shared_ip, &broker).await.unwrap_err();
         assert!(format!("{err:#}").contains("10.0.0.5"), "{err:#}");
 
+        let key_file = dir.path().join("wire.key");
+        std::fs::write(&key_file, "k".repeat(32)).unwrap();
         let wire = || qontain::spec::broker::WireConfig {
             from: "a.out".into(),
             to: "b".into(),
             to_addr: "127.0.0.1:9".into(),
             schema: None,
+            key: qontain::spec::broker::WireKeySource {
+                from_env: None,
+                from_file: Some(key_file.to_string_lossy().into_owned()),
+            },
         };
         let duplicate_wire = BrokerConfig {
             agents: vec![],
@@ -363,6 +378,9 @@ mod tests {
             let app = axum::Router::new().fallback(|| async { "delivered" });
             axum::serve(inbox, app).await.unwrap();
         });
+        let key_file = dir.path().join("coder.key");
+        std::fs::write(&key_file, "k".repeat(32)).unwrap();
+        let key_file = key_file.display();
         let cfg = BrokerConfig::parse(&format!(
             r#"
 agents:
@@ -374,6 +392,7 @@ wires:
   - from: researcher.findings
     to: coder
     to_addr: "{inbox_addr}"
+    key: {{from_file: "{key_file}"}}
     schema:
       type: object
       required: [topic]

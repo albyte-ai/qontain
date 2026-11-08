@@ -1,7 +1,10 @@
 //! `/tools/{tool}`: tool calls, checked against the agent's `tools_allowed`
 //! and `max_tool_calls`, dispatched to the tool's host-side HTTP backend.
 
-use super::{BrokerState, UNKNOWN_AGENT, auth, deny, read_capped, relay, relay_failed};
+use super::{
+    BrokerState, UNKNOWN_AGENT, auth, deny, merge, read_capped, record_body, recorder_failed,
+    relay, relay_failed, replay,
+};
 use crate::network::metrics::Surface;
 use crate::state::events::{EventKind, Outcome};
 use axum::body::{Body, Bytes};
@@ -41,6 +44,10 @@ pub(super) async fn handle_tool(
             "broker circuit breaker tripped: tools halted",
         );
     }
+    if let Some(refused) = state.recorder_unavailable() {
+        state.metrics.denied(Surface::Tool);
+        return refused;
+    }
     if let Err(response) = auth::check(state.auth_token.as_deref(), &headers) {
         state.metrics.denied(Surface::Tool);
         return *response;
@@ -58,8 +65,12 @@ pub(super) async fn handle_tool(
         );
     };
     let agent = policy.agent();
-    let log = |outcome, detail: serde_json::Value| {
-        state.log(EventKind::ToolCall, outcome, agent, detail);
+    let record = policy.policy.record;
+    let mut arguments = serde_json::json!({});
+    record_body(&mut arguments, "request", &body, record, None);
+    let log = |outcome, mut detail: serde_json::Value| {
+        merge(&mut detail, &arguments);
+        state.log(EventKind::ToolCall, outcome, agent, detail)
     };
 
     if !policy.policy.tools_allowed.iter().any(|t| t == &tool) {
@@ -69,6 +80,29 @@ pub(super) async fn handle_tool(
             StatusCode::FORBIDDEN,
             "tool not in this agent's tools_allowed list",
         );
+    }
+
+    // Replay never calls the backend, and spends nothing.
+    if let Some(cache) = state.replay.get() {
+        let sha256 = arguments["request_sha256"].as_str().unwrap_or_default();
+        let request = replay::Request {
+            sha256,
+            query: None,
+        };
+        let found = cache.tool(agent, &tool, &request);
+        match &found {
+            Ok(_) => state.metrics.admitted(Surface::Tool),
+            Err(divergence) => {
+                state.metrics.denied(Surface::Tool);
+                replay::record_divergence(
+                    &state,
+                    agent,
+                    serde_json::json!({"surface": "tool", "tool": tool, "request_sha256": sha256}),
+                    divergence,
+                );
+            }
+        }
+        return replay::respond(found);
     }
 
     // Resolve the backend before reserving: a call that cannot be dispatched
@@ -127,9 +161,14 @@ pub(super) async fn handle_tool(
 
     state.usage.commit_tool_call(agent, reservation);
     state.metrics.admitted(Surface::Tool);
-    log(
-        Outcome::Ok,
-        serde_json::json!({"tool": tool, "status": status.as_u16()}),
-    );
+    let mut detail = serde_json::json!({
+        "tool": tool,
+        "status": status.as_u16(),
+        "content_type": content_type.as_ref().and_then(|ct| ct.to_str().ok()),
+    });
+    record_body(&mut detail, "response", &reply, record, None);
+    if !log(Outcome::Ok, detail) {
+        return recorder_failed();
+    }
     relay(status, content_type, reply)
 }

@@ -20,12 +20,26 @@ from qontain import (
     BrokerUnavailable,
     BudgetExceeded,
     PolicyDenied,
+    ReplayDivergence,
     ReplayExhausted,
     SchemaViolation,
     ToolUnavailable,
     UpstreamError,
 )
-from qontain.agent import MAX_BODY_BYTES
+from qontain.agent import MAX_BODY_BYTES, sign_delivery
+
+WIRE_KEY = "qontain-test-wire-key-0123456789abcdef"
+
+
+def signed_headers(path, body, key=WIRE_KEY, sender="coder", channel="findings", timestamp=None, delivery="d-1"):
+    timestamp = str(int(time.time()) if timestamp is None else timestamp)
+    return {
+        "x-qontain-source-agent": sender,
+        "x-qontain-channel": channel,
+        "x-qontain-timestamp": timestamp,
+        "x-qontain-delivery": delivery,
+        "x-qontain-signature": sign_delivery(key, "POST", path, sender, channel, timestamp, delivery, body),
+    }
 
 
 def denial(status, message, detail=None):
@@ -118,6 +132,7 @@ class BrokerTest(unittest.TestCase):
             "/tools/e": (denial(501, "no backend"), ToolUnavailable),
             "/tools/f": (denial(503, "circuit breaker tripped"), BrokerUnavailable),
             "/tools/g": (denial(410, "replay exhausted"), ReplayExhausted),
+            "/tools/j": (denial(409, "replay divergence", {"differed": "query"}), ReplayDivergence),
             "/tools/h": (denial(502, "backend failed"), UpstreamError),
             "/tools/i": (denial(418, "unknown"), BrokerDenied),
         }
@@ -188,7 +203,7 @@ class AgentTest(unittest.TestCase):
         return response.status, response.read()
 
     def test_health_routes_and_channels(self):
-        agent = Agent("researcher")
+        agent = Agent("researcher", wire_key=WIRE_KEY)
 
         @agent.route("/run")
         def run(body):
@@ -229,10 +244,69 @@ class AgentTest(unittest.TestCase):
         status, body, _ = self.request(url + "/refuse", b"{}")
         self.assertEqual((status, json.loads(body)["error"]["message"]), (422, "need a topic"))
         status, body, _ = self.request(
-            url + "/channels/findings", b'{"n": 2}', {"x-qontain-source-agent": "coder"}
+            url + "/channels/findings", b'{"n": 2}', signed_headers("/channels/findings", b'{"n": 2}')
         )
         self.assertEqual(json.loads(body), {"from": "coder", "got": {"n": 2}})
         self.assertEqual(self.request(url + "/missing", b"")[0], 404)
+
+    def test_signature_matches_the_shared_test_vector(self):
+        self.assertEqual(
+            sign_delivery(WIRE_KEY, "POST", "/channels/findings", "researcher", "findings", "1700000000", "d-1", b'{"topic":"x"}'),
+            "v1=34860db2b4498bdc98fb9bd4cce18c7208ae6e9c03caf35dc5d4e668980a9882",
+        )
+
+    def test_forged_unsigned_stale_and_replayed_deliveries_are_refused(self):
+        calls = []
+        agent = Agent("writer", wire_key=WIRE_KEY)
+        agent.channel("findings")(lambda message, source: calls.append((message, source)) or {"ok": True})
+        url = self.start(agent) + "/channels/findings"
+        path, body = "/channels/findings", b'{"n": 1}'
+
+        def refused(headers, data=body):
+            with self.assertLogs("qontain.agent", "WARNING"):
+                status, reply, _ = self.request(url, data, headers)
+            return status, json.loads(reply)["error"]["message"]
+
+        self.assertEqual(refused({"x-qontain-source-agent": "researcher"}), (401, "unsigned wire delivery"))
+        forged = signed_headers(path, body, key="an-attacker-guess-0123456789abcdef")
+        self.assertEqual(refused(forged), (401, "invalid wire delivery signature"))
+        spoofed = signed_headers(path, body, delivery="d-2")
+        spoofed["x-qontain-source-agent"] = "boss"
+        self.assertEqual(refused(spoofed)[1], "invalid wire delivery signature")
+        tampered = signed_headers(path, body, delivery="d-3")
+        self.assertEqual(refused(tampered, b'{"n": 2}')[1], "invalid wire delivery signature")
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        self.addCleanup(conn.close)
+        conn.putrequest("POST", path)
+        for name, value in [*signed_headers(path, body, delivery="d-7").items(), ("x-qontain-source-agent", "boss")]:
+            conn.putheader(name, value)
+        conn.putheader("content-length", str(len(body)))
+        conn.endheaders(body)
+        with self.assertLogs("qontain.agent", "WARNING"):
+            self.assertEqual(conn.getresponse().status, 401)
+        stale = signed_headers(path, body, timestamp=int(time.time()) - 301, delivery="d-4")
+        self.assertEqual(refused(stale)[1], "stale wire delivery")
+        elsewhere = signed_headers("/channels/other", body, delivery="d-5")
+        self.assertEqual(refused(elsewhere)[1], "invalid wire delivery signature")
+        self.assertEqual(calls, [])
+
+        good = signed_headers(path, body, delivery="d-6")
+        self.assertEqual(self.request(url, body, good)[0], 200)
+        self.assertEqual(refused(good)[1], "replayed wire delivery")
+        self.assertEqual(calls, [({"n": 1}, "coder")])
+
+    def test_without_a_wire_key_every_delivery_is_refused_but_routes_work(self):
+        agent = Agent("writer", wire_key="")
+        agent.channel("findings")(lambda message, source: self.fail("handler ran"))
+        agent.route("/run")(lambda body: {"ok": True})
+        url = self.start(agent)
+        with self.assertLogs("qontain.agent", "WARNING"):
+            headers = signed_headers("/channels/findings", b"{}")
+            status, reply, _ = self.request(url + "/channels/findings", b"{}", headers)
+        self.assertEqual(status, 401)
+        self.assertIn("QONTAIN_WIRE_KEY", json.loads(reply)["error"]["message"])
+        self.assertEqual(self.request(url + "/run", b"{}")[0], 200)
+        self.assertNotIn(WIRE_KEY, repr(Agent("a", wire_key=WIRE_KEY).__dict__))
 
     def test_bad_and_oversized_bodies_are_refused(self):
         agent = Agent("a")
