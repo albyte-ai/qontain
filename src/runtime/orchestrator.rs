@@ -1,5 +1,5 @@
-use crate::network::broker::ReplayCache;
 use crate::network::broker::wire_auth::WIRE_KEY_ENV;
+use crate::network::broker::{ReplayCache, ReplayMode};
 use crate::runtime::broker_session::{self, BrokerSession};
 use crate::runtime::budget_monitor::{self, BudgetMonitor, MonitoredAgent};
 use crate::runtime::signals::StopSignals;
@@ -74,13 +74,24 @@ impl Orchestrator {
     /// Re-run a topology against the recorded responses of a prior run.
     /// No live upstream traffic: the broker serves the flight-recorder
     /// contents in original order.
-    pub async fn replay(&self, compose: &ComposeSpec, run_id: &str, detach: bool) -> Result<()> {
+    pub async fn replay(
+        &self,
+        compose: &ComposeSpec,
+        run_id: &str,
+        mode: ReplayMode,
+        detach: bool,
+    ) -> Result<()> {
         let events = crate::state::events::EventLog::read(run_id)?;
-        let cache = ReplayCache::from_events(&events);
+        let cache = ReplayCache::from_events(&events, mode);
         println!(
-            "  Replaying run {} ({} recorded events)",
+            "  Replaying run {} ({} recorded events, {})",
             run_id,
-            events.len()
+            events.len(),
+            match mode {
+                ReplayMode::Strict =>
+                    "strict: a request that differs from the recording is refused",
+                ReplayMode::Loose => "loose: recorded responses in order",
+            }
         );
         self.run_until_stopped(compose, Some(cache), detach).await
     }
@@ -111,12 +122,13 @@ impl Orchestrator {
         compose: &ComposeSpec,
         compose_file: &str,
         replay_run: Option<&str>,
+        replay_mode: ReplayMode,
     ) -> Result<()> {
         let mut signals = StopSignals::register()?;
         let replay = match replay_run {
             Some(run_id) => {
                 let events = crate::state::events::EventLog::read(run_id)?;
-                Some(ReplayCache::from_events(&events))
+                Some(ReplayCache::from_events(&events, replay_mode))
             }
             None => None,
         };

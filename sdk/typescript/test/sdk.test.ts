@@ -15,6 +15,7 @@ import {
   BrokerUnavailable,
   BudgetExceeded,
   PolicyDenied,
+  ReplayDivergence,
   ReplayExhausted,
   SchemaViolation,
   ToolUnavailable,
@@ -146,6 +147,7 @@ describe("Broker", () => {
       e: [denial(501, "no backend"), ToolUnavailable],
       f: [denial(503, "circuit breaker tripped"), BrokerUnavailable],
       g: [denial(410, "replay exhausted"), ReplayExhausted],
+      j: [denial(409, "replay divergence", { differed: "request_body" }), ReplayDivergence],
       h: [denial(502, "backend failed"), UpstreamError],
       i: [denial(418, "unknown"), BrokerDenied],
     };

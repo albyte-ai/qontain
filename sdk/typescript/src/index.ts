@@ -9,6 +9,7 @@ export {
   BrokerUnavailable,
   BudgetExceeded,
   PolicyDenied,
+  ReplayDivergence,
   ReplayExhausted,
   SchemaViolation,
   ToolUnavailable,

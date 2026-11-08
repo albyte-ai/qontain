@@ -18,6 +18,9 @@ pub enum DenialKind {
     Policy,
     /// Replay mode has no more recorded responses (410).
     ReplayExhausted,
+    /// Strict replay has no recorded response to this request, or only a
+    /// truncated one (409).
+    ReplayDivergence,
     /// Message fails the wire's JSON schema (422).
     Schema,
     /// Token, cost or tool-call budget used up (429).
@@ -37,6 +40,7 @@ impl DenialKind {
         match status {
             401 => Self::Auth,
             403 => Self::Policy,
+            409 => Self::ReplayDivergence,
             410 => Self::ReplayExhausted,
             422 => Self::Schema,
             429 => Self::Budget,

@@ -32,8 +32,9 @@ LLM SDKs need no changes: qontain sets `ANTHROPIC_BASE_URL` and
 `OPENAI_BASE_URL` to the broker. For other APIs use
 `broker.egressUrl("api.example.com", "v1/items")`.
 
-Errors: `BrokerAuthError` (401), `PolicyDenied` (403), `ReplayExhausted` (410),
-`SchemaViolation` (422, `detail` has the reason), `BudgetExceeded` (429),
+Errors: `BrokerAuthError` (401), `PolicyDenied` (403), `ReplayDivergence`
+(409, strict replay has no recorded response to this request; `detail.differed`
+says why), `ReplayExhausted` (410), `SchemaViolation` (422, `detail` has the reason), `BudgetExceeded` (429),
 `ToolUnavailable` (501), `UpstreamError` (502), `BrokerUnavailable` (503). All
 extend `BrokerDenied` (`isDenial` is true) and `BrokerError`, which is also
 thrown as-is for error statuses that did not come from broker policy.

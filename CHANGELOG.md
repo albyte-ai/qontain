@@ -122,6 +122,12 @@ first commit.
   `recorder_truncated` event), and a fail-closed mode
   (`QONTAIN_RECORDER_REQUIRED=1`) that refuses with 503 what cannot be
   recorded.
+- Replay is offline for tools too, and strict by default: `compose replay`
+  answers tool calls from the recording instead of calling the backend,
+  and answers egress and tool calls only when the query and request body
+  match the recording, refusing anything else with 409 and a
+  `replay_divergence` event. **Breaking**: `--loose` restores the old
+  ordered matching. The SDKs map 409 to `ReplayDivergence`.
 - The flight recorder keeps what the agent sent: the query string without
   API-key parameters, the request body's SHA-256 and first 256 KiB (with
   held credentials redacted), tool arguments and results, and wire

@@ -20,6 +20,7 @@ from qontain import (
     BrokerUnavailable,
     BudgetExceeded,
     PolicyDenied,
+    ReplayDivergence,
     ReplayExhausted,
     SchemaViolation,
     ToolUnavailable,
@@ -131,6 +132,7 @@ class BrokerTest(unittest.TestCase):
             "/tools/e": (denial(501, "no backend"), ToolUnavailable),
             "/tools/f": (denial(503, "circuit breaker tripped"), BrokerUnavailable),
             "/tools/g": (denial(410, "replay exhausted"), ReplayExhausted),
+            "/tools/j": (denial(409, "replay divergence", {"differed": "query"}), ReplayDivergence),
             "/tools/h": (denial(502, "backend failed"), UpstreamError),
             "/tools/i": (denial(418, "unknown"), BrokerDenied),
         }

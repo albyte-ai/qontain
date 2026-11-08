@@ -3,7 +3,7 @@
 
 use super::{
     BrokerState, UNKNOWN_AGENT, auth, deny, merge, read_capped, record_body, recorder_failed,
-    relay, relay_failed,
+    relay, relay_failed, replay,
 };
 use crate::network::metrics::Surface;
 use crate::state::events::{EventKind, Outcome};
@@ -80,6 +80,29 @@ pub(super) async fn handle_tool(
             StatusCode::FORBIDDEN,
             "tool not in this agent's tools_allowed list",
         );
+    }
+
+    // Replay never calls the backend, and spends nothing.
+    if let Some(cache) = state.replay.get() {
+        let sha256 = arguments["request_sha256"].as_str().unwrap_or_default();
+        let request = replay::Request {
+            sha256,
+            query: None,
+        };
+        let found = cache.tool(agent, &tool, &request);
+        match &found {
+            Ok(_) => state.metrics.admitted(Surface::Tool),
+            Err(divergence) => {
+                state.metrics.denied(Surface::Tool);
+                replay::record_divergence(
+                    &state,
+                    agent,
+                    serde_json::json!({"surface": "tool", "tool": tool, "request_sha256": sha256}),
+                    divergence,
+                );
+            }
+        }
+        return replay::respond(found);
     }
 
     // Resolve the backend before reserving: a call that cannot be dispatched
