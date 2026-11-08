@@ -316,6 +316,11 @@ Limitations:
   allowlisted API hosts. Anything passed with `-e` or `env:` is readable by
   the agent, and hosts without a configured credential get the agent's own
   headers.
+- **Proxy tunnels are not metered.** Through `HTTPS_PROXY` an agent can
+  send anything to an allowlisted host over TLS the broker cannot read:
+  the allowlist bounds where data goes, not what. Only known LLM provider
+  hosts are kept off tunnels, and only when a budget or credential would
+  otherwise be bypassed.
 - **Read-only volumes on macOS are enforced in the guest.** On Linux the
   host enforces `:ro`; on macOS the guest kernel does, with the agent
   running under `no_new_privs`.
@@ -340,6 +345,13 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
   the broker cannot meter (batch APIs, file uploads) is refused with `403`
   unless listed in `permissions.network.unmetered`. Each budgeted agent may
   have at most 16 requests in flight (`budget.max_concurrent_requests`).
+- **Forward proxy.** Brokered agents get `HTTPS_PROXY`, `HTTP_PROXY` and
+  `NO_PROXY` pointing at the broker, so pip, npm, curl and the like reach
+  allowlisted hosts (port 443, or a listed `host:port`) through a CONNECT
+  tunnel. A tunnel is attributed, allowlisted, capped and recorded, but
+  not metered, and never reaches a private or link-local address. A known
+  provider host is not tunnelled for an agent with a token or cost budget
+  or a held credential for it: those calls must use the base URL.
 - **Kill switches.** `qontain kill-all` stops every agent on a host. A circuit
   breaker halts all egress at a combined spend ceiling (`max_total_cost_usd`
   in a compose file or the broker config) and can be reset only with the

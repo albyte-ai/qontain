@@ -156,7 +156,7 @@ platform you already have.
 | `QONTAIN_SUBNET` | The /16 native and microVM agents get their addresses from (default `10.200.0.0/16`): agent *n* gets `<a>.<b>.<n>.0/24`, and `<a>.<b>.0.1` on `qontain0` is the broker. Agents are never forwarded to anything in it. Must be a /16 that is not loopback, link-local or multicast; qontain refuses to start an agent when it overlaps a route on this host (other than the default route and qontain's own interfaces), naming the route. Set it to a range your network does not use, e.g. `172.31.0.0/16`, and use the same value for every qontain process on the host. |
 | `QONTAIN_MAX_REQUEST_BYTES` | Max inbound egress request body (default 32 MB). Raise for very large vision/context requests; bounds per-request memory. |
 | `QONTAIN_LOG_FORMAT` | Set to `json` for structured JSON logs (log aggregation on EC2/ECS/k8s); default is human-readable. Levels via `RUST_LOG`. |
-| `QONTAIN_BROKER_TOKEN` | When set, the broker (`run`, `compose up` and `qontain broker`) requires the token on egress, channel and tool routes, sent as `X-Qontain-Token: <token>` (what the Python, TypeScript and Rust SDKs send) or `Authorization: Bearer <token>`; `/healthz` and `/metrics` stay open. `run` and `compose` give it to their agents as `QONTAIN_BROKER_TOKEN`; a provider SDK pointed at the broker through `ANTHROPIC_BASE_URL`/`OPENAI_BASE_URL` does not send it, so add the header to its requests. A `qontain broker` sidecar's agents set the variable themselves. Unset/empty = auth off. |
+| `QONTAIN_BROKER_TOKEN` | When set, the broker (`run`, `compose up` and `qontain broker`) requires the token on egress, channel and tool routes, sent as `X-Qontain-Token: <token>` (what the Python, TypeScript and Rust SDKs send) or `Authorization: Bearer <token>` (proxy requests: `Proxy-Authorization`, see "Forward proxy" below); `/healthz` and `/metrics` stay open. `run` and `compose` give it to their agents as `QONTAIN_BROKER_TOKEN`; a provider SDK pointed at the broker through `ANTHROPIC_BASE_URL`/`OPENAI_BASE_URL` does not send it, so add the header to its requests. A `qontain broker` sidecar's agents set the variable themselves. Unset/empty = auth off. |
 | `QONTAIN_CONTROL_TOKEN` | Operator credential for `POST /control/breaker` (trip or reset the circuit breaker). Never give it to agents. Unset: the breaker cannot be changed over HTTP. |
 | `QONTAIN_METRICS_AUTH` | Set to `1` to also require the bearer token on `/metrics` (it exposes fleet spend/token totals). Off by default so Prometheus scraping works; needs `QONTAIN_BROKER_TOKEN`. `/healthz` is always open. |
 | `QONTAIN_TOOL_<NAME>` | Host-side HTTP endpoint backing a broker tool (e.g. `QONTAIN_TOOL_WEB_SEARCH=http://127.0.0.1:9201`). |
@@ -234,6 +234,58 @@ agent of the standalone broker config (`qontain broker --config`).
   request headers back (an echo or debugging service) would show the agent
   its credential, so configure credentials only for API hosts; the flight
   recorder redacts the secret from recorded response bodies regardless.
+
+## Forward proxy (HTTPS_PROXY)
+
+Tools that have no base-URL variable (pip, npm, curl, language SDKs)
+reach allowlisted hosts through the broker's forward-proxy mode, on the
+same listeners as `/egress` (including the per-agent Unix socket and the
+guest relay at `127.0.0.1:9118` of vsock microVMs, which carries bytes
+unchanged). Every brokered agent, on every backend, gets `HTTPS_PROXY`,
+`HTTP_PROXY`, `https_proxy` and `http_proxy` set to the broker's URL, and
+`NO_PROXY`/`no_proxy` set to the broker's own host, `127.0.0.1`,
+`localhost` and `::1`. A `-e`, compose `env:` or spec `env` value of the
+same name replaces each one.
+
+- **`CONNECT host:port`.** The request is attributed like `/egress` (by
+  source address or per-agent socket) and checked against the same
+  allowlist. A bare entry allows port 443 only; another port needs an
+  explicit `host:port` entry. The broker resolves the host itself and
+  connects only to public unicast addresses: a name resolving to private,
+  loopback, link-local (instance metadata), CGNAT, unique-local or reserved
+  addresses, or to the agent subnet, is refused (`403`, reason
+  `private_address`). The tunnel goes to the address the broker checked,
+  so a second DNS answer cannot redirect it.
+- **Provider hosts.** A known LLM provider host (the hosts in the table
+  below) is not tunnelled for an agent with a token or cost budget, or with
+  a broker-held credential for that host: the broker answers `403` (reason
+  `provider_not_tunnelled`) telling the client to use the base URL
+  (`$QONTAIN_EGRESS/<host>`, which `ANTHROPIC_BASE_URL` and
+  `OPENAI_BASE_URL` already point at), so metering and credentials cannot
+  be bypassed. Without either, a provider host tunnels like any other.
+- **Not metered.** The broker sees only TLS bytes. A tunnel is recorded
+  as one `tunnel` event when it closes (host, port, resolved IP,
+  `bytes_up`, `bytes_down`, `duration_ms`, and `end`: `closed`,
+  `idle_timeout`, `max_duration` or `error`); its bytes count in the
+  agent's usage as one request. Refusals are `egress_denied` events with a reason.
+  Metrics: `qontain_tunnels_total`, `qontain_tunnel_denied_total`,
+  `qontain_tunnel_upstream_errors_total`, `qontain_tunnel_bytes_total`.
+- **Limits.** A tunnel closes after 5 minutes without traffic or after an
+  hour. An agent may have `budget.max_concurrent_requests` tunnels open
+  with a budget, 64 without one (`429`, reason `concurrency_limit`); a
+  vsock microVM's guest relay carries at most 64 broker connections.
+  Tunnels are refused while replaying a run.
+- **Plain HTTP.** An absolute-form request (`GET http://host/path`) is
+  handled exactly as `/egress/host/path`: allowlist, budget, metering,
+  credentials and an `egress` event. It is sent upstream over HTTPS
+  (port 80 becomes 443; another port is kept), so a host that serves only
+  plain HTTP cannot be reached this way.
+- **Authentication.** With `QONTAIN_BROKER_TOKEN` set, proxy requests need
+  it too, and are answered `407` without it. Put it in the proxy URL
+  (`HTTPS_PROXY=http://qontain:<token>@<broker>:<port>`, percent-encoding
+  any reserved characters), which clients send as `Proxy-Authorization:
+  Basic`; `Proxy-Authorization: Bearer <token>` and `X-Qontain-Token` work
+  as well.
 
 ## Budgets: what is metered
 

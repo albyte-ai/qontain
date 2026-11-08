@@ -32,7 +32,49 @@ pub const PLACEHOLDER_KEYS: [&str; 2] = [
     "OPENAI_API_KEY=injected-by-the-qontain-broker",
 ];
 
-/// The agent's own variables: placeholder keys when brokered, then the
+/// Forward-proxy variables, so tools without a base-URL variable (pip, npm,
+/// curl and the like) reach allowlisted hosts through the broker's CONNECT
+/// mode. The broker itself and loopback are never proxied.
+pub fn proxy_env(base_url: &str, token: Option<&str>) -> Vec<String> {
+    let (scheme, rest) = base_url.split_once("://").unwrap_or(("http", base_url));
+    let proxy_url = match token {
+        Some(token) => format!("{scheme}://qontain:{}@{rest}", percent_encode(token)),
+        None => base_url.to_string(),
+    };
+    let authority = rest;
+    let authority = authority.split('/').next().unwrap_or_default();
+    let host = authority
+        .rsplit_once(':')
+        .map_or(authority, |(host, _)| host);
+    let mut no_proxy = vec![host, "127.0.0.1", "localhost", "::1"];
+    no_proxy.dedup();
+    let no_proxy = no_proxy.join(",");
+    ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"]
+        .iter()
+        .map(|name| format!("{name}={proxy_url}"))
+        .chain(
+            ["NO_PROXY", "no_proxy"]
+                .iter()
+                .map(|name| format!("{name}={no_proxy}")),
+        )
+        .collect()
+}
+
+/// The token as URL userinfo: everything but unreserved characters escaped.
+fn percent_encode(token: &str) -> String {
+    token
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// The agent's own variables: placeholder keys and proxy variables when
+/// brokered, then the
 /// run's (`--env`, compose `env:`), then the spec's, then the broker's.
 /// Later entries win, so an explicit key replaces a placeholder.
 pub fn agent_env(
@@ -43,7 +85,13 @@ pub fn agent_env(
     let mut spec: Vec<String> = spec_env.iter().map(|(k, v)| format!("{k}={v}")).collect();
     spec.sort();
     let placeholders: Vec<String> = broker
-        .map(|_| PLACEHOLDER_KEYS.iter().map(|k| k.to_string()).collect())
+        .map(|broker| {
+            PLACEHOLDER_KEYS
+                .iter()
+                .map(|k| k.to_string())
+                .chain(proxy_env(broker.url, broker.token))
+                .collect()
+        })
         .unwrap_or_default();
     let merged: Vec<String> = placeholders
         .into_iter()
@@ -113,6 +161,39 @@ mod tests {
     }
 
     #[test]
+    fn brokered_agents_proxy_through_the_broker_unless_told_otherwise() {
+        assert_eq!(
+            proxy_env("http://127.0.0.1:9118", None),
+            [
+                "HTTPS_PROXY=http://127.0.0.1:9118",
+                "HTTP_PROXY=http://127.0.0.1:9118",
+                "https_proxy=http://127.0.0.1:9118",
+                "http_proxy=http://127.0.0.1:9118",
+                "NO_PROXY=127.0.0.1,localhost,::1",
+                "no_proxy=127.0.0.1,localhost,::1",
+            ]
+        );
+        assert!(
+            proxy_env("http://169.254.169.253", None)
+                .contains(&"NO_PROXY=169.254.169.253,127.0.0.1,localhost,::1".to_string())
+        );
+        let env = agent_env(
+            &["HTTPS_PROXY=http://corp:3128".into()],
+            &HashMap::from([("no_proxy".to_string(), "internal".to_string())]),
+            Some(url("http://172.17.0.1:9000")),
+        );
+        assert!(env.contains(&"HTTPS_PROXY=http://corp:3128".into()));
+        assert!(env.contains(&"http_proxy=http://172.17.0.1:9000".into()));
+        assert!(env.contains(&"no_proxy=internal".into()));
+        assert!(env.contains(&"NO_PROXY=172.17.0.1,127.0.0.1,localhost,::1".into()));
+        assert!(
+            !agent_env(&[], &HashMap::new(), None)
+                .iter()
+                .any(|e| e.to_ascii_lowercase().contains("proxy"))
+        );
+    }
+
+    #[test]
     fn agent_env_overrides_the_image_env() {
         let env = with_image_env(
             vec!["PATH=/usr/local/bin:/usr/bin".into(), "LANG=C.UTF-8".into()],
@@ -139,7 +220,8 @@ mod tests {
         let spec = HashMap::from([("B".to_string(), "2".to_string())]);
         let env = agent_env(&["A=1".into()], &spec, Some(url("http://10.0.0.1:9")));
         assert_eq!(env[..2], PLACEHOLDER_KEYS);
-        assert_eq!(env[2..4], ["A=1", "B=2"]);
+        assert_eq!(env[2..8], proxy_env("http://10.0.0.1:9", None)[..]);
+        assert_eq!(env[8..10], ["A=1", "B=2"]);
         assert!(
             env.contains(&"ANTHROPIC_BASE_URL=http://10.0.0.1:9/egress/api.anthropic.com".into())
         );
@@ -164,6 +246,13 @@ mod tests {
             .filter(|e| e.starts_with("QONTAIN_BROKER_TOKEN="))
             .collect();
         assert_eq!(tokens, ["QONTAIN_BROKER_TOKEN=t0ken"]);
+    }
+
+    #[test]
+    fn the_proxy_url_carries_the_broker_token_escaped() {
+        let env = proxy_env("http://10.0.0.1:9", Some("a b/c"));
+        assert_eq!(env[0], "HTTPS_PROXY=http://qontain:a%20b%2Fc@10.0.0.1:9");
+        assert!(env.contains(&"NO_PROXY=10.0.0.1,127.0.0.1,localhost,::1".to_string()));
     }
 
     fn url(url: &str) -> BrokerEnv<'_> {
