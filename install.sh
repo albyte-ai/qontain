@@ -47,10 +47,12 @@ install_libkrun_linux() {
   else
     die "no dnf or apt-get; install libkrun $LIBKRUN_VERSION yourself, or use --no-microvm"
   fi
-  local tmp sum_var want_sum got_commit
-  sum_var=LIBKRUNFW_SHA256_$arch
-  want_sum=${!sum_var:-}
-  [ -n "$want_sum" ] || die "no pinned libkrunfw checksum for $arch"
+  local tmp want_sum got_commit
+  case "$arch" in
+    x86_64) want_sum=$LIBKRUNFW_SHA256_x86_64 ;;
+    aarch64) want_sum=$LIBKRUNFW_SHA256_aarch64 ;;
+    *) die "no pinned libkrunfw checksum for $arch" ;;
+  esac
   tmp=$(mktemp -d)
   say "installing libkrunfw $LIBKRUNFW_VERSION (prebuilt guest kernel)"
   curl -sSfL -o "$tmp/krunfw.tgz" \
