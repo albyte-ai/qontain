@@ -378,6 +378,15 @@ impl Rootfs {
         Ok(())
     }
 
+    /// Create the directory at `path` (relative to the root; a leading `/`
+    /// means the root) and its missing parents, 0755. Symlinks resolve as
+    /// they would with this root as `/`.
+    pub fn create_dir_beneath(&self, path: impl AsRef<Path>) -> Result<()> {
+        let parts = rooted_parts(path.as_ref())?;
+        self.dir(&parts, true)?.context("directory vanished")?;
+        Ok(())
+    }
+
     /// The directory at `parts` beneath the root, creating missing ones
     /// (0755) when `create`; `None` when one is missing and not `create`.
     /// Symlinks resolve as they would with this root as `/`: absolute

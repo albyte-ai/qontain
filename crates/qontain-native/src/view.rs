@@ -471,6 +471,10 @@ impl ViewDir {
             .map_err(|e| anyhow!("Failed to create {}: {e}", path.display()))?;
         Ok(Self(path))
     }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
 }
 
 impl Drop for ViewDir {

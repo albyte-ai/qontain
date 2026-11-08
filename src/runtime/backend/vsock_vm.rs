@@ -57,12 +57,18 @@ pub(crate) async fn start(
     let pulled = crate::runtime::image::pull_base(&image_store, &spec.runtime.base).await?;
     let (image, image_env) = (pulled.rootfs, pulled.env);
 
+    let mounts: Vec<VolumeMount> = spec
+        .volumes
+        .iter()
+        .map(|v| VolumeMount::parse(v))
+        .collect::<Result<_>>()?;
     let run_dir = paths.run_dir(&config.name);
     let root = BlockingDrop::new({
         let (image, run_dir) = (image.clone(), run_dir.clone());
+        let mount_points: Vec<String> = mounts.iter().map(|m| m.container.clone()).collect();
         tokio::task::spawn_blocking(move || -> Result<AgentRoot> {
             let root = AgentRoot::prepare(&image, &run_dir)?;
-            install_guest_helper(root.path())?;
+            prepare_guest_root(root.path(), &mount_points)?;
             Ok(root)
         })
         .await??
@@ -83,11 +89,6 @@ pub(crate) async fn start(
         held.get_mut().push(Box::new(SocketFile(socket)));
     }
 
-    let mounts: Vec<VolumeMount> = spec
-        .volumes
-        .iter()
-        .map(|v| VolumeMount::parse(v))
-        .collect::<Result<_>>()?;
     let volumes: Vec<Volume> = mounts
         .iter()
         .map(|mount| Volume {
@@ -285,16 +286,25 @@ impl Vmm<'_> {
     }
 }
 
-/// Write the guest helper into the agent's own root, never the cache,
-/// without following the image's symlinks out of it.
-fn install_guest_helper(root: &Path) -> Result<()> {
-    qontain_oci::Rootfs::open(root)?
+/// Write the guest helper and the volumes' mount points into the agent's
+/// own root, never the cache, without following the image's symlinks out
+/// of it. The guest cannot create mount points itself: its root is shared
+/// by a VMM running as an unprivileged uid that may not write there.
+fn prepare_guest_root(root: &Path, mount_points: &[String]) -> Result<()> {
+    let rootfs = qontain_oci::Rootfs::open(root)?;
+    rootfs
         .write_file_beneath(
             microvm::GUEST_HELPER_PATH,
             &mut std::fs::File::open(microvm::guest_helper()?)?,
             0o755,
         )
-        .with_context(|| format!("cannot install the guest helper in {}", root.display()))
+        .with_context(|| format!("cannot install the guest helper in {}", root.display()))?;
+    for point in mount_points {
+        rootfs.create_dir_beneath(point).with_context(|| {
+            format!("cannot create the mount point {point} in the agent's root")
+        })?;
+    }
+    Ok(())
 }
 
 /// Unlinks the broker socket once its listener is gone.
