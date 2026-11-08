@@ -82,7 +82,7 @@ fn cgroup_limits_read_back_from_the_kernel() {
     if unsafe { libc::geteuid() } != 0
         || !std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").exists()
     {
-        eprintln!("SKIP: needs root and cgroup v2");
+        qontain_native::skip_privileged_test("needs root and cgroup v2");
         return;
     }
     let limits = CgroupLimits {
