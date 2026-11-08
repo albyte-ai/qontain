@@ -1,7 +1,9 @@
 //! End-to-end sandbox properties. These need root (namespaces, cgroups,
-//! iptables), so they skip otherwise; the e2e host runs them as root:
+//! iptables), so they skip otherwise; CI's privileged job and the e2e host
+//! run them as root, where a skip is a failure:
 //!
-//!   sudo -E cargo test -p qontain-native --test sandbox_root -- --test-threads=1
+//!   sudo -E env PATH=$PATH QONTAIN_REQUIRE_PRIVILEGED_TESTS=1 \
+//!     cargo test -p qontain-native --test sandbox_root -- --test-threads=1
 //!
 //! Each test builds a tiny rootfs from the host's own sh, cat, sleep and ls
 //! (plus their shared libraries) and reads the results the workload writes
@@ -22,7 +24,7 @@ fn privileged() -> bool {
             .output()
             .is_ok_and(|o| o.status.success());
     if !ok {
-        eprintln!("SKIP: needs root, cgroup v2 and iptables");
+        qontain_native::skip_privileged_test("needs root, cgroup v2 and iptables");
     }
     ok
 }
