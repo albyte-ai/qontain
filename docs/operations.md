@@ -33,6 +33,12 @@ following symlinks: qontain refuses to start if one of them is a symlink,
 is not a directory, or is owned by anyone other than the state's user or
 root. The home directory above `.qontain` may itself be a symlink.
 
+Under sudo, root reads and writes state the invoking user owns, so that user
+can influence what root does with it. That is no change for someone who can
+run anything with sudo. If a sudoers rule grants a user *only* qontain, point
+it at a wrapper that runs qontain with `QONTAIN_HOME` set to a root-owned
+directory, so root never trusts that user's files.
+
 | Path | Contents | Written by |
 |------|----------|------------|
 | `~/.qontain/state.json` | Running agents (id, pid, ports, container IP) | runtime |
