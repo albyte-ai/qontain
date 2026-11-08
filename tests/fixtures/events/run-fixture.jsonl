@@ -1,0 +1,10 @@
+{"seq":0,"ts_ms":1767225600000,"kind":"egress","agent":"researcher","detail":{"req_id":"r-0001","host":"api.anthropic.com","path":"v1/messages","method":"POST","status":200,"prompt_tokens":1200,"completion_tokens":350,"cost_usd":0.00885,"metering":"metered","outcome":"ok"}}
+{"seq":1,"ts_ms":1767225600420,"kind":"tool_call","agent":"researcher","detail":{"tool":"web-search","outcome":"ok"}}
+{"seq":2,"ts_ms":1767225601007,"kind":"egress_denied","agent":"rogue","detail":{"req_id":"r-0002","host":"exfil.example.net","path":"upload","method":"POST","reason":"not_in_allowlist","source_ip":"10.200.3.2","outcome":"denied_not_in_allowlist"}}
+{"seq":3,"ts_ms":1767225601500,"kind":"channel_message","agent":"researcher","detail":{"channel":"findings","to_agent":"writer","bytes":512,"status":200,"outcome":"ok"}}
+{"seq":4,"ts_ms":1767225602250,"kind":"channel_message","agent":"researcher","detail":{"channel":"findings","to_agent":"writer","violations":["$.summary: required property missing"],"outcome":"rejected_schema"}}
+{"seq":5,"ts_ms":1767225602300,"kind":"channel_message","agent":"researcher","detail":{"channel":"findings","to_agent":"writer","outcome":"rejected_not_json"}}
+{"seq":6,"ts_ms":1767225603999,"kind":"egress_denied","agent":"writer","detail":{"req_id":"r-0003","host":"api.openai.com","reason":"budget_exhausted","tokens":100000,"cost_usd":1.0,"estimated_tokens":4200,"outcome":"denied_budget"}}
+{"seq":7,"ts_ms":1767225605000,"kind":"tool_call","agent":"writer","detail":{"tool":"publish","outcome":"denied_not_allowed"}}
+{"seq":8,"ts_ms":1767225612345,"kind":"egress","agent":"writer","detail":{"req_id":"r-0004","host":"generativelanguage.googleapis.com","path":"v1beta/models/gemini-2.5-flash:streamGenerateContent","method":"POST","status":200,"prompt_tokens":800,"completion_tokens":95,"cost_usd":0.0004775,"metering":"metered","outcome":"ok"}}
+{"seq":9,"ts_ms":1767225613000,"kind":"egress","agent":"rogue","detail":{"req_id":"r-0005","host":"api.anthropic.com\u001b[31m","path":"v1/messages","method":"POST","status":502,"prompt_tokens":0,"completion_tokens":0,"cost_usd":0,"outcome":"ok"}}
