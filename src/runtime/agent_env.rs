@@ -2,15 +2,26 @@
 
 use std::collections::HashMap;
 
+/// The egress broker an agent is pointed at: where it reaches it from
+/// inside the sandbox, and the token it must present, if any.
+#[derive(Clone, Copy)]
+pub struct BrokerEnv<'a> {
+    pub url: &'a str,
+    pub token: Option<&'a str>,
+}
+
 /// Variables that point standard LLM SDKs, and qontain's own SDK, at the
-/// egress broker reachable at `base_url` from inside the sandbox.
-pub fn broker_env(base_url: &str) -> Vec<String> {
-    vec![
+/// egress broker, with the broker token the qontain SDKs send.
+pub fn broker_env(broker: BrokerEnv) -> Vec<String> {
+    let base_url = broker.url;
+    let mut env = vec![
         format!("ANTHROPIC_BASE_URL={base_url}/egress/api.anthropic.com"),
         format!("OPENAI_BASE_URL={base_url}/egress/api.openai.com/v1"),
         format!("QONTAIN_EGRESS={base_url}/egress"),
         format!("QONTAIN_BROKER={base_url}"),
-    ]
+    ];
+    env.extend(broker.token.map(|t| format!("QONTAIN_BROKER_TOKEN={t}")));
+    env
 }
 
 /// Stand-in API keys for brokered agents. The SDKs refuse to build a client
@@ -27,18 +38,18 @@ pub const PLACEHOLDER_KEYS: [&str; 2] = [
 pub fn agent_env(
     run_env: &[String],
     spec_env: &HashMap<String, String>,
-    broker_url: Option<&str>,
+    broker: Option<BrokerEnv>,
 ) -> Vec<String> {
     let mut spec: Vec<String> = spec_env.iter().map(|(k, v)| format!("{k}={v}")).collect();
     spec.sort();
-    let placeholders: Vec<String> = broker_url
+    let placeholders: Vec<String> = broker
         .map(|_| PLACEHOLDER_KEYS.iter().map(|k| k.to_string()).collect())
         .unwrap_or_default();
     let merged: Vec<String> = placeholders
         .into_iter()
         .chain(run_env.iter().cloned())
         .chain(spec)
-        .chain(broker_url.map(broker_env).unwrap_or_default())
+        .chain(broker.map(broker_env).unwrap_or_default())
         .collect();
     let key = |entry: &String| entry.split('=').next().unwrap_or_default().to_string();
     let mut seen = std::collections::HashSet::new();
@@ -83,7 +94,7 @@ mod tests {
                 .map(|(_, v)| v.to_string())
                 .collect::<Vec<_>>()
         };
-        let brokered = agent_env(&[], &HashMap::new(), Some("http://b"));
+        let brokered = agent_env(&[], &HashMap::new(), Some(url("http://b")));
         assert_eq!(
             get(&brokered, "ANTHROPIC_API_KEY"),
             ["injected-by-the-qontain-broker"]
@@ -91,7 +102,7 @@ mod tests {
         let explicit = agent_env(
             &["ANTHROPIC_API_KEY=sk-real".into()],
             &HashMap::new(),
-            Some("http://b"),
+            Some(url("http://b")),
         );
         assert_eq!(
             get(&explicit, "ANTHROPIC_API_KEY"),
@@ -126,7 +137,7 @@ mod tests {
     #[test]
     fn run_then_spec_then_broker_variables() {
         let spec = HashMap::from([("B".to_string(), "2".to_string())]);
-        let env = agent_env(&["A=1".into()], &spec, Some("http://10.0.0.1:9"));
+        let env = agent_env(&["A=1".into()], &spec, Some(url("http://10.0.0.1:9")));
         assert_eq!(env[..2], PLACEHOLDER_KEYS);
         assert_eq!(env[2..4], ["A=1", "B=2"]);
         assert!(
@@ -134,5 +145,28 @@ mod tests {
         );
         assert!(env.contains(&"QONTAIN_BROKER=http://10.0.0.1:9".into()));
         assert_eq!(agent_env(&[], &spec, None), ["B=2"]);
+        assert!(!env.iter().any(|e| e.starts_with("QONTAIN_BROKER_TOKEN=")));
+    }
+
+    #[test]
+    fn brokered_agents_get_the_broker_token_last() {
+        let broker = BrokerEnv {
+            url: "http://b",
+            token: Some("t0ken"),
+        };
+        let env = agent_env(
+            &["QONTAIN_BROKER_TOKEN=forged".into()],
+            &HashMap::new(),
+            Some(broker),
+        );
+        let tokens: Vec<&String> = env
+            .iter()
+            .filter(|e| e.starts_with("QONTAIN_BROKER_TOKEN="))
+            .collect();
+        assert_eq!(tokens, ["QONTAIN_BROKER_TOKEN=t0ken"]);
+    }
+
+    fn url(url: &str) -> BrokerEnv<'_> {
+        BrokerEnv { url, token: None }
     }
 }

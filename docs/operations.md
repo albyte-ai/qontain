@@ -53,7 +53,9 @@ There is **no shared/replicated store and no cross-node coordination.** Two
 qontain processes on different hosts do not see each other's agents, usage,
 or budgets. Budgets, metering, and the aggregate circuit breaker are
 enforced **per broker process**, so run one broker per trust/accounting
-boundary and scope budgets to it. A proposal for sharing budgets across
+boundary and scope budgets to it. A compose file's top-level
+`max_total_cost_usd` (like the broker config's) trips that run's breaker,
+halting all egress, once its agents' recorded costs add up to it. A proposal for sharing budgets across
 brokers: [design/multi-node-budgets.md](design/multi-node-budgets.md).
 
 **Failure semantics (by design):**
@@ -147,10 +149,10 @@ platform you already have.
 
 | Variable | Effect |
 |----------|--------|
-| `QONTAIN_BROKER_BIND` | Extra address for the compose egress broker (default `127.0.0.1`). It always also listens where agents reach it: `10.200.0.1` on the `qontain0` interface for native and microVM agents, and the `docker0` address for docker agents. A wildcard such as `0.0.0.0` exposes it on every interface and is only for setups that need that. `qontain broker` (sidecar) takes `--bind` instead and defaults to `127.0.0.1:9900`, which every container in the same ECS task or Kubernetes pod can reach. |
+| `QONTAIN_BROKER_BIND` | Extra address for the `run` and compose egress broker (default `127.0.0.1`). Anything but a loopback address is refused unless `QONTAIN_BROKER_TOKEN` is set, as is a value that is not an IP address. It always also listens where agents reach it: `10.200.0.1` on the `qontain0` interface for native and microVM agents, and the `docker0` address for docker agents. A wildcard such as `0.0.0.0` exposes it on every interface and is only for setups that need that. `qontain broker` (sidecar) takes `--bind` instead and defaults to `127.0.0.1:9900`, which every container in the same ECS task or Kubernetes pod can reach. |
 | `QONTAIN_MAX_REQUEST_BYTES` | Max inbound egress request body (default 32 MB). Raise for very large vision/context requests; bounds per-request memory. |
 | `QONTAIN_LOG_FORMAT` | Set to `json` for structured JSON logs (log aggregation on EC2/ECS/k8s); default is human-readable. Levels via `RUST_LOG`. |
-| `QONTAIN_BROKER_TOKEN` | When set, the broker requires the token on egress, channel and tool routes, sent as `X-Qontain-Token: <token>` (what the Python, TypeScript and Rust SDKs send) or `Authorization: Bearer <token>`; `/healthz` and `/metrics` stay open. Unset/empty = auth off. |
+| `QONTAIN_BROKER_TOKEN` | When set, the broker (`run`, `compose up` and `qontain broker`) requires the token on egress, channel and tool routes, sent as `X-Qontain-Token: <token>` (what the Python, TypeScript and Rust SDKs send) or `Authorization: Bearer <token>`; `/healthz` and `/metrics` stay open. `run` and `compose` give it to their agents as `QONTAIN_BROKER_TOKEN`; a provider SDK pointed at the broker through `ANTHROPIC_BASE_URL`/`OPENAI_BASE_URL` does not send it, so add the header to its requests. A `qontain broker` sidecar's agents set the variable themselves. Unset/empty = auth off. |
 | `QONTAIN_CONTROL_TOKEN` | Operator credential for `POST /control/breaker` (trip or reset the circuit breaker). Never give it to agents. Unset: the breaker cannot be changed over HTTP. |
 | `QONTAIN_METRICS_AUTH` | Set to `1` to also require the bearer token on `/metrics` (it exposes fleet spend/token totals). Off by default so Prometheus scraping works; needs `QONTAIN_BROKER_TOKEN`. `/healthz` is always open. |
 | `QONTAIN_TOOL_<NAME>` | Host-side HTTP endpoint backing a broker tool (e.g. `QONTAIN_TOOL_WEB_SEARCH=http://127.0.0.1:9201`). |

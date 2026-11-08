@@ -326,9 +326,11 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
 
 ## Operations
 
-- **Authentication.** With `QONTAIN_BROKER_TOKEN` set, agents must present it;
-  the SDKs send it as `X-Qontain-Token`, leaving the agent's own
-  `Authorization` header for its upstream API.
+- **Authentication.** With `QONTAIN_BROKER_TOKEN` set, the broker of
+  `run`, `compose up` and `qontain broker` requires it. Agents started by
+  `run` and `compose` get it as `QONTAIN_BROKER_TOKEN`, and the SDKs send it
+  as `X-Qontain-Token`, leaving the agent's own `Authorization` header for
+  its upstream API; a plain provider SDK must add that header itself.
 - **Credentials.** `permissions.network.credentials` maps an allowlisted
   host to a header and a source (`from_env` or `from_file`). The broker
   drops whatever credentials the agent sends to that host and sets its own.
@@ -339,8 +341,9 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
   unless listed in `permissions.network.unmetered`. Each budgeted agent may
   have at most 16 requests in flight (`budget.max_concurrent_requests`).
 - **Kill switches.** `qontain kill-all` stops every agent on a host. A circuit
-  breaker halts all egress at a combined spend ceiling and can be reset only
-  with the operator's `QONTAIN_CONTROL_TOKEN`.
+  breaker halts all egress at a combined spend ceiling (`max_total_cost_usd`
+  in a compose file or the broker config) and can be reset only with the
+  operator's `QONTAIN_CONTROL_TOKEN`.
 - **Observability.** Prometheus metrics on `/metrics`, JSON logs with
   `QONTAIN_LOG_FORMAT=json`, a correlation id per request, and `qontain top`.
 - **Dashboard.** `qontain dashboard` serves agents, budgets, runs and the

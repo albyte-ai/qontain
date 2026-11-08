@@ -64,6 +64,9 @@ pub struct StartConfig {
 pub struct BrokerHandle {
     pub broker: std::sync::Arc<crate::network::broker::EgressBroker>,
     pub port: u16,
+    /// The token the broker requires, which the agent is given as
+    /// QONTAIN_BROKER_TOKEN.
+    pub token: Option<String>,
 }
 
 impl std::fmt::Debug for BrokerHandle {

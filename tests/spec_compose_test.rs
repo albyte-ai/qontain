@@ -597,3 +597,16 @@ fn relative_volumes_resolve_against_the_compose_file() {
         ]
     );
 }
+
+#[test]
+fn the_aggregate_cost_ceiling_is_validated() {
+    let compose =
+        ComposeSpec::parse("max_total_cost_usd: 2.5\nagents:\n  a:\n    image: a\n").unwrap();
+    assert_eq!(compose.max_total_cost_usd, Some(2.5));
+    for bad in ["0", "-1", ".nan", ".inf"] {
+        let err = rejected(&format!(
+            "max_total_cost_usd: {bad}\nagents:\n  a:\n    image: a\n"
+        ));
+        assert!(err.contains("max_total_cost_usd"), "{bad}: {err}");
+    }
+}
