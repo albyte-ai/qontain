@@ -1,13 +1,13 @@
 # Features in detail
 
-- microVM backend (libkrun): build with `--features krun` on a host with libkrun and `/dev/kvm`; `isolation: microvm` then boots each agent in a KVM guest inside its native sandbox (same network namespace, egress policy and cgroup). The VMM runs under a seccomp deny-list that blocks mounts, namespace creation, ptrace, kernel modules, kexec, eBPF, perf, io_uring, keyrings, userfaultfd, credential and clock changes. Without KVM or the feature it falls back to native namespace isolation with a warning
-- Container backend: native Linux namespace isolation with OCI image pull (default), plus Docker (`--features docker`)
+- microVM backend (libkrun): build with `--features krun` on a host with libkrun and `/dev/kvm`; `isolation: microvm` then boots each agent in a KVM guest inside its native sandbox (same network namespace, egress policy and cgroup). The VMM runs under a seccomp deny-list that blocks mounts, namespace creation, ptrace, kernel modules, kexec, eBPF, perf, io_uring, keyrings, userfaultfd, credential and clock changes. Without KVM or the feature a `microvm` agent is refused; `QONTAIN_ALLOW_ISOLATION_DOWNGRADE=1` runs it in the native namespace sandbox instead, with a warning. `QONTAIN_MICROVM_NETWORK=vsock` runs Linux microVMs without a network device, as on macOS; it exists to test the macOS model
+- Container backend (`isolation: container`): native Linux namespace isolation with OCI image pull; in a build with `--features docker`, `container` agents run under Docker instead
 - Egress broker: per-agent attribution, hostname allowlist, token metering, budget admission control
 - Streaming relay: SSE/token-stream responses are forwarded chunk-by-chunk (not buffered), metered from the stream tail
 - Standalone governance sidecar: `qontain broker` runs the egress broker config-driven, deployable next to agents in any ECS task / k8s pod / EC2 host
 - Observability: Prometheus `/metrics` (egress/denied/tokens/cost/tool counters), JSON logs (`QONTAIN_LOG_FORMAT=json`), per-request correlation IDs threaded through logs + flight recorder
-- Broker authentication: optional shared-secret bearer token (`QONTAIN_BROKER_TOKEN`), constant-time compare, health/metrics stay open
-- Kill switch + circuit breaker: `qontain kill-all` (host-wide), an aggregate spend ceiling (`max_total_cost_usd`) that trips the broker into deny-all (503), and a runtime, auth-gated control endpoint (`POST /control/breaker {"tripped":bool}`) to trip/reset without a restart
+- Broker authentication: optional shared secret (`QONTAIN_BROKER_TOKEN`), sent as `X-Qontain-Token` (or `Authorization: Bearer`), constant-time compare; `/healthz` and `/metrics` stay open unless `QONTAIN_METRICS_AUTH=1`
+- Kill switch + circuit breaker: `qontain kill-all` (host-wide), an aggregate spend ceiling (`max_total_cost_usd`) that trips the broker into deny-all (503), and a control endpoint (`POST /control/breaker {"tripped":bool}`, gated by the operator's `QONTAIN_CONTROL_TOKEN`) to trip/reset without a restart
 - Flight recorder: per-run event log of every egress/tool/channel event (`qontain events`)
 - Deterministic replay: `qontain compose replay <run-id>` re-serves recorded LLM responses
 - Budget enforcement engine (duration via monitor; tokens/cost/tool-calls via broker admission control)
@@ -17,7 +17,7 @@
 - Tool brokering: `tools_allowed` + `max_tool_calls` enforced host-side
 - Detached supervisor: `compose up --detach` keeps broker/recorder/budgets alive in a background process; `compose down` stops it
 - Detached agents: `run -d` hands native and microVM agents to a background qontain process (log in `~/.qontain/logs/run-<name>.log`) that holds the sandbox; `stop` sends SIGTERM, which reaches native agents, ends a microVM immediately (libkrun has no orderly guest shutdown on Linux), and escalates to SIGKILL after the timeout
-- Compose isolation: per-agent `isolation:` (`container` by default, or `microvm`)
-- Image registry (push/pull): an agent image is an OCI artifact (config = the agent spec, one layer = the build context) that any OCI registry can store. `run <image>` mounts the context read-only at `/app` and runs from there. Credentials come from `QONTAIN_REGISTRY_USER`/`QONTAIN_REGISTRY_PASSWORD` or `~/.docker/config.json`; `localhost` registries use plain HTTP
+- Compose isolation: per-agent `isolation:` (`container` or `microvm`). A plain OCI image defaults to `container`; an image built with `qontain build` keeps its Qontainfile's isolation (`microvm` unless it says otherwise)
+- Image registry (push/pull): an agent image is an OCI artifact (config = the agent spec, one layer = the build context) that any OCI registry can store. `run <image>` mounts the context read-only at `/app` and runs from there. Credentials come from `QONTAIN_REGISTRY_USER`/`QONTAIN_REGISTRY_PASSWORD` (sent only to `QONTAIN_REGISTRY_HOST`) or `~/.docker/config.json`; loopback registries (`localhost`, `127.0.0.0/8`) use plain HTTP
 - Web dashboard: `qontain dashboard` serves agents, usage against budgets, compose runs with their circuit breaker, and the flight recorder. It is read-only, binds loopback only (use `ssh -L 7300:127.0.0.1:7300 <host>` to view it remotely), refuses non-loopback Host headers, and sends a strict CSP
 - Python/TypeScript SDKs for agent developers (`sdk/python`, `sdk/typescript`): broker client (tools, channels, egress URLs, typed denial errors) and agent server (routes, channel receivers, `/health`), no runtime dependencies
