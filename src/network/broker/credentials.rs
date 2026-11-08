@@ -5,15 +5,68 @@
 //! no way to read it back, it is marked sensitive so the HTTP stack does not
 //! index it, and nothing in the broker records it: events, logs and metrics
 //! only ever say that a credential was injected.
+//!
+//! A `from_file` credential follows its file: at most once per
+//! [`RELOAD_INTERVAL`], on a request that needs it, the broker checks
+//! whether the file changed and reads it again, so a rotated key is used
+//! without restarting the agent. A file that cannot be read, or holds no
+//! usable secret, keeps the previous value in place.
 
 use axum::http::{HeaderName, HeaderValue};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
-/// One broker-held credential for one host.
+/// How often a `from_file` credential's file is checked for a change.
+pub const RELOAD_INTERVAL: Duration = Duration::from_secs(1);
+
+/// One broker-held credential for one host. Clones share the value, so a
+/// reload is seen by every clone.
 #[derive(Clone)]
 pub struct Credential {
     host: String,
     header: HeaderName,
-    value: HeaderValue,
+    value: Arc<RwLock<HeaderValue>>,
+    reload: Option<Arc<Reload>>,
+}
+
+/// Where a `from_file` credential is read again from, and when it last was.
+struct Reload {
+    spec: crate::spec::credentials::CredentialSpec,
+    host_key: String,
+    path: std::path::PathBuf,
+    interval: Duration,
+    state: Mutex<ReloadState>,
+}
+
+struct ReloadState {
+    checked: Option<Instant>,
+    stamp: Option<FileStamp>,
+}
+
+/// What changes when a file is rewritten or replaced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    inode: u64,
+}
+
+fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some(FileStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+        inode: meta.ino(),
+    })
+}
+
+fn sensitive(value: &str, host: &str) -> anyhow::Result<HeaderValue> {
+    let mut value = HeaderValue::from_str(value).map_err(|_| {
+        anyhow::anyhow!("credential for {host}: the value is not a valid header value")
+    })?;
+    value.set_sensitive(true);
+    Ok(value)
 }
 
 impl Credential {
@@ -27,22 +80,44 @@ impl Credential {
             .map_err(|_| {
                 anyhow::anyhow!("credential for {host}: invalid header name {header:?}")
             })?;
-        let mut value = HeaderValue::from_str(value).map_err(|_| {
-            anyhow::anyhow!("credential for {host}: the value is not a valid header value")
-        })?;
-        value.set_sensitive(true);
+        let value = sensitive(value, host)?;
         Ok(Self {
             host: normalized,
             header,
-            value,
+            value: Arc::new(RwLock::new(value)),
+            reload: None,
         })
     }
 
-    /// From a credential read from a spec.
+    /// From a credential read from a spec; a `from_file` one follows its
+    /// file from then on.
     pub fn from_resolved(
         resolved: &crate::spec::credentials::ResolvedCredential,
     ) -> anyhow::Result<Self> {
-        Self::new(&resolved.host, &resolved.header, &resolved.value)
+        Self::from_resolved_every(resolved, RELOAD_INTERVAL)
+    }
+
+    fn from_resolved_every(
+        resolved: &crate::spec::credentials::ResolvedCredential,
+        interval: Duration,
+    ) -> anyhow::Result<Self> {
+        let mut credential = Self::new(&resolved.host, &resolved.header, &resolved.value)?;
+        if let Some((spec, host_key)) = &resolved.reload
+            && let Some(path) = &spec.from_file
+        {
+            let path = std::path::PathBuf::from(path);
+            credential.reload = Some(Arc::new(Reload {
+                spec: spec.clone(),
+                host_key: host_key.clone(),
+                state: Mutex::new(ReloadState {
+                    checked: Some(Instant::now()),
+                    stamp: file_stamp(&path),
+                }),
+                path,
+                interval,
+            }));
+        }
+        Ok(credential)
     }
 
     /// The host this credential is for, in `egress_host` form.
@@ -55,15 +130,60 @@ impl Credential {
         &self.header
     }
 
-    pub(super) fn value(&self) -> &HeaderValue {
-        &self.value
+    /// The value to send, after picking up a changed file.
+    pub(super) fn value(&self) -> HeaderValue {
+        self.refresh();
+        self.current()
+    }
+
+    fn current(&self) -> HeaderValue {
+        self.value.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Read the file again if it changed since the last check, at most once
+    /// per interval. Concurrent requests do not wait for one another: only
+    /// one checks, the others use the value in place.
+    fn refresh(&self) {
+        let Some(reload) = &self.reload else { return };
+        let Ok(mut state) = reload.state.try_lock() else {
+            return;
+        };
+        if state
+            .checked
+            .is_some_and(|at| at.elapsed() < reload.interval)
+        {
+            return;
+        }
+        state.checked = Some(Instant::now());
+        let stamp = file_stamp(&reload.path);
+        if stamp == state.stamp {
+            return;
+        }
+        state.stamp = stamp;
+        // Errors name the host and the file, never the secret.
+        match reload
+            .spec
+            .resolve(&reload.host_key)
+            .and_then(|value| sensitive(&value, &reload.host_key))
+        {
+            Ok(value) => {
+                *self.value.write().unwrap_or_else(|e| e.into_inner()) = value;
+                tracing::info!(host = %self.host, "Reloaded a broker-held credential from its file");
+            }
+            Err(e) => tracing::warn!(
+                host = %self.host,
+                error = %e,
+                "Keeping the previous broker-held credential: its file changed but cannot be used"
+            ),
+        }
     }
 
     /// `text` with every occurrence of the secret replaced, for anything the
     /// broker records about a response (an upstream that reflects request
     /// headers would otherwise put it in the flight recorder).
     pub(super) fn redact<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
-        let Ok(value) = self.value.to_str() else {
+        let current = self.current();
+        let Ok(value) = current.to_str() else {
             return text.into();
         };
         // The whole value, and the secret alone after a scheme.
@@ -130,5 +250,72 @@ mod tests {
             std::borrow::Cow::Borrowed(_)
         ));
         assert!(Credential::new("h", "bad header", "v").is_err());
+    }
+
+    fn file_credential(path: &std::path::Path) -> crate::spec::credentials::ResolvedCredential {
+        let spec: crate::spec::credentials::CredentialSpec = serde_yaml::from_str(&format!(
+            "{{header: authorization, scheme: Bearer, from_file: {}}}",
+            path.display()
+        ))
+        .unwrap();
+        crate::spec::credentials::ResolvedCredential {
+            host: "api.example.com".into(),
+            header: "authorization".into(),
+            value: spec.resolve("api.example.com").unwrap(),
+            reload: Some((spec, "api.example.com".into())),
+        }
+    }
+
+    fn replace(path: &std::path::Path, contents: &str) {
+        let tmp = path.with_extension("new");
+        std::fs::write(&tmp, contents).unwrap();
+        std::fs::rename(&tmp, path).unwrap();
+    }
+
+    #[test]
+    fn a_file_credential_follows_its_file_and_keeps_its_value_when_the_file_breaks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key");
+        std::fs::write(&path, "sk-first\n").unwrap();
+        let c = Credential::from_resolved_every(&file_credential(&path), Duration::ZERO).unwrap();
+        let shared = c.clone();
+        assert_eq!(c.value(), "Bearer sk-first");
+
+        replace(&path, "sk-second");
+        assert_eq!(c.value(), "Bearer sk-second");
+        assert!(c.value().is_sensitive());
+        // Clones share the value, and redaction uses the current one.
+        assert_eq!(shared.value(), "Bearer sk-second");
+        assert_eq!(
+            c.redact("echo sk-second sk-first"),
+            "echo <redacted> sk-first"
+        );
+
+        replace(&path, "  \n");
+        assert_eq!(c.value(), "Bearer sk-second");
+        replace(&path, "bad\u{7}key");
+        assert_eq!(c.value(), "Bearer sk-second");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(c.value(), "Bearer sk-second");
+        std::fs::write(&path, "sk-third").unwrap();
+        assert_eq!(c.value(), "Bearer sk-third");
+    }
+
+    #[test]
+    fn a_file_credential_is_checked_at_most_once_per_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key");
+        std::fs::write(&path, "sk-first").unwrap();
+        let c = Credential::from_resolved_every(&file_credential(&path), Duration::from_secs(3600))
+            .unwrap();
+        replace(&path, "sk-second");
+        assert_eq!(c.value(), "Bearer sk-first");
+    }
+
+    #[test]
+    fn credentials_from_the_environment_never_reload() {
+        let c = Credential::new("h", "x-api-key", "sk-env").unwrap();
+        assert!(c.reload.is_none());
+        assert_eq!(c.value(), "sk-env");
     }
 }

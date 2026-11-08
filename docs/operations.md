@@ -188,6 +188,13 @@ agent of the standalone broker config (`qontain broker --config`).
   read when the agent starts; if it is unset, empty or unreadable the start
   fails, naming the host and the variable or file. `compose up` and
   `qontain broker` check every agent's secrets before starting anything.
+- **Rotation.** A `from_file` secret follows its file: the broker checks it
+  at most once a second, on the next request to its host, and reads it
+  again when it changed, so a rotated key is used without restarting the
+  agent. Replace the file atomically (write a new file, then rename it over
+  the old one). If the new file cannot be read, or holds no usable secret,
+  the broker keeps the previous one and logs a warning naming the host. A
+  `from_env` secret is read once: rotating it needs a restart.
 - For a host with a credential the broker drops every credential the agent
   sends (`authorization`, `x-api-key`, `api-key`, `x-goog-api-key`,
   `proxy-authorization`, the configured header, and `key` / `api_key` query

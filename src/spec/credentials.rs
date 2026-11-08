@@ -208,6 +208,9 @@ pub struct ResolvedCredential {
     pub host: String,
     pub header: String,
     pub value: String,
+    /// For a `from_file` credential: the spec and the host key it was
+    /// resolved for, so the broker can read the file again when it changes.
+    pub reload: Option<(CredentialSpec, String)>,
 }
 
 impl std::fmt::Debug for ResolvedCredential {
@@ -230,6 +233,10 @@ pub fn resolve_credentials(credentials: &CredentialMap) -> anyhow::Result<Vec<Re
                 host: credential_host(host)?,
                 header: credential.header_name(),
                 value: credential.resolve(host)?,
+                reload: credential
+                    .from_file
+                    .is_some()
+                    .then(|| (credential.clone(), host.clone())),
             })
         })
         .collect()

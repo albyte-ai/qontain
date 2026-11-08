@@ -328,7 +328,8 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
 - **Credentials.** `permissions.network.credentials` maps an allowlisted
   host to a header and a source (`from_env` or `from_file`). The broker
   drops whatever credentials the agent sends to that host and sets its own.
-  Events record only `credential_injected: true`.
+  A `from_file` key is re-read when the file changes, so it rotates without
+  a restart. Events record only `credential_injected: true`.
 - **Budgets fail closed.** Under a token or cost budget, a provider endpoint
   the broker cannot meter (batch APIs, file uploads) is refused with `403`
   unless listed in `permissions.network.unmetered`. Each budgeted agent may

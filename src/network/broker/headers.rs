@@ -79,7 +79,7 @@ pub(super) fn upstream_request(
         axum::http::HeaderValue::from_static("identity"),
     );
     if let Some(credential) = credential {
-        out.insert(credential.header().clone(), credential.value().clone());
+        out.insert(credential.header().clone(), credential.value());
     }
     out
 }
