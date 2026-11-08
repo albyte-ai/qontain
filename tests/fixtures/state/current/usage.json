@@ -1,0 +1,22 @@
+{
+  "agents": {
+    "researcher": {
+      "prompt_tokens": 12500,
+      "completion_tokens": 3400,
+      "cost_usd": 0.0885,
+      "requests": 17,
+      "bytes_in": 482113,
+      "bytes_out": 90211,
+      "tool_calls": 6
+    },
+    "coder": {
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "cost_usd": 0.0,
+      "requests": 2,
+      "bytes_in": 120,
+      "bytes_out": 64,
+      "tool_calls": 0
+    }
+  }
+}

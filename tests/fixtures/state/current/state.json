@@ -1,0 +1,44 @@
+{
+  "agents": {
+    "3f2a9c1e7b4d4e0f9a8b6c5d4e3f2a1b": {
+      "id": "3f2a9c1e7b4d4e0f9a8b6c5d4e3f2a1b",
+      "name": "researcher",
+      "image": "researcher:v1",
+      "pid": 41213,
+      "ports": [
+        [
+          8080,
+          8080
+        ]
+      ],
+      "started_at": "2026-01-01T00:00:00Z",
+      "isolation": "microvm",
+      "cgroup_path": "/sys/fs/cgroup/qontain/researcher-3f2a9c1e",
+      "container_ip": "10.200.1.2",
+      "pid_start_time": 912345,
+      "budget": {
+        "max_tokens": 100000,
+        "max_cost_usd": 1.5,
+        "max_duration_secs": 3600,
+        "max_tool_calls": 50,
+        "max_concurrent_requests": 4,
+        "on_exceed": "stop"
+      },
+      "instance_id": "i-7c1d2e3f"
+    },
+    "0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e": {
+      "id": "0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e",
+      "name": "coder",
+      "image": "docker:coder:latest",
+      "pid": 0,
+      "ports": [],
+      "started_at": "2026-01-01T00:05:00Z",
+      "isolation": "docker",
+      "cgroup_path": null,
+      "container_ip": null,
+      "pid_start_time": null,
+      "budget": null,
+      "instance_id": null
+    }
+  }
+}
