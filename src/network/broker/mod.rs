@@ -19,6 +19,7 @@ mod headers;
 mod host;
 mod inflight;
 mod meter_tap;
+mod rate;
 mod replay;
 mod tools;
 
@@ -131,6 +132,7 @@ struct BrokerState {
     tool_endpoints: HashMap<String, String>,
     max_body_bytes: usize,
     in_flight: Arc<inflight::InFlight>,
+    rates: rate::RateLimits,
     /// Test-only host -> address overrides; see `with_test_resolution`.
     resolve_overrides: Vec<(String, SocketAddr)>,
 }
@@ -203,6 +205,7 @@ impl EgressBroker {
                     std::env::var("QONTAIN_MAX_REQUEST_BYTES").ok().as_deref(),
                 ),
                 in_flight: Arc::default(),
+                rates: rate::RateLimits::default(),
                 resolve_overrides: Vec::new(),
             }),
         }

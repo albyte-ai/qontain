@@ -140,6 +140,7 @@ async fn broker_denies_request_once_token_budget_exhausted() {
         max_tool_calls: None,
         max_concurrent_requests: None,
         on_exceed: BudgetAction::Stop,
+        ..Default::default()
     };
     let broker = start_broker(usage_path.clone(), vec![policy(&upstream, Some(budget))]).await;
 
@@ -180,6 +181,7 @@ async fn a_request_whose_own_estimate_exceeds_the_budget_is_denied() {
         max_tool_calls: None,
         max_concurrent_requests: None,
         on_exceed: BudgetAction::Stop,
+        ..Default::default()
     };
     let broker = start_broker(
         dir.path().join("usage.json"),
@@ -226,6 +228,7 @@ async fn broker_denies_on_cost_budget() {
         max_tool_calls: None,
         max_concurrent_requests: None,
         on_exceed: BudgetAction::Stop,
+        ..Default::default()
     };
     let broker = start_broker(usage_path, vec![policy(&upstream, Some(budget))]).await;
 

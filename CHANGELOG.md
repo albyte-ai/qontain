@@ -114,6 +114,12 @@ first commit.
   subdomains only, and `{host, methods, paths}` restricts a host to HTTP
   methods and whole-segment path prefixes. A plain `host` still allows the
   host and every subdomain.
+- Rate limits: `budget.requests_per_minute` and `budget.tokens_per_minute`
+  (on the admission estimate) refuse with `429`, a `Retry-After` header and
+  reason `rate_limited`.
+- `budget.period: day|month`: `max_tokens` and `max_cost_usd` apply per UTC
+  calendar day or month, across runs; that usage is kept in `usage.json`
+  and not reset when a new run starts.
 
 ### Changed
 
