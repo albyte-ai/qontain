@@ -1,7 +1,9 @@
 //! `/tools/{tool}`: tool calls, checked against the agent's `tools_allowed`
 //! and `max_tool_calls`, dispatched to the tool's host-side HTTP backend.
 
-use super::{BrokerState, UNKNOWN_AGENT, auth, deny, read_capped, relay, relay_failed};
+use super::{
+    BrokerState, UNKNOWN_AGENT, auth, deny, read_capped, recorder_failed, relay, relay_failed,
+};
 use crate::network::metrics::Surface;
 use crate::state::events::{EventKind, Outcome};
 use axum::body::{Body, Bytes};
@@ -41,6 +43,10 @@ pub(super) async fn handle_tool(
             "broker circuit breaker tripped: tools halted",
         );
     }
+    if let Some(refused) = state.recorder_unavailable() {
+        state.metrics.denied(Surface::Tool);
+        return refused;
+    }
     if let Err(response) = auth::check(state.auth_token.as_deref(), &headers) {
         state.metrics.denied(Surface::Tool);
         return *response;
@@ -58,9 +64,8 @@ pub(super) async fn handle_tool(
         );
     };
     let agent = policy.agent();
-    let log = |outcome, detail: serde_json::Value| {
-        state.log(EventKind::ToolCall, outcome, agent, detail);
-    };
+    let log =
+        |outcome, detail: serde_json::Value| state.log(EventKind::ToolCall, outcome, agent, detail);
 
     if !policy.policy.tools_allowed.iter().any(|t| t == &tool) {
         tracing::warn!(%agent, %tool, "Tool denied: not in tools_allowed");
@@ -127,9 +132,11 @@ pub(super) async fn handle_tool(
 
     state.usage.commit_tool_call(agent, reservation);
     state.metrics.admitted(Surface::Tool);
-    log(
+    if !log(
         Outcome::Ok,
         serde_json::json!({"tool": tool, "status": status.as_u16()}),
-    );
+    ) {
+        return recorder_failed();
+    }
     relay(status, content_type, reply)
 }

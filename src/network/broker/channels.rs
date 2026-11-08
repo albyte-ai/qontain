@@ -4,8 +4,8 @@
 //! delivers it to the destination agent, signed (see `wire_auth`).
 
 use super::{
-    BrokerState, UNKNOWN_AGENT, auth, deny, deny_with_detail, read_capped, relay, relay_failed,
-    wire_auth,
+    BrokerState, UNKNOWN_AGENT, auth, deny, deny_with_detail, read_capped, recorder_failed, relay,
+    relay_failed, wire_auth,
 };
 use crate::network::metrics::Surface;
 use crate::state::events::{EventKind, Outcome};
@@ -31,6 +31,10 @@ pub(super) async fn handle_channel(
             StatusCode::SERVICE_UNAVAILABLE,
             "broker circuit breaker tripped: channels halted",
         );
+    }
+    if let Some(refused) = state.recorder_unavailable() {
+        state.metrics.denied(Surface::Channel);
+        return refused;
     }
     if let Err(response) = auth::check(state.auth_token.as_deref(), &headers) {
         state.metrics.denied(Surface::Channel);
@@ -166,13 +170,15 @@ pub(super) async fn handle_channel(
     };
 
     state.metrics.admitted(Surface::Channel);
-    state.log(
+    if !state.log(
         EventKind::ChannelMessage,
         Outcome::Ok,
         agent,
         serde_json::json!({
             "channel": channel, "to_agent": wire.to_agent, "bytes": bytes, "status": status.as_u16(),
         }),
-    );
+    ) {
+        return recorder_failed();
+    }
     relay(status, content_type, reply)
 }

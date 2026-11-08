@@ -756,6 +756,7 @@ async fn replay_serves_the_recorded_content_type_and_refuses_truncated_recording
             "status": 200, "content_type": "text/event-stream",
             "response_body": body, "response_truncated": truncated,
         }),
+        prev_hash: None,
     };
     let dir = tempfile::tempdir().unwrap();
     let broker = EgressBroker::new_insecure_for_tests(
@@ -860,4 +861,75 @@ async fn wire_deliveries_are_signed_and_direct_posts_are_refused() {
         .unwrap();
     assert_eq!(forged.status(), 401);
     assert_eq!(received.lock().unwrap().len(), 1);
+}
+
+/// With QONTAIN_RECORDER_REQUIRED a tool call whose event cannot be written
+/// gets 503, not its result, and every later request is refused up front.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_required_recorder_that_cannot_write_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = mock_tool_backend().await;
+    let usage = UsageStore::with_path(dir.path().join("usage.json")).unwrap();
+    let broker = EgressBroker::new_insecure_for_tests(usage)
+        .with_tool_endpoint("search", &format!("http://{backend}/"))
+        .with_recorder_required(true);
+    broker
+        .attach_event_log(Arc::new(
+            EventLog::create_at("run-full", "/dev/full".into()).unwrap(),
+        ))
+        .await;
+    broker
+        .try_register(loopback_policy("worker", None, vec!["search".into()]))
+        .await
+        .unwrap();
+    let addr = serve(broker).await;
+    let client = reqwest::Client::new();
+    let call = || async {
+        client
+            .post(format!("http://{addr}/tools/search"))
+            .body("{}")
+            .send()
+            .await
+            .unwrap()
+    };
+
+    let first = call().await;
+    assert_eq!(first.status(), 503);
+    let body = first.text().await.unwrap();
+    assert!(body.contains("QONTAIN_RECORDER_REQUIRED"), "{body}");
+    assert!(!body.contains("tool-result"), "{body}");
+
+    let second = call().await;
+    assert_eq!(second.status(), 503);
+    let egress = client
+        .post(format!("http://{addr}/egress/api.example.com/v1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(egress.status(), 503);
+    let channel = client
+        .post(format!("http://{addr}/channels/out"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(channel.status(), 503);
+}
+
+#[tokio::test]
+async fn a_required_recorder_refuses_everything_until_one_is_attached() {
+    let dir = tempfile::tempdir().unwrap();
+    let usage = UsageStore::with_path(dir.path().join("usage.json")).unwrap();
+    let broker = EgressBroker::new_insecure_for_tests(usage).with_recorder_required(true);
+    broker
+        .try_register(loopback_policy("worker", None, vec![]))
+        .await
+        .unwrap();
+    let addr = serve(broker).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr}/tools/search"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 503);
 }

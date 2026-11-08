@@ -61,6 +61,10 @@ pub(super) async fn handle_egress(
             "broker circuit breaker tripped: egress halted",
         );
     }
+    if let Some(refused) = state.recorder_unavailable() {
+        state.metrics.denied(Surface::Egress);
+        return refused;
+    }
     let authenticated = match auth::check(state.auth_token.as_deref(), &headers) {
         Ok(a) => a,
         Err(response) => {
@@ -399,7 +403,7 @@ impl Meter {
             prompt_tokens = usage.prompt_tokens, completion_tokens = usage.completion_tokens,
             cost_usd = usage.cost_usd, "Egress request completed"
         );
-        state.log(
+        let recorded = state.log(
             EventKind::Egress,
             if self.over_budget {
                 Outcome::AllowedOverBudget
@@ -431,6 +435,14 @@ impl Meter {
                 "response_truncated": tap.truncated(),
             }),
         );
+        if !recorded {
+            // The body has been relayed; failing the stream is all that is left.
+            let _ = tx
+                .send(Err(std::io::Error::other(
+                    "the flight recorder could not record this response",
+                )))
+                .await;
+        }
         drop(tx);
     }
 }

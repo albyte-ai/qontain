@@ -159,6 +159,7 @@ fn event_serde_roundtrip() {
         kind: EventKind::EgressDenied,
         agent: "rogue".into(),
         detail: serde_json::json!({"reason": "not_in_allowlist"}),
+        prev_hash: None,
     };
     let json = serde_json::to_string(&event).unwrap();
     let back: Event = serde_json::from_str(&json).unwrap();
@@ -254,4 +255,172 @@ fn filetime_set(path: &std::path::Path, t: std::time::SystemTime) {
     unsafe {
         libc::utimensat(libc::AT_FDCWD, c.as_ptr(), times.as_ptr(), 0);
     }
+}
+
+fn chained_log(dir: &tempfile::TempDir, events: usize) -> std::path::PathBuf {
+    let path = dir.path().join("run-h.jsonl");
+    let log = EventLog::create_at("run-h", path.clone()).unwrap();
+    for i in 0..events {
+        log.append(
+            EventKind::Egress,
+            Outcome::Ok,
+            "a",
+            serde_json::json!({ "n": i }),
+        );
+    }
+    path
+}
+
+type LineEdit = fn(&mut Vec<String>);
+
+fn rewrite_lines(path: &std::path::Path, edit: impl FnOnce(&mut Vec<String>)) {
+    let mut lines: Vec<String> = std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    edit(&mut lines);
+    std::fs::write(path, lines.join("\n") + "\n").unwrap();
+}
+
+#[test]
+fn every_event_chains_to_the_line_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = chained_log(&dir, 3);
+    let events = EventLog::read_at(&path).unwrap();
+    assert_eq!(
+        events[0].prev_hash.as_deref(),
+        Some(qontain::state::events::GENESIS_HASH)
+    );
+    let first_line = std::fs::read_to_string(&path).unwrap();
+    let first_line = first_line.lines().next().unwrap();
+    assert_eq!(
+        events[1].prev_hash.as_deref(),
+        Some(qontain::state::events::sha256_hex(first_line.as_bytes()).as_str())
+    );
+    let verification = EventLog::verify_at(&path).unwrap();
+    assert!(verification.intact(), "{:?}", verification.problems);
+    assert_eq!(verification.events, 3);
+
+    // Reopening continues the chain.
+    let reopened = EventLog::create_at("run-h", path.clone()).unwrap();
+    reopened.append(EventKind::ToolCall, Outcome::Ok, "a", serde_json::json!({}));
+    let verification = EventLog::verify_at(&path).unwrap();
+    assert!(verification.intact(), "{:?}", verification.problems);
+    assert_eq!(verification.events, 4);
+}
+
+#[test]
+fn verify_finds_edited_removed_reordered_and_foreign_lines() {
+    let cases: [(&str, LineEdit); 4] = [
+        ("edited", |lines| {
+            lines[1] = lines[1].replace(r#""n":1"#, r#""n":7"#)
+        }),
+        ("removed", |lines| {
+            lines.remove(1);
+        }),
+        ("reordered", |lines| lines.swap(1, 2)),
+        ("inserted", |lines| lines.insert(1, "not an event".into())),
+    ];
+    for (what, edit) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let path = chained_log(&dir, 4);
+        rewrite_lines(&path, edit);
+        let verification = EventLog::verify_at(&path).unwrap();
+        assert!(!verification.intact(), "{what} line not detected");
+    }
+}
+
+#[test]
+fn a_cut_off_line_does_not_break_the_chain_of_later_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = chained_log(&dir, 2);
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    write!(f, "{{\"seq\": 2, \"cut").unwrap();
+    drop(f);
+    let log = EventLog::create_at("run-h", path.clone()).unwrap();
+    log.append(EventKind::Egress, Outcome::Ok, "a", serde_json::json!({}));
+    let events = EventLog::read_at(&path).unwrap();
+    assert_eq!(events.len(), 3, "the next event starts on its own line");
+    let verification = EventLog::verify_at(&path).unwrap();
+    assert_eq!(verification.events, 3);
+    assert_eq!(
+        verification.problems.len(),
+        1,
+        "only the cut-off line: {:?}",
+        verification.problems
+    );
+}
+
+#[test]
+fn past_the_byte_cap_bodies_are_dropped_and_metadata_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("run-cap.jsonl");
+    let log = EventLog::create_at("run-cap", path.clone())
+        .unwrap()
+        .with_max_bytes(600);
+    let body = "x".repeat(200);
+    for i in 0..5 {
+        log.append(
+            EventKind::Egress,
+            Outcome::Ok,
+            "a",
+            serde_json::json!({ "n": i, "request_body": body, "response_body": body }),
+        );
+    }
+    let events = EventLog::read_at(&path).unwrap();
+    let truncated: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == EventKind::RecorderTruncated)
+        .collect();
+    assert_eq!(truncated.len(), 1);
+    assert_eq!(truncated[0].detail["max_bytes"], 600);
+    let egress: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == EventKind::Egress)
+        .collect();
+    assert_eq!(egress.len(), 5, "every event is still recorded");
+    assert_eq!(egress[0].detail["request_body"], body.as_str());
+    let last = egress.last().unwrap();
+    assert_eq!(last.detail["n"], 4);
+    assert!(last.detail.get("request_body").is_none());
+    assert!(last.detail.get("response_body").is_none());
+    assert_eq!(last.detail["bodies_dropped"], true);
+    assert!(EventLog::verify_at(&path).unwrap().intact());
+
+    // A reopened log remembers that it is over its cap.
+    let reopened = EventLog::create_at("run-cap", path.clone())
+        .unwrap()
+        .with_max_bytes(600);
+    reopened.append(
+        EventKind::ToolCall,
+        Outcome::Ok,
+        "a",
+        serde_json::json!({ "request_body": "y" }),
+    );
+    let events = EventLog::read_at(&path).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.kind == EventKind::RecorderTruncated)
+            .count(),
+        1
+    );
+    assert!(events.last().unwrap().detail.get("request_body").is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_write_is_reported_and_marks_the_log_unhealthy() {
+    let log = EventLog::create_at("run-full", "/dev/full".into()).unwrap();
+    assert!(log.healthy());
+    let err = log
+        .try_append(EventKind::Egress, Outcome::Ok, "a", serde_json::json!({}))
+        .unwrap_err();
+    assert!(err.to_string().contains("flight recorder"), "{err}");
+    assert!(!log.healthy());
 }

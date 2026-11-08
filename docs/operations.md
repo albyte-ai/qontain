@@ -43,7 +43,7 @@ directory, so root never trusts that user's files.
 |------|----------|------------|
 | `~/.qontain/state.json` | Running agents (id, pid, ports, container IP) | runtime |
 | `~/.qontain/usage.json` | Per-agent token/cost/tool/byte totals for the current run (reset when a live `compose up` starts) | egress broker (atomic write + advisory `flock`) |
-| `~/.qontain/events/<run>.jsonl` | Flight recorder (append-only, newest 100 runs kept) | broker |
+| `~/.qontain/events/<run>.jsonl` | Flight recorder (append-only and hash-chained, newest 100 runs kept; see [Flight recorder](#flight-recorder)) | broker |
 | `~/.qontain/supervisors/*.json` | Detached-supervisor registry | `compose up --detach` |
 | `~/.qontain/run/<agent>/` | One directory per live agent: a vsock microVM's own root (an overlay or copy of the cached image, with the guest helper installed in it), its broker and published-port sockets, and the name claim held while it starts. Removed when the agent stops; leftovers of crashed runs are reconciled on the next start. Native agents' writable layers live under `/run/qontain/layers/<agent>` instead. | runtime |
 | `~/.qontain/logs/` | `run-<agent>.log` for detached agents, `supervisor-*.log` for detached compose runs | `run -d`, `compose up -d` |
@@ -147,6 +147,8 @@ platform you already have.
 | `QONTAIN_BROKER_TOKEN` | When set, the broker requires the token on egress, channel and tool routes, sent as `X-Qontain-Token: <token>` (what the Python, TypeScript and Rust SDKs send) or `Authorization: Bearer <token>`; `/healthz` and `/metrics` stay open. Unset/empty = auth off. |
 | `QONTAIN_CONTROL_TOKEN` | Operator credential for `POST /control/breaker` (trip or reset the circuit breaker). Never give it to agents. Unset: the breaker cannot be changed over HTTP. |
 | `QONTAIN_METRICS_AUTH` | Set to `1` to also require the bearer token on `/metrics` (it exposes fleet spend/token totals). Off by default so Prometheus scraping works; needs `QONTAIN_BROKER_TOKEN`. `/healthz` is always open. |
+| `QONTAIN_EVENTS_MAX_BYTES` | Bytes one run's flight recorder log may reach before it stops recording bodies (default 256 MiB). Past it every event is still recorded, without its `*_body` fields, and one `recorder_truncated` event marks the point. |
+| `QONTAIN_RECORDER_REQUIRED` | Set to `1` to fail closed when the flight recorder cannot write: a tool call or channel message whose event cannot be written gets `503` instead of its result, an egress response whose event cannot be written is cut off, and after a failed write every egress, tool and channel request is refused with `503` until the broker restarts. Off by default: a failed write is logged and the request goes ahead. |
 | `QONTAIN_TOOL_<NAME>` | Host-side HTTP endpoint backing a broker tool (e.g. `QONTAIN_TOOL_WEB_SEARCH=http://127.0.0.1:9201`). |
 | `QONTAIN_ALLOW_ISOLATION_DOWNGRADE` | Set to `1` to let an `isolation: microvm` agent run in the namespace sandbox when this host or build cannot run microVMs (no `krun` feature or no `/dev/kvm`). qontain warns. Without it such a start fails. |
 | `QONTAIN_ALLOW_DOCKER_EGRESS` | Set to `1` to run brokered docker agents where docker cannot confine their egress (Docker Desktop on macOS). They can then bypass the broker, so its allowlist and budgets do not hold. Refused without it. |
@@ -276,6 +278,17 @@ fail-closed:
   response that reports usage is charged, a request body naming a `model`
   is charged its estimate when the response reports none, and anything else
   is free. Budgets still count tool calls and duration for every agent.
+
+## Flight recorder
+
+Each run's log is one JSON object per line. Every event carries `seq`, and
+`prev_hash`, the SHA-256 of the line before it (all zeros for the first), so
+`qontain events --verify <run>` can show a line that was edited, removed or
+reordered, or a line that is not an event; it exits non-zero when the chain
+is broken. It cannot show events cut off the end of the log, or a log
+rewritten as a whole by someone who can write `~/.qontain`: the chain makes
+tampering evident, it does not prevent it. Logs written before the chain
+existed verify as unchained.
 
 ## Wires
 
