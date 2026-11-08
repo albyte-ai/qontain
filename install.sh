@@ -10,8 +10,14 @@
 # sudo. macOS: Apple Silicon with Homebrew; libkrun comes from the slp/krun tap.
 set -euo pipefail
 
+# Pinned upstream artifacts. Bumping a version means updating its pin too:
+# the tarball SHA256s are the release assets' digests, the commit is what
+# `git ls-remote https://github.com/containers/libkrun refs/tags/<tag>` reports.
 LIBKRUNFW_VERSION=v5.6.2
+LIBKRUNFW_SHA256_x86_64=016c32ddb2a28aa300382cab33352d63a41a901eb36ee8d1ca24b389791c8b91
+LIBKRUNFW_SHA256_aarch64=dea7905a167eee17d482200ea2fe15871aceb293b0674ac825ed7ae69759399f
 LIBKRUN_VERSION=v1.19.7
+LIBKRUN_COMMIT=43b2f5aadeebb90f42053c9df2ec8b16583e554f
 PREFIX=${PREFIX:-$HOME/.local}
 microvm=1
 [ "${1:-}" = --no-microvm ] && microvm=0
@@ -41,14 +47,22 @@ install_libkrun_linux() {
   else
     die "no dnf or apt-get; install libkrun $LIBKRUN_VERSION yourself, or use --no-microvm"
   fi
-  local tmp
+  local tmp sum_var want_sum got_commit
+  sum_var=LIBKRUNFW_SHA256_$arch
+  want_sum=${!sum_var:-}
+  [ -n "$want_sum" ] || die "no pinned libkrunfw checksum for $arch"
   tmp=$(mktemp -d)
   say "installing libkrunfw $LIBKRUNFW_VERSION (prebuilt guest kernel)"
   curl -sSfL -o "$tmp/krunfw.tgz" \
     "https://github.com/containers/libkrunfw/releases/download/$LIBKRUNFW_VERSION/libkrunfw-$arch.tgz"
+  printf '%s  %s\n' "$want_sum" "$tmp/krunfw.tgz" | sha256sum -c --quiet - > /dev/null 2>&1 \
+    || die "libkrunfw-$arch.tgz does not match its pinned SHA256 $want_sum; not installing it"
   sudo tar xzf "$tmp/krunfw.tgz" -C /usr/local
   say "building libkrun $LIBKRUN_VERSION"
   git -c advice.detachedHead=false clone -q --depth 1 --branch "$LIBKRUN_VERSION" https://github.com/containers/libkrun.git "$tmp/libkrun"
+  got_commit=$(git -C "$tmp/libkrun" rev-parse HEAD)
+  [ "$got_commit" = "$LIBKRUN_COMMIT" ] \
+    || die "libkrun $LIBKRUN_VERSION is commit $got_commit, not the pinned $LIBKRUN_COMMIT; not building it"
   make -C "$tmp/libkrun" -j"$(nproc)" NET=1 > "$tmp/libkrun-build.log" 2>&1 \
     || die "libkrun build failed; log: $tmp/libkrun-build.log"
   sudo make -C "$tmp/libkrun" install NET=1 PREFIX=/usr/local > /dev/null
