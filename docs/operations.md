@@ -310,6 +310,31 @@ Qontainfile you run with `--file`, the compose file or the broker config
 sets it. `qontain events` prints one compact line per event; `--json` shows
 every field. The dashboard never shows bodies.
 
+## Replay
+
+`qontain compose replay <run-id>` starts the compose file's agents against
+a broker that answers egress and tool calls from the run's recording. It
+never contacts an upstream or a tool backend, reads no credentials and
+spends no budget. Wires between agents are delivered live.
+
+- **Strict** (the default): a request is answered with a recorded response
+  to the same agent, method, host and path (or tool), with the same query
+  string (API-key parameters removed) and the same request body by
+  SHA-256, in recorded order among identical requests. Anything else gets
+  `409` (`ReplayDivergence` in the SDKs) with `detail.differed`:
+  `request_body`, `query`, `no_recording` (nothing recorded, or nothing
+  left, for that target) or `unhashed_recording` (recorded before request
+  hashes existed), and a `replay_divergence` event naming the request and
+  what was expected. Strict replay detects divergence; it does not
+  generate new answers for changed requests.
+- **Loose** (`--loose`): each target's recorded responses are served in
+  order whatever was sent; when they run out the request gets `410`. This
+  is the only mode for recordings without request hashes.
+
+A response the recorder kept only in part (over 256 KiB) is refused with
+`409`, and runs recorded with `record: metadata`, or past the byte cap,
+have no bodies to replay.
+
 ## Wires
 
 A wire delivers to the first port its destination publishes, on

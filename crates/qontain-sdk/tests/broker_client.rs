@@ -106,6 +106,7 @@ async fn broker_denials_carry_their_kind_status_and_detail() {
         ("/tools/a", 401, DenialKind::Auth),
         ("/tools/b", 403, DenialKind::Policy),
         ("/tools/c", 410, DenialKind::ReplayExhausted),
+        ("/tools/c2", 409, DenialKind::ReplayDivergence),
         ("/tools/d", 422, DenialKind::Schema),
         ("/tools/e", 429, DenialKind::Budget),
         ("/tools/f", 501, DenialKind::ToolUnavailable),

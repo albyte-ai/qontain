@@ -37,6 +37,7 @@ LLM SDKs need no changes: qontain sets `ANTHROPIC_BASE_URL` and
 |---|---|---|
 | `BrokerAuthError` | 401 | Missing or wrong `QONTAIN_BROKER_TOKEN` |
 | `PolicyDenied` | 403 | Host, tool or channel not allowed for this agent |
+| `ReplayDivergence` | 409 | Strict replay has no recorded response to this request (`detail["differed"]` says why) |
 | `ReplayExhausted` | 410 | No more recorded responses in replay mode |
 | `SchemaViolation` | 422 | Message fails the wire's JSON schema (`detail` has the reason) |
 | `BudgetExceeded` | 429 | Token, cost or tool-call budget used up |

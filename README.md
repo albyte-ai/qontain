@@ -45,8 +45,8 @@ trust:
 - **Typed routes between agents.** Agents exchange messages only along wires
   you declare, optionally checked against a JSON Schema before delivery.
 - **A flight recorder.** Every egress, tool call, denial and message is
-  logged per run, and a run can be replayed offline against its recorded
-  responses.
+  logged per run, with what the agent sent, and a run can be replayed
+  offline from its recorded model and tool responses.
 - **Keys stay outside the agent.** The broker holds provider API keys and
   sets them on the way out; the agent never sees them.
 - **No changes to the agent.** Anthropic and OpenAI SDKs reach the broker
@@ -241,7 +241,7 @@ wires:
 ```bash
 sudo qontain compose up -f qontain-compose.yaml   # --detach to run in the background
 qontain top -w 2                                  # live spend against each budget
-qontain compose replay <run-id>                   # re-run offline against recorded responses
+qontain compose replay <run-id>                   # re-run offline; a request that differs is refused
 qontain kill-all                                  # stop every agent on the host
 ```
 
@@ -253,8 +253,11 @@ qontain kill-all                                  # stop every agent on the host
   hosts you did not list.
 - Multi-agent pipelines in CI: each job has hard spend limits and an audit
   log.
-- Agent evaluation: record a run once, then replay it against new prompts or
-  code without calling the model again.
+- Agent evaluation: record a run once, then replay it offline without calling
+  the model or tools again. Strict replay (the default) answers only requests
+  identical to the recorded ones and reports the first that differs, so it
+  shows where changed prompts or code diverge; `--loose` re-serves the
+  recorded responses in order whatever is sent.
 - Governance on platforms that already isolate: `qontain broker` as a sidecar
   in an ECS task or Kubernetes pod, without a second sandbox.
 

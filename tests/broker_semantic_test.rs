@@ -1,7 +1,7 @@
 //! Phase 3 broker tests: channels (wires), tool brokering, flight recorder,
 //! and replay mode.
 
-use qontain::network::broker::{AgentPolicy, EgressBroker, ReplayCache, Wire, WireKey};
+use qontain::network::broker::{AgentPolicy, EgressBroker, ReplayCache, ReplayMode, Wire, WireKey};
 use qontain::spec::{Budget, BudgetAction};
 use qontain::state::events::{EventKind, EventLog, Outcome};
 use qontain::state::usage::UsageStore;
@@ -348,8 +348,8 @@ async fn flight_recorder_captures_egress_and_replay_serves_it() {
 
     // --- Replay run: responses come from the recording, never upstream ---
     let usage2 = UsageStore::with_path(dir.path().join("usage2.json")).unwrap();
-    let replay_broker =
-        EgressBroker::new_insecure_for_tests(usage2).with_replay(ReplayCache::from_events(&events));
+    let replay_broker = EgressBroker::new_insecure_for_tests(usage2)
+        .with_replay(ReplayCache::from_events(&events, ReplayMode::Loose));
     replay_broker
         .try_register(AgentPolicy {
             agent_name: "researcher".into(),
@@ -762,10 +762,13 @@ async fn replay_serves_the_recorded_content_type_and_refuses_truncated_recording
     let broker = EgressBroker::new_insecure_for_tests(
         UsageStore::with_path(dir.path().join("u.json")).unwrap(),
     )
-    .with_replay(ReplayCache::from_events(&[
-        recorded("data: one\n\n", false),
-        recorded("data: partial", true),
-    ]));
+    .with_replay(ReplayCache::from_events(
+        &[
+            recorded("data: one\n\n", false),
+            recorded("data: partial", true),
+        ],
+        ReplayMode::Loose,
+    ));
     broker
         .try_register(AgentPolicy {
             agent_name: "r".into(),
@@ -1001,4 +1004,133 @@ async fn tool_arguments_results_and_wire_messages_are_recorded() {
         qontain::state::events::sha256_hex(b"the findings")
     );
     assert_eq!(wire["message_truncated"], false);
+}
+
+/// Strict replay answers only identical requests, from the recording, and
+/// never reaches the upstream or the tool backend; a request that differs
+/// is refused with 409 and recorded as a divergence.
+#[tokio::test]
+async fn strict_replay_serves_identical_requests_offline_and_records_divergence() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = mock_llm_upstream(
+        r#"{"model":"claude-sonnet-4-5","content":[{"type":"text","text":"recorded answer"}],"usage":{"input_tokens":10,"output_tokens":5}}"#,
+    )
+    .await;
+    let backend = mock_tool_backend().await;
+    let host = format!("127.0.0.1:{}", upstream.port());
+    let policy = || AgentPolicy {
+        agent_name: "researcher".into(),
+        source_ips: vec!["127.0.0.1".into()],
+        allowed_hosts: vec![host.clone()],
+        tools_allowed: vec!["search".into()],
+        ..Default::default()
+    };
+    let client = reqwest::Client::new();
+
+    // Recording run.
+    let recorded_path = dir.path().join("run-live.jsonl");
+    let usage = UsageStore::with_path(dir.path().join("u1.json")).unwrap();
+    let live = EgressBroker::new_insecure_for_tests(usage)
+        .with_tool_endpoint("search", &format!("http://{backend}/"));
+    live.attach_event_log(Arc::new(
+        EventLog::create_at("run-live", recorded_path.clone()).unwrap(),
+    ))
+    .await;
+    live.try_register(policy()).await.unwrap();
+    let live = serve(live).await;
+    let prompt = r#"{"messages":[{"role":"user","content":"hi"}]}"#;
+    let sent = client
+        .post(format!("http://{live}/egress/{host}/v1/messages?beta=1"))
+        .body(prompt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sent.status(), 200);
+    let _ = sent.text().await.unwrap();
+    let tool = client
+        .post(format!("http://{live}/tools/search"))
+        .body(r#"{"q":"rust"}"#)
+        .send()
+        .await
+        .unwrap();
+    let live_result = tool.text().await.unwrap();
+    assert!(live_result.contains("tool-result"), "{live_result}");
+
+    // Replay run: no tool backend configured, so a live call would fail.
+    let events = EventLog::read_at(&recorded_path).unwrap();
+    let replay_path = dir.path().join("run-replay.jsonl");
+    let usage = UsageStore::with_path(dir.path().join("u2.json")).unwrap();
+    let replay = EgressBroker::new_insecure_for_tests(usage)
+        .with_replay(ReplayCache::from_events(&events, ReplayMode::Strict));
+    replay
+        .attach_event_log(Arc::new(
+            EventLog::create_at("run-replay", replay_path.clone()).unwrap(),
+        ))
+        .await;
+    replay.try_register(policy()).await.unwrap();
+    let replay = serve(replay).await;
+
+    let tool = client
+        .post(format!("http://{replay}/tools/search"))
+        .body(r#"{"q":"rust"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tool.status(), 200);
+    assert_eq!(tool.headers()["x-qontain-replay"], "1");
+    assert_eq!(tool.text().await.unwrap(), live_result);
+
+    let changed = client
+        .post(format!("http://{replay}/egress/{host}/v1/messages?beta=1"))
+        .body(r#"{"messages":[{"role":"user","content":"a new prompt"}]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(changed.status(), 409);
+    let refusal: serde_json::Value = changed.json().await.unwrap();
+    assert_eq!(refusal["error"]["type"], "qontain_egress_denied");
+    assert_eq!(refusal["error"]["detail"]["differed"], "request_body");
+
+    let other_query = client
+        .post(format!("http://{replay}/egress/{host}/v1/messages?beta=2"))
+        .body(prompt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_query.status(), 409);
+
+    let same = client
+        .post(format!("http://{replay}/egress/{host}/v1/messages?beta=1"))
+        .body(prompt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(same.status(), 200);
+    assert!(same.text().await.unwrap().contains("recorded answer"));
+
+    let other_tool_call = client
+        .post(format!("http://{replay}/tools/search"))
+        .body(r#"{"q":"go"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_tool_call.status(), 409);
+
+    let divergences: Vec<_> = EventLog::read_at(&replay_path)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == EventKind::ReplayDivergence)
+        .collect();
+    assert_eq!(divergences.len(), 3);
+    assert_eq!(divergences[0].outcome(), Some(Outcome::ReplayDiverged));
+    assert_eq!(divergences[0].detail["surface"], "egress");
+    assert_eq!(divergences[0].detail["differed"], "request_body");
+    assert_eq!(divergences[1].detail["differed"], "query");
+    assert_eq!(divergences[2].detail["surface"], "tool");
+    assert_eq!(divergences[2].detail["tool"], "search");
+    assert_eq!(
+        divergences[2].detail["expected_sha256"],
+        serde_json::Value::Null,
+        "the only recorded call was answered already"
+    );
 }

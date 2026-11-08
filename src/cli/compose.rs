@@ -1,5 +1,6 @@
 use super::supervisors::{self, Stopped};
 use clap::Args;
+use qontain::network::broker::ReplayMode;
 use qontain::runtime::orchestrator::Orchestrator;
 use qontain::spec::ComposeSpec;
 use qontain::spec::agent::PortMapping;
@@ -44,6 +45,11 @@ pub enum ComposeAction {
         file: String,
         #[arg(short, long, default_value_t = false)]
         detach: bool,
+        /// Answer each target's recorded responses in order, whatever the
+        /// request; by default a request that differs from the recording
+        /// is refused (409) and recorded as a replay_divergence
+        #[arg(long, default_value_t = false)]
+        loose: bool,
     },
     /// Internal: run as the background supervisor for a detached compose up
     #[command(hide = true)]
@@ -53,6 +59,9 @@ pub enum ComposeAction {
         /// Replay a recorded run instead of live egress
         #[arg(long)]
         replay: Option<String>,
+        /// Loose replay (see `compose replay --loose`)
+        #[arg(long, default_value_t = false, requires = "replay")]
+        loose: bool,
     },
 }
 
@@ -88,7 +97,7 @@ fn supervisor_log(file_abs: &Path) -> anyhow::Result<PathBuf> {
 /// Start a detached supervisor (`qontain compose supervise`) that keeps the
 /// broker, flight recorder and budget monitor alive after this process
 /// exits, and wait until it reports every agent started.
-async fn spawn_supervisor(file: &str, replay: Option<&str>) -> anyhow::Result<()> {
+async fn spawn_supervisor(file: &str, replay: Option<(&str, ReplayMode)>) -> anyhow::Result<()> {
     let file_abs = std::fs::canonicalize(file)?;
     if let Some(existing) = qontain::state::supervisor::read(&file_abs)?
         && supervisors::is_alive(existing.pid)
@@ -107,8 +116,11 @@ async fn spawn_supervisor(file: &str, replay: Option<&str>) -> anyhow::Result<()
         "--file".into(),
         file_abs.clone().into(),
     ];
-    if let Some(run_id) = replay {
+    if let Some((run_id, mode)) = replay {
         args.extend(["--replay".into(), run_id.into()]);
+        if mode == ReplayMode::Loose {
+            args.push("--loose".into());
+        }
     }
     let mut child = super::background::spawn(&args, &log_path)?;
     let pid = child.id();
@@ -162,25 +174,39 @@ pub async fn execute(args: ComposeArgs) -> anyhow::Result<()> {
             run_id,
             file,
             detach,
+            loose,
         } => {
             let compose = ComposeSpec::from_file(&file)?;
             qontain::state::events::EventLog::read(&run_id)?;
+            let mode = replay_mode(loose);
             if detach && detached_supervisor() {
-                spawn_supervisor(&file, Some(&run_id)).await?;
+                spawn_supervisor(&file, Some((&run_id, mode))).await?;
             } else {
                 let orchestrator = Orchestrator::new().await?;
-                orchestrator.replay(&compose, &run_id, detach).await?;
+                orchestrator.replay(&compose, &run_id, mode, detach).await?;
             }
         }
-        ComposeAction::Supervise { file, replay } => {
+        ComposeAction::Supervise {
+            file,
+            replay,
+            loose,
+        } => {
             let compose = ComposeSpec::from_file(&file)?;
             let orchestrator = Orchestrator::new().await?;
             orchestrator
-                .supervise(&compose, &file, replay.as_deref())
+                .supervise(&compose, &file, replay.as_deref(), replay_mode(loose))
                 .await?;
         }
     }
     Ok(())
+}
+
+fn replay_mode(loose: bool) -> ReplayMode {
+    if loose {
+        ReplayMode::Loose
+    } else {
+        ReplayMode::Strict
+    }
 }
 
 /// Stop the supervisor, if any; stop the agents directly when there is none

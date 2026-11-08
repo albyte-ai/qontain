@@ -4,7 +4,7 @@
 use super::admission::{self, Admission, Estimate};
 use super::inflight::{Refresher, Slot};
 use super::meter_tap::{Metering, Tap};
-use super::replay::Recorded;
+use super::replay;
 use super::{
     BrokerState, UNKNOWN_AGENT, auth, deny, egress_host, headers as relay_headers, merge,
     next_req_id, record_body,
@@ -223,8 +223,30 @@ pub(super) async fn handle_egress(
 
     if let Some(cache) = state.replay.get() {
         release(reservation);
-        state.metrics.admitted(Surface::Egress);
-        return replay_response(cache.next(agent, method.as_str(), &host, &path));
+        let sha256 = request_record["request_sha256"]
+            .as_str()
+            .unwrap_or_default();
+        let request = replay::Request {
+            sha256,
+            query: query.as_deref(),
+        };
+        let found = cache.egress(agent, method.as_str(), &host, &path, &request);
+        match &found {
+            Ok(_) => state.metrics.admitted(Surface::Egress),
+            Err(divergence) => {
+                state.metrics.denied(Surface::Egress);
+                replay::record_divergence(
+                    &state,
+                    agent,
+                    serde_json::json!({
+                        "surface": "egress", "req_id": req_id, "method": method.as_str(),
+                        "host": host, "path": path, "query": query, "request_sha256": sha256,
+                    }),
+                    divergence,
+                );
+            }
+        }
+        return replay::respond(found);
     }
 
     let Ok(mut url) = reqwest::Url::parse(&format!("{}://{host}/", state.upstream_scheme)) else {
@@ -294,35 +316,6 @@ pub(super) async fn handle_egress(
     *relayed.status_mut() = status;
     *relayed.headers_mut() = response_headers;
     relayed
-}
-
-fn replay_response(recorded: Option<Recorded>) -> Response<Body> {
-    let Some(recorded) = recorded else {
-        return deny(
-            StatusCode::GONE,
-            "replay cache exhausted: no more recorded responses for this request",
-        );
-    };
-    if recorded.truncated {
-        return deny(
-            StatusCode::CONFLICT,
-            "the recorded response was truncated by the flight recorder and cannot be replayed",
-        );
-    }
-    let content_type = recorded
-        .content_type
-        .as_deref()
-        .and_then(|ct| axum::http::HeaderValue::from_str(ct).ok())
-        .unwrap_or(axum::http::HeaderValue::from_static("application/json"));
-    let mut response = Response::new(Body::from(recorded.body));
-    *response.status_mut() = StatusCode::from_u16(recorded.status).unwrap_or(StatusCode::OK);
-    let h = response.headers_mut();
-    h.insert(header::CONTENT_TYPE, content_type);
-    h.insert(
-        "x-qontain-replay",
-        axum::http::HeaderValue::from_static("1"),
-    );
-    response
 }
 
 /// Relays one upstream response to the agent and charges for it.
