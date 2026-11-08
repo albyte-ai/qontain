@@ -22,7 +22,7 @@ use qontain::runtime::{AgentInspectInfo, AgentInstance, ContainerRuntime, PortIn
 #[derive(Parser)]
 #[command(
     name = "qontain",
-    about = "Container runtime for AI agents. Isolate agents in microVMs with port-based communication.",
+    about = "Run AI agents like untrusted code: own kernel, no network, a broker for every request",
     version
 )]
 pub struct Cli {
@@ -40,7 +40,7 @@ pub enum Command {
     Pull(registry::PullArgs),
     /// List local agent images
     Images(registry::ImagesArgs),
-    /// Run an agent in an isolated container
+    /// Run an agent in its sandbox (microVM, namespace sandbox or docker)
     Run(run::RunArgs),
     /// Start a multi-agent topology from a compose file
     Compose(compose::ComposeArgs),
