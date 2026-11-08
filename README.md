@@ -99,6 +99,12 @@ on Linux, or the docker backend on macOS.
   qontain with the hypervisor entitlement. No root is needed. See
   [docs/macos.md](docs/macos.md).
 
+Tagged releases also attach prebuilt Linux binaries for x86_64 and arm64
+(glibc 2.17+): `qontain` with the namespace sandbox, a `qontain-docker`
+build that adds the docker backend, and `qontain-guest`, with
+`SHA256SUMS`. They have no microVM support, which links against libkrun:
+use `./install.sh` for that.
+
 ## Usage
 
 ### Packaging an agent
