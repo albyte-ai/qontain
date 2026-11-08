@@ -19,6 +19,8 @@ mod headers;
 mod host;
 mod inflight;
 mod meter_tap;
+#[cfg(test)]
+mod property_tests;
 mod replay;
 mod tools;
 

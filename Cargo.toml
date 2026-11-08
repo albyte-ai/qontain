@@ -60,6 +60,9 @@ tracing-subscriber = "0.3"
 futures-util = "0.3"
 # The docker integration tests build containers qontain did not create.
 bollard = "0.18"
+proptest = "1"
+# Snapshots live in tests/snapshots; review changes with `cargo insta review`.
+insta = "1"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 qontain-native = { path = "crates/qontain-native" }
