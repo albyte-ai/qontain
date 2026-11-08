@@ -224,7 +224,7 @@ agents:
     isolation: microvm             # default here: container (plain OCI image)
     entrypoint: /app/writer.py
     volumes: ["./agents:/app:ro", "./drafts:/out"]   # relative to this file
-    ports: ["8081:8080"]           # wires deliver to the first port
+    ports: ["8081:8080"]           # wires deliver to the first port, signed
     healthcheck: {endpoint: /health}
 
 wires:

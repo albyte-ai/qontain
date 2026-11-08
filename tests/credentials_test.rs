@@ -4,7 +4,7 @@
 //! the agent, the flight recorder, logs, metrics, the usage file, tool
 //! backends or channel destinations.
 
-use qontain::network::broker::{AgentPolicy, EgressBroker, Wire};
+use qontain::network::broker::{AgentPolicy, EgressBroker, Wire, WireKey};
 use qontain::runtime::broker_session::agent_policy;
 use qontain::spec::AgentSpec;
 use qontain::state::events::{EventKind, EventLog};
@@ -325,6 +325,7 @@ async fn the_secret_never_reaches_events_logs_metrics_usage_tools_or_channels() 
             channel: "out".into(),
             to_agent: "dest".into(),
             to_addr: dest.to_string(),
+            key: WireKey::generate().unwrap(),
             schema: None,
         }],
     )

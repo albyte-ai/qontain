@@ -53,6 +53,13 @@ reached or did not answer within `timeout`; `Broker.from_env()` raises
 The broker token is sent as `X-Qontain-Token`, so `Authorization` stays free for
 the agent's own API keys. `call_tool(name)` with no arguments sends JSON `null`.
 
+A channel receiver runs only for deliveries the broker signed with this
+agent's `QONTAIN_WIRE_KEY` (set by qontain; `Agent(..., wire_key=...)`
+overrides it) within the last 300 seconds and not seen before; anything else
+gets 401, so a local process posting to the agent's port cannot pose as
+another agent. Without a key every delivery is refused. Plain routes are not
+signed: anything that can reach the port can call them.
+
 `Agent` routes on the path without its query string, answers request bodies
 over 8 MiB with 413 and a bad `Content-Length` with 400. Raise
 `AgentError(status, message)` from a handler to reply with that status; any

@@ -1,10 +1,11 @@
 //! `/channels/{channel}`: agent-to-agent messages, along declared wires
 //! only. The broker finds the wire whose source is the calling agent and
 //! whose channel matches, checks the payload against the wire's schema, and
-//! delivers it to the destination agent.
+//! delivers it to the destination agent, signed (see `wire_auth`).
 
 use super::{
     BrokerState, UNKNOWN_AGENT, auth, deny, deny_with_detail, read_capped, relay, relay_failed,
+    wire_auth,
 };
 use crate::network::metrics::Surface;
 use crate::state::events::{EventKind, Outcome};
@@ -107,13 +108,32 @@ pub(super) async fn handle_channel(
         }
     }
 
-    let url = format!("http://{}/channels/{}", wire.to_addr, channel);
+    let path = format!("/channels/{channel}");
+    let url = format!("http://{}{path}", wire.to_addr);
     let bytes = body.len();
+    let delivery_id = uuid::Uuid::new_v4().simple().to_string();
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let signature = wire_auth::Delivery {
+        method: "POST",
+        path: &path,
+        sender: agent,
+        channel: &channel,
+        timestamp,
+        id: &delivery_id,
+        body: &body,
+    }
+    .sign(&wire.key);
     let mut request = state
         .client
         .post(&url)
-        .header("x-qontain-source-agent", agent)
-        .header("x-qontain-channel", &channel)
+        .header(wire_auth::SOURCE_HEADER, agent)
+        .header(wire_auth::CHANNEL_HEADER, &channel)
+        .header(wire_auth::TIMESTAMP_HEADER, timestamp.to_string())
+        .header(wire_auth::DELIVERY_HEADER, &delivery_id)
+        .header(wire_auth::SIGNATURE_HEADER, signature)
         .body(body);
     if let Some(ct) = headers.get(header::CONTENT_TYPE) {
         request = request.header(header::CONTENT_TYPE, ct);

@@ -20,7 +20,24 @@ import {
   ToolUnavailable,
   UpstreamError,
 } from "../src/index.ts";
-import { MAX_BODY_BYTES } from "../src/agent.ts";
+import { MAX_BODY_BYTES, signDelivery } from "../src/agent.ts";
+
+const WIRE_KEY = "qontain-test-wire-key-0123456789abcdef";
+
+function signedHeaders(
+  path: string,
+  body: string,
+  { key = WIRE_KEY, sender = "coder", channel = "findings", timestamp = Math.floor(Date.now() / 1000), delivery = "d-1" } = {},
+): Record<string, string> {
+  const ts = String(timestamp);
+  return {
+    "x-qontain-source-agent": sender,
+    "x-qontain-channel": channel,
+    "x-qontain-timestamp": ts,
+    "x-qontain-delivery": delivery,
+    "x-qontain-signature": signDelivery(key, "POST", path, sender, channel, ts, delivery, Buffer.from(body)),
+  };
+}
 
 type Reply = [status: number, body: unknown];
 
@@ -169,7 +186,7 @@ describe("Agent", () => {
   }
 
   it("serves health, routes and channels", async () => {
-    const agent = new Agent("researcher")
+    const agent = new Agent("researcher", 0, WIRE_KEY)
       .route("/run", (body) => ({ echo: body }))
       .route("/text", () => "plain")
       .route("/nothing", () => undefined)
@@ -212,12 +229,68 @@ describe("Agent", () => {
 
     const channel = await fetch(`${url}/channels/findings`, {
       method: "POST",
-      headers: { "x-qontain-source-agent": "coder" },
+      headers: signedHeaders("/channels/findings", JSON.stringify({ n: 2 })),
       body: JSON.stringify({ n: 2 }),
     });
     assert.deepEqual(await channel.json(), { from: "coder", got: { n: 2 } });
 
     assert.equal((await fetch(`${url}/missing`, { method: "POST" })).status, 404);
+  });
+
+  it("signs like the broker's shared test vector", () => {
+    const body = new TextEncoder().encode('{"topic":"x"}');
+    assert.equal(
+      signDelivery(WIRE_KEY, "POST", "/channels/findings", "researcher", "findings", "1700000000", "d-1", body),
+      "v1=34860db2b4498bdc98fb9bd4cce18c7208ae6e9c03caf35dc5d4e668980a9882",
+    );
+  });
+
+  it("refuses forged, unsigned, stale and replayed deliveries before the handler", async () => {
+    const calls: unknown[] = [];
+    const url = await start(
+      new Agent("writer", 0, WIRE_KEY).channel("findings", (message, source) => {
+        calls.push([message, source]);
+        return { ok: true };
+      }),
+    );
+    const path = "/channels/findings";
+    const body = JSON.stringify({ n: 1 });
+    const warn = console.warn;
+    console.warn = () => {};
+    const post = async (headers: Record<string, string>, data = body) => {
+      const res = await fetch(`${url}${path}`, { method: "POST", headers, body: data });
+      const reply = (await res.json()) as { error?: { message: string } };
+      return [res.status, reply.error?.message];
+    };
+    try {
+      assert.deepEqual(await post({ "x-qontain-source-agent": "researcher" }), [401, "unsigned wire delivery"]);
+      const forged = signedHeaders(path, body, { key: "an-attacker-guess-0123456789abcdef" });
+      assert.deepEqual(await post(forged), [401, "invalid wire delivery signature"]);
+      const spoofed = { ...signedHeaders(path, body, { delivery: "d-2" }), "x-qontain-source-agent": "boss" };
+      assert.deepEqual(await post(spoofed), [401, "invalid wire delivery signature"]);
+      const repeated = new Headers(signedHeaders(path, body, { delivery: "d-6" }));
+      repeated.append("x-qontain-source-agent", "boss");
+      const res0 = await fetch(`${url}${path}`, { method: "POST", headers: repeated, body });
+      assert.equal(res0.status, 401);
+      await res0.arrayBuffer();
+      const tampered = signedHeaders(path, body, { delivery: "d-3" });
+      assert.deepEqual(await post(tampered, JSON.stringify({ n: 2 })), [401, "invalid wire delivery signature"]);
+      const stale = signedHeaders(path, body, { timestamp: Math.floor(Date.now() / 1000) - 301, delivery: "d-4" });
+      assert.deepEqual(await post(stale), [401, "stale wire delivery"]);
+      assert.deepEqual(calls, []);
+
+      const good = signedHeaders(path, body, { delivery: "d-5" });
+      assert.equal((await post(good))[0], 200);
+      assert.deepEqual(await post(good), [401, "replayed wire delivery"]);
+      assert.deepEqual(calls, [[{ n: 1 }, "coder"]]);
+
+      const keyless = await start(new Agent("writer", 0, "").channel("findings", () => assert.fail("handler ran")));
+      const res = await fetch(`${keyless}${path}`, { method: "POST", headers: signedHeaders(path, body), body });
+      assert.equal(res.status, 401);
+      assert.match(((await res.json()) as { error: { message: string } }).error.message, /QONTAIN_WIRE_KEY/);
+    } finally {
+      console.warn = warn;
+    }
   });
 
   it("passes non-JSON bodies through as bytes", async () => {

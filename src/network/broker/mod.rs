@@ -21,12 +21,14 @@ mod inflight;
 mod meter_tap;
 mod replay;
 mod tools;
+pub mod wire_auth;
 
 pub use attribution::RegistrationGuard;
 pub use auth::TOKEN_HEADER;
 pub use credentials::{Credential, RELOAD_INTERVAL as CREDENTIAL_RELOAD_INTERVAL};
 pub use host::{egress_host, host_allowed};
 pub use replay::ReplayCache;
+pub use wire_auth::WireKey;
 
 use crate::network::metrics::BrokerMetrics;
 use crate::spec::Budget;
@@ -53,6 +55,8 @@ pub struct Wire {
     /// Optional payload contract. Non-conforming messages are rejected
     /// with 422 before delivery and recorded in the flight recorder.
     pub schema: Option<serde_json::Value>,
+    /// Signs each delivery; only the destination agent holds it.
+    pub key: WireKey,
 }
 
 /// Per-agent egress policy registered with the broker at agent start.

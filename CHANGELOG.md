@@ -73,6 +73,12 @@ first commit.
   cannot enforce.
 - **Pinned microVM dependencies.** `install.sh` verifies the libkrunfw
   tarball's SHA256 and the libkrun commit before installing them.
+- **Signed wire deliveries.** The broker signs each delivery with a per-run
+  key only the receiving agent gets (`QONTAIN_WIRE_KEY`), and the SDKs
+  refuse unsigned, forged, stale or replayed deliveries with 401 before the
+  channel handler runs. **Breaking**: a standalone broker config needs
+  `key:` on every wire, and SDK channel receivers without a key refuse all
+  deliveries.
 
 ### Added
 

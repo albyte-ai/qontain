@@ -276,3 +276,46 @@ fail-closed:
   response that reports usage is charged, a request body naming a `model`
   is charged its estimate when the response reports none, and anything else
   is free. Budgets still count tool calls and duration for every agent.
+
+## Wires
+
+A wire delivers to the first port its destination publishes, on
+`127.0.0.1`: every backend needs a `ports:` mapping on a wire's target, and
+a wire to an agent without one is refused at start. Delivering to the
+agent's sandbox address instead is not implemented yet.
+
+Any local process can connect to that port, so the sender header alone
+proves nothing. Every delivery is signed:
+
+- For each run, qontain generates a random key per receiving agent and
+  passes it to that agent alone as `QONTAIN_WIRE_KEY`. Senders never get
+  it; it is not written to events, logs or state files. `QONTAIN_WIRE_KEY`
+  in a compose `env:` or a spec's `env` is an error.
+- The broker sends `x-qontain-source-agent`, `x-qontain-channel`,
+  `x-qontain-timestamp` (unix seconds), `x-qontain-delivery` (a random id)
+  and `x-qontain-signature: v1=<hex>`, the HMAC-SHA256 under the key of
+  `qontain-wire-v1`, the method, the path, the sender, the channel, the
+  timestamp, the delivery id and the hex SHA-256 of the body, joined with
+  `\n`.
+- The Python, TypeScript and Rust SDKs check the signature in constant
+  time, refuse a timestamp more than 300 seconds off, a delivery id they
+  have seen, and a repeated signed header, and answer 401 before the
+  channel handler runs. Without `QONTAIN_WIRE_KEY` they refuse every
+  delivery. An agent that does not use an SDK must do the same checks
+  itself, or it can be sent forged messages.
+- Plain request routes on the same port (`route`, `handler`) are not
+  signed: anything that can reach the port can call them.
+
+The standalone broker does not start agents, so each wire in its config
+names where its key comes from, and the operator gives the destination the
+same value as `QONTAIN_WIRE_KEY`:
+
+```yaml
+wires:
+  - from: researcher.findings
+    to: writer
+    to_addr: 10.0.0.6:8080
+    key: {from_env: WRITER_WIRE_KEY}   # or {from_file: /run/secrets/writer-wire-key}; 32+ characters
+```
+
+Wires to the same agent must use the same key source.

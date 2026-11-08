@@ -1,4 +1,5 @@
 use crate::network::broker::ReplayCache;
+use crate::network::broker::wire_auth::WIRE_KEY_ENV;
 use crate::runtime::broker_session::{self, BrokerSession};
 use crate::runtime::budget_monitor::{self, BudgetMonitor, MonitoredAgent};
 use crate::runtime::signals::StopSignals;
@@ -256,7 +257,10 @@ impl Orchestrator {
             println!("  Starting {agent_name} ...");
 
             let spec = service.to_agent_spec(agent_name)?;
-            let config = StartConfig {
+            if spec.env.contains_key(WIRE_KEY_ENV) {
+                anyhow::bail!("agent {agent_name}: {WIRE_KEY_ENV} is set by qontain, not the spec");
+            }
+            let mut config = StartConfig {
                 name: agent_name.clone(),
                 ports: service.ports.clone(),
                 env: service
@@ -267,6 +271,9 @@ impl Orchestrator {
                 network: None,
                 broker: session.as_ref().map(BrokerSession::handle),
             };
+            config
+                .env
+                .extend(session.as_ref().and_then(|s| s.wire_key_env(agent_name)));
 
             // Built before the start, so an unreadable credential fails it.
             let policy = session

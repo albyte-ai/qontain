@@ -291,6 +291,9 @@ impl AgentService {
             if key.is_empty() || key.contains('=') {
                 anyhow::bail!("Agent '{name}': invalid env name {key:?}");
             }
+            if key == crate::network::broker::wire_auth::WIRE_KEY_ENV {
+                anyhow::bail!("Agent '{name}': {key} is set by qontain, not the compose file");
+            }
         }
         // The outbound allowlist may come from the image, so the hosts are
         // checked against it in `to_agent_spec`.

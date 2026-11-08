@@ -11,7 +11,7 @@
 - Flight recorder: per-run event log of every egress/tool/channel event (`qontain events`)
 - Deterministic replay: `qontain compose replay <run-id>` re-serves recorded LLM responses
 - Budget enforcement engine (duration via monitor; tokens/cost/tool-calls via broker admission control)
-- Agent-to-agent channels: declared `wires:` routed and logged through the broker
+- Agent-to-agent channels: declared `wires:` routed and logged through the broker; each delivery is signed with a key only the receiving agent holds, and the SDKs refuse anything else (see docs/operations.md, Wires)
 - Typed channels: per-wire JSON-Schema contracts enforced at the broker (422 on violation)
 - `qontain top`: live per-agent tokens/cost/tool-calls with budget remaining
 - Tool brokering: `tools_allowed` + `max_tool_calls` enforced host-side
