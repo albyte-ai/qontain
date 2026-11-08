@@ -501,7 +501,10 @@ fn credential_variables_are_not_passed_to_agents() {
     let env = qontain::runtime::agent_env::agent_env(
         &["MODE=x".to_string()],
         &spec.env,
-        Some("http://10.0.0.1:9"),
+        Some(qontain::runtime::agent_env::BrokerEnv {
+            url: "http://10.0.0.1:9",
+            token: None,
+        }),
     );
     assert!(
         !env.iter()

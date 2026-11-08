@@ -176,6 +176,13 @@ first commit.
 
 ### Fixed
 
+- Broker: `run` and `compose up` honour `QONTAIN_BROKER_TOKEN` (and
+  `QONTAIN_METRICS_AUTH`) and give the token to their agents as
+  `QONTAIN_BROKER_TOKEN`; before, only `qontain broker` did, and a run's
+  broker accepted anyone. A non-loopback or unparsable
+  `QONTAIN_BROKER_BIND` is refused without a token, like
+  `qontain broker --bind`. Compose files take `max_total_cost_usd`, the
+  aggregate breaker ceiling of the broker config.
 - Budgets: a second `run` or `compose up` of a live agent's name is refused
   without resetting that agent's recorded usage; usage is reset only once
   the new run holds the name. Before, the refused start zeroed it and the

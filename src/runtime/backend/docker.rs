@@ -254,7 +254,14 @@ async fn start_guarded(
         .broker
         .as_ref()
         .map(|b| format!("http://{broker_host}:{}", b.port));
-    let env = agent_env::agent_env(&config.env, &spec.env, broker_url.as_deref());
+    let env = agent_env::agent_env(
+        &config.env,
+        &spec.env,
+        broker_url.as_deref().map(|url| agent_env::BrokerEnv {
+            url,
+            token: config.broker.as_ref().and_then(|b| b.token.as_deref()),
+        }),
+    );
     let extra_hosts = if egress == Egress::Open {
         vec!["host.docker.internal:host-gateway".to_string()]
     } else {

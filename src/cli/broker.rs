@@ -1,10 +1,13 @@
 use clap::Args;
 use qontain::network::broker::{AgentPolicy, Credential, EgressBroker, Wire};
+#[cfg(test)]
+use qontain::runtime::broker_session::check_and_trip_breaker;
 use qontain::spec::broker::BrokerConfig;
 use qontain::spec::credentials::resolve_credentials;
 use qontain::spec::name::parse_wire_source;
 use qontain::state::usage::UsageStore;
 use std::net::SocketAddr;
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Run the egress broker standalone — as a sidecar next to agents in an ECS
@@ -26,36 +29,6 @@ pub struct BrokerArgs {
     /// the broker's control endpoints open to the network
     #[arg(long, default_value_t = false)]
     pub insecure_public_bind: bool,
-}
-
-/// How often the aggregate spend is summed.
-const BREAKER_POLL: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// Sum metered cost across `agents` and trip `breaker` if it is at or over
-/// `ceiling`. Returns whether the total is over the ceiling. Runs on every
-/// poll, so a breaker reset while spend is still over the ceiling trips
-/// again.
-fn check_and_trip_breaker(
-    usage: &UsageStore,
-    agents: &[String],
-    ceiling: f64,
-    breaker: &AtomicBool,
-) -> bool {
-    let total: f64 = agents
-        .iter()
-        .map(|a| usage.get(a).map(|u| u.cost_usd).unwrap_or(0.0))
-        .sum();
-    if total < ceiling {
-        return false;
-    }
-    if !breaker.swap(true, Ordering::Relaxed) {
-        tracing::error!(
-            total_cost_usd = total,
-            ceiling,
-            "Aggregate cost ceiling exceeded — circuit breaker TRIPPED, all egress halted"
-        );
-    }
-    true
 }
 
 /// A bind other than loopback exposes the broker, including its breaker
@@ -132,15 +105,13 @@ pub async fn build_broker(
     apply_config(config, &broker).await?;
 
     if let Some(ceiling) = config.max_total_cost_usd {
-        let breaker = broker.breaker();
-        let usage = UsageStore::new()?;
         let agents: Vec<String> = config.agents.iter().map(|a| a.name.clone()).collect();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(BREAKER_POLL).await;
-                check_and_trip_breaker(&usage, &agents, ceiling, &breaker);
-            }
-        });
+        tokio::spawn(qontain::runtime::broker_session::watch_cost_ceiling(
+            UsageStore::new()?,
+            agents,
+            ceiling,
+            broker.breaker(),
+        ));
     }
 
     let (local, bound) = broker.bind(addr).await?;

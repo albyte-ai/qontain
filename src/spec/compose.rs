@@ -23,6 +23,11 @@ pub struct ComposeSpec {
     /// Messages flow ONLY along declared wires; everything else is denied.
     #[serde(default)]
     pub wires: Vec<WireSpec>,
+    /// Aggregate spend ceiling across every agent of the run: the broker's
+    /// circuit breaker trips, halting all egress, once their recorded
+    /// costs add up to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_cost_usd: Option<f64>,
 }
 
 /// One wire declaration: `from: researcher.findings` / `to: coder`.
@@ -371,6 +376,11 @@ impl ComposeSpec {
         }
         if self.agents.is_empty() {
             anyhow::bail!("At least one agent must be defined");
+        }
+        if let Some(ceiling) = self.max_total_cost_usd
+            && !(ceiling.is_finite() && ceiling > 0.0)
+        {
+            anyhow::bail!("max_total_cost_usd must be positive and finite, got {ceiling}");
         }
         if !self.networks.is_empty() {
             anyhow::bail!(

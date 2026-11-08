@@ -114,7 +114,10 @@ pub(crate) async fn start(
         agent_env::agent_env(
             &config.env,
             &spec.env,
-            config.broker.as_ref().map(|_| microvm::BROKER_GUEST_URL),
+            config.broker.as_ref().map(|b| agent_env::BrokerEnv {
+                url: microvm::BROKER_GUEST_URL,
+                token: b.token.as_deref(),
+            }),
         ),
     );
     let launch = microvm::VmLaunch {

@@ -10,11 +10,14 @@ use crate::spec::{AgentSpec, ComposeSpec};
 use crate::state::usage::UsageStore;
 use anyhow::{Context, Result};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A running broker. Its listeners stop when the session is dropped.
 pub struct BrokerSession {
     broker: Arc<EgressBroker>,
     port: u16,
+    /// QONTAIN_BROKER_TOKEN, which the session's agents are given.
+    token: Option<String>,
     /// Replay answers from a recording, so no upstream credential is used.
     replay: bool,
     _listeners: Vec<AbortOnDrop>,
@@ -34,8 +37,16 @@ impl BrokerSession {
             }
         }
         let replaying = replay.is_some();
+        let token = broker_token();
+        // Loopback, plus the addresses agents' traffic arrives at: the
+        // native sandboxes' broker address and the docker bridge. Never a
+        // wildcard unless QONTAIN_BROKER_BIND asks for one.
+        let bind_ip = broker_bind_ip()?;
+        check_bind(bind_ip, token.is_some())?;
         let mut broker = EgressBroker::new(UsageStore::new()?)
-            .with_control_token(std::env::var("QONTAIN_CONTROL_TOKEN").ok());
+            .with_auth_token(token.clone())
+            .with_control_token(std::env::var("QONTAIN_CONTROL_TOKEN").ok())
+            .with_metrics_auth(std::env::var("QONTAIN_METRICS_AUTH").is_ok_and(|v| v == "1"));
         if let Some(cache) = replay {
             broker = broker.with_replay(cache);
             println!("  REPLAY MODE: serving recorded responses, no live egress");
@@ -51,10 +62,6 @@ impl BrokerSession {
             broker.try_add_wire(wire).await?;
         }
 
-        // Loopback, plus the addresses agents' traffic arrives at: the
-        // native sandboxes' broker address and the docker bridge. Never a
-        // wildcard unless QONTAIN_BROKER_BIND asks for one.
-        let bind_ip = broker_bind_ip();
         let (addr, bound) = broker.bind(std::net::SocketAddr::new(bind_ip, 0)).await?;
         let port = addr.port();
         let mut listeners = vec![bound];
@@ -68,7 +75,7 @@ impl BrokerSession {
                 }
             }
         }
-        let listeners = listeners
+        let mut listeners: Vec<AbortOnDrop> = listeners
             .into_iter()
             .map(|listener| {
                 AbortOnDrop(tokio::spawn(async move {
@@ -79,9 +86,23 @@ impl BrokerSession {
             })
             .collect();
         println!("  Egress broker on :{port}");
+        if token.is_some() {
+            println!("  Broker auth: on (agents get QONTAIN_BROKER_TOKEN)");
+        }
+        if let Some(ceiling) = compose.max_total_cost_usd {
+            let agents: Vec<String> = compose.agents.keys().cloned().collect();
+            listeners.push(AbortOnDrop(tokio::spawn(watch_cost_ceiling(
+                UsageStore::new()?,
+                agents,
+                ceiling,
+                broker.breaker(),
+            ))));
+            println!("  Aggregate cost breaker: ${ceiling:.2}");
+        }
         Ok(Self {
             broker,
             port,
+            token,
             replay: replaying,
             _listeners: listeners,
         })
@@ -95,6 +116,7 @@ impl BrokerSession {
             agents: Default::default(),
             networks: Default::default(),
             wires: Vec::new(),
+            max_total_cost_usd: None,
         };
         Self::start(&compose, None).await
     }
@@ -111,6 +133,7 @@ impl BrokerSession {
         BrokerHandle {
             broker: self.broker.clone(),
             port: self.port,
+            token: self.token.clone(),
         }
     }
 
@@ -229,11 +252,78 @@ pub fn wire_targets(compose: &ComposeSpec) -> Result<Vec<Wire>> {
         .collect()
 }
 
-fn broker_bind_ip() -> std::net::IpAddr {
-    std::env::var("QONTAIN_BROKER_BIND")
+/// QONTAIN_BROKER_TOKEN, unless unset or empty.
+fn broker_token() -> Option<String> {
+    std::env::var("QONTAIN_BROKER_TOKEN")
         .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+        .filter(|t| !t.is_empty())
+}
+
+fn broker_bind_ip() -> Result<std::net::IpAddr> {
+    match std::env::var("QONTAIN_BROKER_BIND") {
+        Ok(v) => v
+            .parse()
+            .with_context(|| format!("QONTAIN_BROKER_BIND {v:?} is not an IP address")),
+        Err(_) => Ok(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+    }
+}
+
+/// A QONTAIN_BROKER_BIND other than loopback exposes the broker, its tool
+/// and channel routes and its breaker control endpoint to the network:
+/// that needs a token, as for `qontain broker --bind`.
+pub fn check_bind(ip: std::net::IpAddr, auth_on: bool) -> Result<()> {
+    if ip.is_loopback() || auth_on {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "refusing to bind the broker on {ip} (QONTAIN_BROKER_BIND) without authentication: \
+         set QONTAIN_BROKER_TOKEN, or unset QONTAIN_BROKER_BIND to listen on loopback and \
+         the agents' internal addresses only"
+    )
+}
+
+/// How often the aggregate spend is summed.
+pub const BREAKER_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Sum metered cost across `agents` and trip `breaker` if it is at or over
+/// `ceiling`. Returns whether the total is over the ceiling. Runs on every
+/// poll, so a breaker reset while spend is still over the ceiling trips
+/// again.
+pub fn check_and_trip_breaker(
+    usage: &UsageStore,
+    agents: &[String],
+    ceiling: f64,
+    breaker: &AtomicBool,
+) -> bool {
+    let total: f64 = agents
+        .iter()
+        .map(|a| usage.get(a).map(|u| u.cost_usd).unwrap_or(0.0))
+        .sum();
+    if total < ceiling {
+        return false;
+    }
+    if !breaker.swap(true, Ordering::Relaxed) {
+        tracing::error!(
+            total_cost_usd = total,
+            ceiling,
+            "Aggregate cost ceiling exceeded — circuit breaker TRIPPED, all egress halted"
+        );
+    }
+    true
+}
+
+/// Check the aggregate spend of `agents` against `ceiling` every
+/// [`BREAKER_POLL`], forever.
+pub async fn watch_cost_ceiling(
+    usage: UsageStore,
+    agents: Vec<String>,
+    ceiling: f64,
+    breaker: Arc<AtomicBool>,
+) {
+    loop {
+        tokio::time::sleep(BREAKER_POLL).await;
+        check_and_trip_breaker(&usage, &agents, ceiling, &breaker);
+    }
 }
 
 /// Where agents reach the broker: the native sandboxes' broker address
@@ -271,6 +361,18 @@ fn docker_bridge_ip() -> Option<std::net::IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_public_broker_bind_needs_a_token() {
+        let public: std::net::IpAddr = "0.0.0.0".parse().unwrap();
+        let err = check_bind(public, false).unwrap_err().to_string();
+        assert!(err.contains("QONTAIN_BROKER_TOKEN"), "{err}");
+        assert!(err.contains("QONTAIN_BROKER_BIND"), "{err}");
+        assert!(check_bind("10.1.2.3".parse().unwrap(), false).is_err());
+        assert!(check_bind(public, true).is_ok());
+        assert!(check_bind("127.0.0.1".parse().unwrap(), false).is_ok());
+        assert!(check_bind("::1".parse().unwrap(), false).is_ok());
+    }
 
     #[test]
     fn wires_go_to_the_targets_first_published_port() {
