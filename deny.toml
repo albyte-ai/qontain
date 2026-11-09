@@ -8,9 +8,6 @@ all-features = true
 yanked = "deny"
 # Each entry needs a reason and should be short-lived.
 ignore = [
-    # ruzstd 0.8 decompression bomb; the fix (0.9) is a breaking upgrade of
-    # qontain-oci's zstd layer decoding. Remove once it is upgraded.
-    { id = "RUSTSEC-2026-0344", reason = "needs the ruzstd 0.9 upgrade in qontain-oci" },
     # unsafe-libyaml (through serde_yaml) is unmaintained; no maintained
     # drop-in replacement is chosen yet.
     { id = "RUSTSEC-2024-0449", reason = "serde_yaml's libyaml backend; replacement not chosen yet" },
