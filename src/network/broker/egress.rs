@@ -191,11 +191,13 @@ pub(super) async fn handle_egress(
         _ => budget,
     };
     let (reservation, over_budget) = match admission::admit(
-        &state.usage,
+        state.budgets(),
         agent,
         admit_budget,
         &estimate,
-    ) {
+    )
+    .await
+    {
         Ok(Admission::Admitted {
             reservation,
             over_budget,
@@ -222,6 +224,15 @@ pub(super) async fn handle_egress(
                 "budget exhausted: request denied by admission control",
             );
         }
+        Ok(Admission::StoreUnavailable) => {
+            return refuse(
+                agent,
+                Outcome::DeniedBudget,
+                "budget_store_unavailable",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "budget store unavailable: this broker's lease on the shared budget has expired",
+            );
+        }
         Err(e) => {
             tracing::error!(%req_id, %agent, error = %e, "Usage store unavailable");
             state.metrics.denied(Surface::Egress);
@@ -238,7 +249,7 @@ pub(super) async fn handle_egress(
         && let Err(limited) = state.rates.admit(agent, b, rate_tokens)
     {
         if let Some(id) = reservation {
-            state.usage.release_egress(agent, id);
+            state.budgets().release_egress(agent, id);
         }
         let mut response = refuse(
             agent,
@@ -260,7 +271,7 @@ pub(super) async fn handle_egress(
     }
     let release = |id: Option<ReservationId>| {
         if let Some(id) = id {
-            state.usage.release_egress(agent, id);
+            state.budgets().release_egress(agent, id);
         }
     };
     let refresher = reservation.map(|id| Refresher::start(state.clone(), agent.to_string(), id));
@@ -482,6 +493,9 @@ impl Meter {
                 usage.cost_usd,
             );
         }
+        state
+            .budgets()
+            .charge_egress(&self.agent, usage.total_tokens(), usage.cost_usd);
         state.rates.refund_tokens(
             &self.agent,
             self.rate_tokens.saturating_sub(usage.total_tokens()),
@@ -498,7 +512,7 @@ impl Meter {
             );
         }
         if let Some(id) = self.reservation {
-            state.usage.release_egress(&self.agent, id);
+            state.budgets().release_egress(&self.agent, id);
         }
         tracing::info!(
             req_id = %self.req_id, agent = %self.agent, host = %self.host, status = %self.status,

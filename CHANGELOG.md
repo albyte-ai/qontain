@@ -89,6 +89,20 @@ first commit.
 
 ### Added
 
+- Shared budgets for standalone brokers: with `budget_store: {url, group,
+  password_file | password_env, ca_file?, run?, on_store_loss?}` in the
+  broker config and qontain built with `--features budget-redis`, brokers
+  in one group share one budget per agent and one circuit breaker through
+  Redis (`redis://` or `rediss://`). Each broker admits locally against a
+  lease carved from what is left, reports usage every second (and when
+  three quarters of a lease is used), returns its leases on shutdown, and
+  refuses with `503` (`budget_store_unavailable`) once the store has been
+  unreachable for longer than the 30-second lease. A broker with other
+  limits for an agent refuses to start. `max_total_cost_usd` becomes the
+  group's ceiling, and a trip or reset through `/control/breaker` reaches
+  every broker of the group within about a second. Admission now goes
+  through a `BudgetStore` trait, with the usage ledger as the default.
+
 - `qontain doctor`: checks the build, root, KVM, cgroup v2, user
   namespaces, Landlock, iptables, the agent subnet against the host's
   routes, docker, the guest helper, the state directory and the

@@ -431,8 +431,8 @@ fn example_qontainfiles_parse() {
     }
 }
 
-/// Every YAML example in the README and docs is a valid Qontainfile or
-/// compose file.
+/// Every YAML example in the README and docs is a valid Qontainfile,
+/// compose file or broker config.
 #[test]
 fn documented_yaml_examples_parse() {
     let mut files = vec![std::path::PathBuf::from("README.md")];
@@ -451,7 +451,9 @@ fn documented_yaml_examples_parse() {
                 (None, l) if l.starts_with("```yaml") => block = Some(String::new()),
                 (Some(_), l) if l.starts_with("```") => {
                     let yaml = block.take().unwrap();
-                    let result = if yaml.contains("\nagents:") || yaml.starts_with("agents:") {
+                    let result = if yaml.contains("source_ips:") {
+                        qontain::spec::broker::BrokerConfig::parse(&yaml).map(|_| ())
+                    } else if yaml.contains("\nagents:") || yaml.starts_with("agents:") {
                         qontain::spec::ComposeSpec::parse(&yaml).map(|_| ())
                     } else if yaml.contains("entrypoint:") && yaml.contains("runtime:") {
                         AgentSpec::parse(&yaml).map(|_| ())

@@ -6,6 +6,7 @@ use super::{
     relay, relay_failed, replay,
 };
 use crate::network::metrics::Surface;
+use crate::state::budget_store::{Reserve, reserve_waiting};
 use crate::state::events::{EventKind, Outcome};
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, Path, State};
@@ -116,9 +117,25 @@ pub(super) async fn handle_tool(
     };
 
     let max_calls = policy.policy.budget.as_ref().and_then(|b| b.max_tool_calls);
-    let reservation = match state.usage.try_reserve_tool_call(agent, max_calls) {
-        Ok(Some(id)) => id,
-        Ok(None) => {
+    let budgets = state.budgets();
+    let reserved = reserve_waiting(budgets, agent, || {
+        budgets.try_reserve_tool_call(agent, max_calls)
+    })
+    .await;
+    let reservation = match reserved {
+        Ok(Reserve::Admitted(id)) => id,
+        Ok(Reserve::Unavailable) => {
+            tracing::warn!(%agent, %tool, "Tool denied: budget store unavailable");
+            log(
+                Outcome::DeniedBudget,
+                serde_json::json!({"tool": tool, "reason": "budget_store_unavailable"}),
+            );
+            return denied(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "budget store unavailable: this broker cannot account for the call",
+            );
+        }
+        Ok(Reserve::Exhausted) => {
             tracing::warn!(%agent, %tool, "Tool denied: max_tool_calls reached");
             log(Outcome::DeniedBudget, serde_json::json!({"tool": tool}));
             return denied(
@@ -138,7 +155,7 @@ pub(super) async fn handle_tool(
     }
     let backend_failed = |error: &dyn std::fmt::Display| {
         tracing::error!(%agent, %tool, %error, "Tool backend failed");
-        state.usage.release_tool_call(agent, reservation);
+        state.budgets().release_tool_call(agent, reservation);
         state.metrics.upstream_error(Surface::Tool);
         log(Outcome::BackendFailed, serde_json::json!({"tool": tool}));
     };
@@ -159,7 +176,7 @@ pub(super) async fn handle_tool(
         }
     };
 
-    state.usage.commit_tool_call(agent, reservation);
+    state.budgets().commit_tool_call(agent, reservation);
     state.metrics.admitted(Surface::Tool);
     let mut detail = serde_json::json!({
         "tool": tool,

@@ -374,6 +374,11 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
   wire schemas that cannot be enforced are rejected.
 - **Sidecar mode.** `qontain broker` provides attribution, allowlists,
   budgets and recording next to agents on ECS, Kubernetes or EC2.
+- **Shared budgets.** Brokers serving the same agents can share one budget
+  per agent and one circuit breaker through Redis (`budget_store:` in the
+  broker config, `--features budget-redis`): each admits locally against a
+  lease on the budget, and refuses with `503` once it has lost the store
+  for longer than its 30-second lease.
 
 Details and all environment variables: [docs/operations.md](docs/operations.md).
 

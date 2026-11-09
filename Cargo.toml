@@ -46,6 +46,8 @@ ring = "0.17"
 regex = "1"
 qontain-docker = { version = "0.1.0", path = "crates/qontain-docker", optional = true }
 qontain-oci = { version = "0.1.0", path = "crates/qontain-oci" }
+# Budgets shared by a group of brokers (`budget_store:`), over TLS with ring as reqwest uses.
+redis = { version = "1", default-features = false, features = ["script", "connection-manager", "tokio-rustls-comp"], optional = true }
 
 # The native and microVM sandboxes are Linux-only. On other systems the
 # native/krun features compile to nothing (see build.rs).
@@ -63,6 +65,7 @@ default = ["native"]
 native = ["dep:qontain-native"]
 docker = ["dep:qontain-docker", "dep:qontain-firewall"]
 krun = ["dep:qontain-krun", "native"]
+budget-redis = ["dep:redis"]
 
 [dev-dependencies]
 libc = "0.2"
@@ -71,7 +74,7 @@ tempfile = "3"
 tracing-subscriber = "0.3"
 futures-util = "0.3"
 # Wire deliveries are tested end to end against the SDK's verifier.
-qontain-sdk = { path = "crates/qontain-sdk" }
+qontain-sdk = { version = "0.1.0", path = "crates/qontain-sdk" }
 # The docker integration tests build containers qontain did not create.
 bollard = "0.18"
 # A local TLS upstream for the extra-CA test; ring as reqwest uses.

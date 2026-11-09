@@ -6,6 +6,7 @@ use super::credentials::{CredentialMap, validate_credentials, validate_unmetered
 use super::name::AgentName;
 use super::{Budget, RecordMode};
 use crate::network::provider::prices::{PriceMap, validate_prices};
+use crate::state::budget_store::StoreLoss;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -26,6 +27,82 @@ pub struct BrokerConfig {
     /// Price overrides, over `~/.qontain/prices.yaml`.
     #[serde(default)]
     pub prices: PriceMap,
+    /// Share budgets and the breaker with other brokers in a group.
+    #[serde(default)]
+    pub budget_store: Option<BudgetStoreConfig>,
+}
+
+/// Where brokers sharing budgets keep them (docs/operations.md).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetStoreConfig {
+    /// `redis://host:port/db`, or `rediss://` for TLS. A user name may be
+    /// in it, a password may not.
+    pub url: String,
+    /// Brokers with the same group share one budget per agent name.
+    pub group: String,
+    /// A file holding the store's password (surrounding whitespace is
+    /// trimmed).
+    #[serde(default)]
+    pub password_file: Option<String>,
+    /// A variable of the broker's environment holding the password.
+    #[serde(default)]
+    pub password_env: Option<String>,
+    /// A PEM bundle of CAs to verify a `rediss://` store with, instead of
+    /// the system's roots.
+    #[serde(default)]
+    pub ca_file: Option<String>,
+    /// Registering a budget under another run resets its counters; brokers
+    /// of one group use the same run.
+    #[serde(default)]
+    pub run: String,
+    #[serde(default)]
+    pub on_store_loss: StoreLoss,
+}
+
+impl BudgetStoreConfig {
+    fn validate(&self) -> anyhow::Result<()> {
+        crate::state::budget_store::validate_group(&self.group)?;
+        let url = reqwest::Url::parse(&self.url)
+            .map_err(|_| anyhow::anyhow!("budget_store.url is not a URL"))?;
+        if !matches!(url.scheme(), "redis" | "rediss") {
+            anyhow::bail!(
+                "budget_store.url: {}:// stores are not supported; use redis:// or rediss://",
+                url.scheme()
+            );
+        }
+        if url.password().is_some() {
+            anyhow::bail!(
+                "budget_store.url must not hold a password: use password_file or password_env"
+            );
+        }
+        if self.password_file.is_some() && self.password_env.is_some() {
+            anyhow::bail!("budget_store: set at most one of password_file and password_env");
+        }
+        if self.run.len() > 128 {
+            anyhow::bail!("budget_store.run must be 128 characters or fewer");
+        }
+        Ok(())
+    }
+
+    /// The store's password, if one is configured. Errors name the
+    /// source, never the password.
+    pub fn password(&self) -> anyhow::Result<Option<String>> {
+        let secret = match (&self.password_file, &self.password_env) {
+            (Some(path), _) => std::fs::read_to_string(path).map_err(|e| {
+                anyhow::anyhow!("budget_store: cannot read password_file {path}: {e}")
+            })?,
+            (None, Some(var)) => std::env::var(var).map_err(|_| {
+                anyhow::anyhow!("budget_store: environment variable {var} is not set")
+            })?,
+            (None, None) => return Ok(None),
+        };
+        let secret = secret.trim();
+        if secret.is_empty() {
+            anyhow::bail!("budget_store: the password is empty");
+        }
+        Ok(Some(secret.to_string()))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -135,6 +212,9 @@ impl BrokerConfig {
             anyhow::bail!("max_total_cost_usd must be positive and finite, got {ceiling}");
         }
         validate_prices(&self.prices)?;
+        if let Some(store) = &self.budget_store {
+            store.validate()?;
+        }
         let mut names = HashSet::new();
         let mut owners: HashMap<IpAddr, &str> = HashMap::new();
         for agent in &self.agents {
@@ -163,6 +243,11 @@ impl BrokerConfig {
             }
             if let Some(budget) = &agent.budget {
                 budget.validate().map_err(context)?;
+                if budget.period.is_some() && self.budget_store.is_some() {
+                    return Err(context(anyhow::anyhow!(
+                        "budget period is not supported with a budget_store yet"
+                    )));
+                }
             }
             validate_credentials(&agent.credentials, &agent.outbound).map_err(context)?;
             validate_unmetered(&agent.unmetered, Some(&agent.outbound)).map_err(context)?;
@@ -332,6 +417,82 @@ wires:
             "agents:\n  - name: a\n    source_ips: [10.0.0.1]\n    unmetered: [api.openai.com/v1]\n",
         );
         assert!(e.contains("outbound allowlist"), "{e}");
+    }
+
+    #[test]
+    fn a_budget_store_needs_a_redis_url_without_a_password() {
+        let store = |fields: &str| {
+            format!(
+                "budget_store:\n  group: research-prod\n{fields}agents:\n  - name: a\n    \
+                 source_ips: [10.0.0.1]\n    budget: {{max_tokens: 10}}\n"
+            )
+        };
+        let cfg = BrokerConfig::parse(&store(
+            "  url: rediss://user@store:6380/2\n  password_env: REDIS_PASSWORD\n  run: r1\n  \
+             on_store_loss: local\n",
+        ))
+        .unwrap();
+        let s = cfg.budget_store.unwrap();
+        assert_eq!(
+            s.on_store_loss,
+            crate::state::budget_store::StoreLoss::Local
+        );
+        assert_eq!(s.run, "r1");
+        let e = err(&store("  url: redis://:hunter2@store/0\n"));
+        assert!(
+            e.contains("must not hold a password") && !e.contains("hunter2"),
+            "{e}"
+        );
+        assert!(err(&store("  url: dynamodb://table\n")).contains("not supported"));
+        assert!(
+            err(&store(
+                "  url: redis://store\n  password_env: A\n  password_file: /p\n"
+            ))
+            .contains("at most one")
+        );
+        assert!(err(&store("  url: redis://store\n  grup: x\n")).contains("grup"));
+        assert!(err(&store("  url: not a url\n")).contains("not a URL"));
+        let e = err("budget_store: {url: \"redis://s\", group: \"a/b\"}\nagents: []\n");
+        assert!(e.contains("group"), "{e}");
+        let e = err(&store("  url: redis://store\n").replace(
+            "budget: {max_tokens: 10}",
+            "budget: {max_tokens: 10, period: day}",
+        ));
+        assert!(e.contains("period"), "{e}");
+    }
+
+    #[test]
+    fn the_store_password_comes_from_a_file_or_the_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pw");
+        std::fs::write(&file, "  s3cret\n").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let config = |file: Option<&str>, env: Option<&str>| super::BudgetStoreConfig {
+            url: "redis://store".into(),
+            group: "g".into(),
+            password_file: file.map(String::from),
+            password_env: env.map(String::from),
+            ca_file: None,
+            run: String::new(),
+            on_store_loss: Default::default(),
+        };
+        assert_eq!(
+            config(Some(&path), None).password().unwrap().as_deref(),
+            Some("s3cret")
+        );
+        assert_eq!(config(None, None).password().unwrap(), None);
+        let e = config(None, Some("QONTAIN_TEST_UNSET_STORE_PW"))
+            .password()
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("QONTAIN_TEST_UNSET_STORE_PW"), "{e}");
+        std::fs::write(&file, "\n").unwrap();
+        let e = config(Some(&path), None)
+            .password()
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("empty"), "{e}");
+        assert!(config(Some("/nonexistent/pw"), None).password().is_err());
     }
 
     #[test]

@@ -18,6 +18,8 @@ ignore = [
 allow = [
     "Apache-2.0",
     "BSD-3-Clause",
+    # xxhash-rust, through redis (budget-redis).
+    "BSL-1.0",
     "CDLA-Permissive-2.0",
     "ISC",
     "MIT",

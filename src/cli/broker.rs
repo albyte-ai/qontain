@@ -2,11 +2,13 @@ use clap::Args;
 use qontain::network::broker::{AgentPolicy, Credential, EgressBroker, Wire};
 #[cfg(test)]
 use qontain::runtime::broker_session::check_and_trip_breaker;
-use qontain::spec::broker::BrokerConfig;
+use qontain::spec::broker::{BrokerConfig, BudgetStoreConfig};
 use qontain::spec::credentials::resolve_credentials;
 use qontain::spec::name::parse_wire_source;
+use qontain::state::budget_store::LeasedBudgets;
 use qontain::state::usage::UsageStore;
 use std::net::SocketAddr;
+use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -94,17 +96,23 @@ pub async fn apply_config(config: &BrokerConfig, broker: &EgressBroker) -> anyho
 }
 
 /// Build and bind a broker from a config and bind address, without serving
-/// it: auth, flight recorder, policies and wires, and the aggregate
-/// breaker. Returns the bound address, the broker, and its run id.
+/// it: auth, flight recorder, shared budgets, policies and wires, and the
+/// aggregate breaker. Returns the bound address, the broker, its run id,
+/// and the shared budgets, whose leases go back on shutdown.
 pub async fn build_broker(
     config: &BrokerConfig,
     addr: SocketAddr,
     token: Option<String>,
     metrics_auth: bool,
-) -> anyhow::Result<(SocketAddr, qontain::network::broker::BoundBroker, String)> {
+) -> anyhow::Result<(
+    SocketAddr,
+    qontain::network::broker::BoundBroker,
+    String,
+    Option<Arc<LeasedBudgets>>,
+)> {
     config.validate()?;
     qontain::network::broker::extra_roots()?;
-    let broker = EgressBroker::new(UsageStore::new()?)
+    let mut broker = EgressBroker::new(UsageStore::new()?)
         .with_auth_token(token)
         .with_control_token(std::env::var("QONTAIN_CONTROL_TOKEN").ok())
         .with_metrics_auth(metrics_auth)
@@ -113,23 +121,89 @@ pub async fn build_broker(
         )?);
 
     let run_id = format!("broker-{}", &uuid::Uuid::new_v4().to_string()[..8]);
-    let log = std::sync::Arc::new(qontain::state::events::EventLog::create(&run_id)?);
+    let shared = match &config.budget_store {
+        Some(store) => {
+            let leased = Arc::new(shared_budgets(store, config, broker.breaker(), &run_id).await?);
+            broker = broker.with_budget_store(leased.clone());
+            Some(leased)
+        }
+        None => None,
+    };
+    let log = Arc::new(qontain::state::events::EventLog::create(&run_id)?);
     broker.attach_event_log(log).await;
 
-    apply_config(config, &broker).await?;
+    if let Err(e) = apply_config(config, &broker).await {
+        if let Some(leased) = &shared {
+            leased.shutdown().await;
+        }
+        return Err(e);
+    }
 
-    if let Some(ceiling) = config.max_total_cost_usd {
-        let agents: Vec<String> = config.agents.iter().map(|a| a.name.clone()).collect();
-        tokio::spawn(qontain::runtime::broker_session::watch_cost_ceiling(
-            UsageStore::new()?,
-            agents,
-            ceiling,
-            broker.breaker(),
-        ));
+    match (&shared, config.max_total_cost_usd) {
+        (Some(leased), _) => leased.start(),
+        (None, Some(ceiling)) => {
+            let agents: Vec<String> = config.agents.iter().map(|a| a.name.clone()).collect();
+            tokio::spawn(qontain::runtime::broker_session::watch_cost_ceiling(
+                UsageStore::new()?,
+                agents,
+                ceiling,
+                broker.breaker(),
+            ));
+        }
+        (None, None) => {}
     }
 
     let (local, bound) = broker.bind(addr).await?;
-    Ok((local, bound, run_id))
+    Ok((local, bound, run_id, shared))
+}
+
+/// Connect to the config's budget store as broker `broker_id`, and register
+/// every agent's budget with the group.
+#[cfg(feature = "budget-redis")]
+async fn shared_budgets(
+    store: &BudgetStoreConfig,
+    config: &BrokerConfig,
+    breaker: Arc<std::sync::atomic::AtomicBool>,
+    broker_id: &str,
+) -> anyhow::Result<LeasedBudgets> {
+    use qontain::state::budget_store::{LeaseOptions, RedisBackend};
+    let ca = match &store.ca_file {
+        Some(path) => Some(
+            std::fs::read(path)
+                .map_err(|e| anyhow::anyhow!("budget_store: cannot read ca_file {path}: {e}"))?,
+        ),
+        None => None,
+    };
+    let backend = RedisBackend::new(&store.url, store.password()?.as_deref(), ca)?;
+    let options = LeaseOptions {
+        on_store_loss: store.on_store_loss,
+        ..LeaseOptions::default()
+    };
+    let leased = LeasedBudgets::connect(
+        Arc::new(backend),
+        UsageStore::new()?,
+        &store.group,
+        broker_id,
+        &store.run,
+        options,
+        config.max_total_cost_usd,
+        breaker,
+    )
+    .await?;
+    for agent in &config.agents {
+        leased.register(&agent.name, agent.budget.as_ref()).await?;
+    }
+    Ok(leased)
+}
+
+#[cfg(not(feature = "budget-redis"))]
+async fn shared_budgets(
+    _store: &BudgetStoreConfig,
+    _config: &BrokerConfig,
+    _breaker: Arc<std::sync::atomic::AtomicBool>,
+    _broker_id: &str,
+) -> anyhow::Result<LeasedBudgets> {
+    anyhow::bail!("budget_store needs qontain built with the budget-redis feature")
 }
 
 pub async fn execute(args: BrokerArgs) -> anyhow::Result<()> {
@@ -155,9 +229,15 @@ pub async fn execute(args: BrokerArgs) -> anyhow::Result<()> {
     // Opt-in: also gate /metrics behind the token (default open for scrapers).
     let metrics_auth = std::env::var("QONTAIN_METRICS_AUTH").is_ok_and(|v| v == "1");
 
-    let (local, bound, run_id) = build_broker(&config, addr, token, metrics_auth).await?;
+    let (local, bound, run_id, shared) = build_broker(&config, addr, token, metrics_auth).await?;
     println!("qontain broker listening on {local}");
     println!("  flight recorder: {run_id}");
+    if let Some(store) = &config.budget_store {
+        println!(
+            "  budget store: group {} (broker {run_id}, breaker shared)",
+            store.group
+        );
+    }
     println!("  agents: {}", config.agents.len());
     println!("  wires: {}", config.wires.len());
     println!(
@@ -195,6 +275,12 @@ pub async fn execute(args: BrokerArgs) -> anyhow::Result<()> {
             }
         }
     }
+    if let Some(leased) = shared {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), leased.shutdown()).await {
+            Ok(()) => println!("  budget leases returned"),
+            Err(_) => eprintln!("warning: budget leases not returned; they expire in 30s"),
+        }
+    }
     Ok(())
 }
 
@@ -220,6 +306,7 @@ mod tests {
             wires: vec![],
             max_total_cost_usd: None,
             prices: Default::default(),
+            budget_store: None,
         };
         let broker = EgressBroker::new_insecure_for_tests(usage_store(&dir));
         let err = apply_config(&shared_ip, &broker).await.unwrap_err();
@@ -242,6 +329,7 @@ mod tests {
             wires: vec![wire(), wire()],
             max_total_cost_usd: None,
             prices: Default::default(),
+            budget_store: None,
         };
         let broker = EgressBroker::new_insecure_for_tests(usage_store(&dir));
         let err = apply_config(&duplicate_wire, &broker).await.unwrap_err();

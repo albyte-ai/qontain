@@ -39,6 +39,7 @@ pub use wire_auth::WireKey;
 
 use crate::network::metrics::BrokerMetrics;
 use crate::spec::{Budget, RecordMode};
+use crate::state::budget_store::BudgetStore;
 use crate::state::events::{EventKind, EventLog, Outcome};
 use crate::state::usage::UsageStore;
 use anyhow::Result;
@@ -132,6 +133,8 @@ struct BrokerState {
     attribution: attribution::Attribution,
     wires: RwLock<HashMap<(String, String), Wire>>,
     usage: UsageStore,
+    /// Where admission reserves budget; `usage` unless budgets are shared.
+    budgets: Option<Arc<dyn BudgetStore>>,
     client: reqwest::Client,
     upstream_scheme: &'static str,
     /// Where egress and tunnels may connect (see `destination`).
@@ -261,6 +264,10 @@ impl BrokerState {
     fn is_tripped(&self) -> bool {
         self.tripped.load(std::sync::atomic::Ordering::SeqCst)
     }
+
+    fn budgets(&self) -> &dyn BudgetStore {
+        self.budgets.as_deref().unwrap_or(&self.usage)
+    }
 }
 
 /// The broker. Configure it with the `with_*` methods before binding it.
@@ -295,6 +302,7 @@ impl EgressBroker {
                 attribution: attribution::Attribution::default(),
                 wires: RwLock::default(),
                 usage,
+                budgets: None,
                 client: upstream_client(&[], env_extra_roots(), guard),
                 upstream_scheme,
                 destinations: destinations.clone(),
@@ -402,6 +410,14 @@ impl EgressBroker {
     /// Charge at these prices: overrides over the compiled-in table.
     pub fn with_prices(mut self, prices: crate::network::provider::prices::Prices) -> Self {
         self.configure().prices = Arc::new(prices);
+        self
+    }
+
+    /// Admit against `budgets` instead of this broker's usage ledger, e.g.
+    /// leases on budgets shared with other brokers. The ledger still records
+    /// all usage.
+    pub fn with_budget_store(mut self, budgets: Arc<dyn BudgetStore>) -> Self {
+        self.configure().budgets = Some(budgets);
         self
     }
 
