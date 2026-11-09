@@ -2,6 +2,7 @@
 name = "qontain-guest"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 description = "Runs inside a qontain vsock-only microVM: bridges the broker and published ports over vsock, then runs the agent"
 license = "Apache-2.0"
 

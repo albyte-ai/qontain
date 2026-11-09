@@ -1,0 +1,3 @@
+bedrock-runtime.us-east-1.amazonaws.com
+myres.openai.azure.com
+bedrock-runtime.us-east-1.amazonaws.com:443/model/us.anthropic.claude-sonnet-4-5-20250929-v1:0/converse

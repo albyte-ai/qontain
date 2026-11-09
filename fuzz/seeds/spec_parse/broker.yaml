@@ -1,0 +1,28 @@
+max_total_cost_usd: 25
+agents:
+  - name: researcher
+    source_ips: [10.0.1.5]
+    outbound: [api.anthropic.com, generativelanguage.googleapis.com]
+    tools: [web-search]
+    budget:
+      max_tokens: 500000
+      max_cost_usd: 5
+      max_concurrent_requests: 4
+      on_exceed: stop
+    credentials:
+      api.anthropic.com:
+        header: x-api-key
+        from_env: ANTHROPIC_API_KEY
+    unmetered: [api.anthropic.com/v1/messages/batches]
+  - name: writer
+    source_ips: [10.0.1.6]
+    outbound: [api.openai.com]
+wires:
+  - from: researcher.findings
+    to: writer
+    to_addr: 10.0.1.6:8080
+    schema:
+      type: object
+      required: [summary]
+      properties:
+        summary: {type: string, maxLength: 4000}

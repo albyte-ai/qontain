@@ -21,6 +21,8 @@ mod headers;
 mod host;
 mod inflight;
 mod meter_tap;
+#[cfg(test)]
+mod property_tests;
 mod proxy;
 mod rate;
 mod replay;
@@ -598,7 +600,15 @@ pub struct BoundBroker {
 
 impl BoundBroker {
     pub async fn serve(self) -> Result<()> {
-        axum::serve(self.listener, self.router).await?;
+        use axum::serve::ListenerExt;
+        // Without it, Nagle's algorithm and delayed ACKs add ~40 ms to every
+        // small response.
+        let listener = self.listener.tap_io(|stream| {
+            if let Err(e) = stream.set_nodelay(true) {
+                tracing::debug!(error = %e, "Cannot set TCP_NODELAY on a broker connection");
+            }
+        });
+        axum::serve(listener, self.router).await?;
         Ok(())
     }
 }

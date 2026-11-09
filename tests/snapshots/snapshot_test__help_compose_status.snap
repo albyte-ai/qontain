@@ -1,0 +1,12 @@
+---
+source: tests/snapshot_test.rs
+expression: "qontain(home.path(), &args)"
+---
+Show status of all agents in the composition
+
+Usage: qontain compose status [OPTIONS]
+
+Options:
+  -f, --file <FILE>  [default: qontain-compose.yaml]
+      --json         Output as JSON
+  -h, --help         Print help

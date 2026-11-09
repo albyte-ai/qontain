@@ -1,0 +1,16 @@
+---
+source: tests/snapshot_test.rs
+expression: "qontain(home.path(), &args)"
+---
+Re-run the topology against a recorded run's responses (no live egress)
+
+Usage: qontain compose replay [OPTIONS] <RUN_ID>
+
+Arguments:
+  <RUN_ID>  Run ID from `qontain events --list`
+
+Options:
+  -f, --file <FILE>  [default: qontain-compose.yaml]
+  -d, --detach       
+      --loose        Answer each target's recorded responses in order, whatever the request; by default a request that differs from the recording is refused (409) and recorded as a replay_divergence
+  -h, --help         Print help

@@ -1,0 +1,23 @@
+…{
+  "output": {
+    "message": {
+      "role": "assistant",
+      "content": [
+        {
+          "text": "The log shows the service restarting every 90 seconds after the health check times out."
+        }
+      ]
+    }
+  },
+  "stopReason": "end_turn",
+  "usage": {
+    "inputTokens": 300,
+    "outputTokens": 120,
+    "totalTokens": 1220,
+    "cacheReadInputTokens": 600,
+    "cacheWriteInputTokens": 200
+  },
+  "metrics": {
+    "latencyMs": 812
+  }
+}

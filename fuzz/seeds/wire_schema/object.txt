@@ -1,0 +1,2 @@
+{"type":"object","required":["summary","score"],"additionalProperties":false,"properties":{"summary":{"type":"string","minLength":1,"maxLength":40,"pattern":"^[a-z ]+$"},"score":{"type":"number","minimum":0,"exclusiveMaximum":1},"tags":{"type":"array","items":{"enum":["a","b"]},"maxItems":3}}}
+{"summary":"all good","score":0.5,"tags":["a"]}

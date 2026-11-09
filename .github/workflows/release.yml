@@ -15,8 +15,9 @@ name: Release
 #
 # All targets are cross-built on one x86_64 runner with cargo-zigbuild, which
 # links against an old glibc so the binaries run on older distributions.
-# The only action used is actions/checkout, pinned to a commit; zig and
-# cargo-zigbuild are pinned by version and wheel hash.
+# The actions used, actions/checkout and actions/attest-build-provenance,
+# are pinned to commits; zig and cargo-zigbuild are pinned by version and
+# wheel hash. Every archive gets a signed build provenance attestation.
 
 on:
   push:
@@ -41,6 +42,10 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: write
+      # Build provenance: the OIDC token signs it, and it is stored as an
+      # attestation of this repository.
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -103,6 +108,11 @@ jobs:
           (cd dist && sha256sum -- *.tar.gz > SHA256SUMS)
           cat dist/SHA256SUMS
 
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
+
       - name: Smoke-test the x86_64 binary
         run: |
           tar -xzf "dist/qontain-$VERSION-x86_64-unknown-linux-gnu.tar.gz" -C "$RUNNER_TEMP"
@@ -129,7 +139,8 @@ jobs:
 
           These builds have no microVM support: `isolation: microvm` needs
           libkrun, so build with `./install.sh` for that. Verify downloads
-          with `sha256sum -c SHA256SUMS --ignore-missing`.
+          with `sha256sum -c SHA256SUMS --ignore-missing`, and where they
+          were built with `gh attestation verify <archive> --repo albyte-ai/qontain`.
           EOF
 
       - name: Publish the release

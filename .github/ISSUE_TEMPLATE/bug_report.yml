@@ -1,0 +1,56 @@
+name: Bug report
+description: Something qontain does wrong
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        An escape from the sandbox, a way past the broker, a budget or an
+        allowlist is a vulnerability: report it privately as described in
+        [SECURITY.md](../blob/main/SECURITY.md), not here.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce
+      description: The smallest Qontainfile, compose file or broker config and the commands that show it.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: qontain version or commit
+      placeholder: qontain --version, or git rev-parse HEAD
+    validations:
+      required: true
+  - type: dropdown
+    id: isolation
+    attributes:
+      label: Isolation
+      options:
+        - microvm
+        - container (native sandbox)
+        - docker backend
+        - standalone broker
+        - not sure
+    validations:
+      required: true
+  - type: input
+    id: host
+    attributes:
+      label: Host
+      placeholder: OS and version, architecture, KVM available?
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Output
+      description: Relevant output, with RUST_LOG=debug if you can. Remove credentials first.
+      render: text

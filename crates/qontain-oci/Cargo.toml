@@ -2,6 +2,7 @@
 name = "qontain-oci"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 description = "OCI image pull and rootfs extraction for qontain"
 license = "Apache-2.0"
 

@@ -1,0 +1,12 @@
+{
+  "agents": {
+    "legacy": {
+      "prompt_tokens": 900,
+      "completion_tokens": 100,
+      "cost_usd": 0.0042,
+      "requests": 3,
+      "bytes_in": 2048,
+      "bytes_out": 512
+    }
+  }
+}

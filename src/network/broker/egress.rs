@@ -423,7 +423,7 @@ struct Meter {
 
 impl Meter {
     async fn run(
-        self,
+        mut self,
         response: reqwest::Response,
         tx: tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
     ) {
@@ -552,6 +552,9 @@ impl Meter {
                 )))
                 .await;
         }
+        // Free the slot before the agent sees the end of the body: an agent
+        // at its concurrency limit sends its next request right then.
+        drop(self._slot.take());
         drop(tx);
     }
 }

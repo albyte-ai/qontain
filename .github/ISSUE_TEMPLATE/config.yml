@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a vulnerability
+    url: https://github.com/albyte-ai/qontain/security/advisories/new
+    about: Sandbox escapes, broker or budget bypasses and other security issues are reported privately; see SECURITY.md.
