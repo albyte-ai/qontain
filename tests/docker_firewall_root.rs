@@ -46,6 +46,20 @@ fn bridge_rules(bridge: &str) -> Vec<String> {
         .collect()
 }
 
+/// The 1-based position of `rule` (an `iptables -S INPUT` line) in INPUT.
+fn rule_number(rule: &str) -> usize {
+    let output = Command::new("iptables")
+        .args(["-S", "INPUT"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|l| l.starts_with("-A INPUT"))
+        .position(|l| l == rule)
+        .expect("the rule is installed")
+        + 1
+}
+
 #[tokio::test]
 async fn a_deleted_docker_firewall_rule_comes_back_or_the_agent_stops() {
     let name = "qontain-it-fwdrift";
@@ -102,11 +116,12 @@ async fn a_deleted_docker_firewall_rule_comes_back_or_the_agent_stops() {
         .find(|l| l.contains("-j REJECT"))
         .unwrap()
         .clone();
-    let mut delete = vec!["-D".to_string()];
-    delete.extend(reject.split_whitespace().skip(1).map(String::from));
+    // By position: the listed rule quotes its comment, which does not
+    // survive being split back into arguments.
+    let position = rule_number(&reject);
     assert!(
         Command::new("iptables")
-            .args(&delete)
+            .args(["-D", "INPUT", &position.to_string()])
             .status()
             .unwrap()
             .success()
