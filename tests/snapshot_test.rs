@@ -45,6 +45,7 @@ const SUBCOMMANDS: &[&[&str]] = &[
     &["broker"],
     &["kill-all"],
     &["dashboard"],
+    &["doctor"],
     &["init"],
 ];
 

@@ -1,0 +1,10 @@
+---
+source: tests/snapshot_test.rs
+expression: "qontain(home.path(), &args)"
+---
+Check that this host and build can run agents, and say what to fix
+
+Usage: qontain doctor
+
+Options:
+  -h, --help  Print help

@@ -89,6 +89,11 @@ first commit.
 
 ### Added
 
+- `qontain doctor`: checks the build, root, KVM, cgroup v2, user
+  namespaces, Landlock, iptables, the agent subnet against the host's
+  routes, docker, the guest helper, the state directory and the
+  `QONTAIN_EXTRA_CA_FILE` / `QONTAIN_EGRESS_ALLOW_PRIVATE` settings, and
+  says what to change for each problem; exits non-zero on a failure.
 - `QONTAIN_SUBNET` picks the /16 native and microVM agents are addressed
   from (default `10.200.0.0/16`). An agent start is refused when the range
   overlaps a route on the host, instead of shadowing those destinations.

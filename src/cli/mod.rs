@@ -3,6 +3,7 @@ mod broker;
 mod build;
 mod compose;
 mod dashboard;
+mod doctor;
 mod events;
 mod inspect;
 mod kill_all;
@@ -62,6 +63,8 @@ pub enum Command {
     KillAll(kill_all::KillAllArgs),
     /// Read-only web dashboard on a loopback address
     Dashboard(dashboard::DashboardArgs),
+    /// Check that this host and build can run agents, and say what to fix
+    Doctor(doctor::DoctorArgs),
     /// Initialize a new Qontainfile in the current directory
     Init,
 }
@@ -84,6 +87,7 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
         Command::KillAll(args) => kill_all::execute(args).await,
         Command::Dashboard(args) => dashboard::execute(args).await,
         Command::Init => init_project().await,
+        Command::Doctor(args) => doctor::execute(args).await,
     }
 }
 

@@ -129,7 +129,7 @@ impl AgentRange {
     }
 
     /// [`Self::ensure_unrouted`] against this host's routing table.
-    fn check_host_routes(&self) -> Result<()> {
+    pub fn check_host_routes(&self) -> Result<()> {
         let routes = std::fs::read_to_string("/proc/net/route")
             .map_err(|e| anyhow!("Failed to read /proc/net/route: {e}"))?;
         self.ensure_unrouted(&routes)
