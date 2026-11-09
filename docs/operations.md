@@ -366,8 +366,11 @@ credentials:
   never appear in specs, logs or events, and the flight recorder redacts
   the key id, secret and session token from recorded response bodies.
 - The signing is checked against the AWS SigV4 test suite's `get-vanilla`
-  vector and against botocore's signer for Bedrock-shaped requests. It has
-  not been run against the live Bedrock service.
+  vector, against botocore's signer for Bedrock-shaped requests, and
+  against live Bedrock in us-east-1: Converse and ConverseStream with an
+  on-demand model id and a cross-region inference profile id (whose `:`
+  is percent-encoded), with the agent's own signature stripped and the
+  usage metered exactly.
 
 ### Provider base URLs
 
