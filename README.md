@@ -456,4 +456,5 @@ does not fall back on a missing tag or an invalid image.
 
 ## License
 
-[Apache-2.0](LICENSE)
+Copyright 2026 Albin KM. Licensed under [Apache-2.0](LICENSE); see
+[NOTICE](NOTICE).

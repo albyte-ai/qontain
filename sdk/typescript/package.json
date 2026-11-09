@@ -3,6 +3,24 @@
   "version": "0.1.0",
   "description": "SDK for agents running under the qontain runtime: broker client and agent server",
   "license": "Apache-2.0",
+  "author": "Albin KM <albin@albyte.ai>",
+  "homepage": "https://github.com/albyte-ai/qontain",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/albyte-ai/qontain.git",
+    "directory": "sdk/typescript"
+  },
+  "bugs": {
+    "url": "https://github.com/albyte-ai/qontain/issues"
+  },
+  "keywords": [
+    "ai",
+    "agents",
+    "sandbox",
+    "llm",
+    "broker",
+    "qontain"
+  ],
   "type": "module",
   "exports": {
     ".": {
