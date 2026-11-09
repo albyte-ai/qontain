@@ -22,6 +22,7 @@ use std::net::{IpAddr, SocketAddr};
 const INDEX_HTML: &str = include_str!("assets/index.html");
 const APP_JS: &str = include_str!("assets/app.js");
 const APP_CSS: &str = include_str!("assets/app.css");
+const MARK_SVG: &str = include_str!("assets/mark.svg");
 const DEFAULT_EVENT_LIMIT: usize = 200;
 const MAX_EVENT_LIMIT: usize = 2000;
 /// Most of an event log read per request; recorded bodies make lines long.
@@ -221,6 +222,10 @@ pub fn router() -> axum::Router {
         .route(
             "/app.css",
             get(|| async { asset(APP_CSS, "text/css; charset=utf-8") }),
+        )
+        .route(
+            "/favicon.svg",
+            get(|| async { asset(MARK_SVG, "image/svg+xml") }),
         )
         .route("/api/snapshot", get(api_snapshot))
         .route("/api/runs/{run_id}/events", get(api_events))
