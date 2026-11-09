@@ -170,6 +170,8 @@ first commit.
 - `budget.period: day|month`: `max_tokens` and `max_cost_usd` apply per UTC
   calendar day or month, across runs; that usage is kept in `usage.json`
   and not reset when a new run starts.
+- Built-in prices for Amazon Nova (Micro, Lite, Pro, Premier) on Bedrock,
+  which were charged the highest known rate.
 - `sigv4` broker-held credentials for AWS (Bedrock): the broker drops the
   agent's signature and `X-Amz-*` headers and signs the request it sends.
   Brokered agents get `AWS_ENDPOINT_URL_BEDROCK_RUNTIME` (with the region
