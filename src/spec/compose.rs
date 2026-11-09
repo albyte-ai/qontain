@@ -429,6 +429,7 @@ impl ComposeSpec {
             }
         }
 
+        self.startup_order()?;
         validate_wires(&self.wires, |agent| self.agents.contains_key(agent))
     }
 
