@@ -275,9 +275,7 @@ agents:
     image: b:latest
     depends_on: [a]
 "#;
-    let spec = ComposeSpec::parse(yaml).unwrap();
-    let err = spec.startup_order().unwrap_err();
-    assert!(err.to_string().contains("Circular dependency"));
+    assert!(rejected(yaml).contains("Circular dependency"));
 }
 
 #[test]
@@ -647,4 +645,14 @@ fn record_is_metadata_or_full_and_images_cannot_lower_it() {
     )
     .unwrap();
     assert_eq!(broker.agents[0].record, RecordMode::Metadata);
+}
+
+#[test]
+fn dependency_cycles_are_refused_when_the_file_is_parsed() {
+    let err = ComposeSpec::parse(
+        "agents:\n  a:\n    image: a\n    depends_on: [b]\n  b:\n    image: b\n    depends_on: [c]\n  c:\n    image: c\n    depends_on: [a]\n",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("Circular dependency"), "{err}");
 }
