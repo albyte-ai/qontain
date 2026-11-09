@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-MIN_COVERAGE=75
+MIN_COVERAGE=80
 
 echo "Running coverage check (minimum: ${MIN_COVERAGE}% for core modules)..."
 echo ""
