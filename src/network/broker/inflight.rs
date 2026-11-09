@@ -7,7 +7,8 @@
 //! that died cannot hold budget forever); a response still being relayed is
 //! refreshed so it keeps counting until it is metered.
 
-use crate::state::usage::{ReservationId, UsageStore};
+use crate::state::budget_store::BudgetStore;
+use crate::state::usage::ReservationId;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -69,12 +70,12 @@ impl Refresher {
     /// Refresh `id` four times per TTL, so it never expires while the
     /// request it belongs to is in progress.
     pub fn start(state: Arc<super::BrokerState>, agent: String, id: ReservationId) -> Self {
-        let every = refresh_interval(&state.usage);
+        let every = refresh_interval(state.budgets());
         Self(tokio::spawn(async move {
             let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
             loop {
                 ticker.tick().await;
-                if !state.usage.refresh_egress(&agent, id) {
+                if !state.budgets().refresh_egress(&agent, id) {
                     return;
                 }
             }
@@ -88,8 +89,8 @@ impl Drop for Refresher {
     }
 }
 
-fn refresh_interval(usage: &UsageStore) -> std::time::Duration {
-    (usage.reservation_ttl() / 4).max(std::time::Duration::from_millis(1))
+fn refresh_interval(budgets: &dyn BudgetStore) -> std::time::Duration {
+    (budgets.reservation_ttl() / 4).max(std::time::Duration::from_millis(1))
 }
 
 #[cfg(test)]

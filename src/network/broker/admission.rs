@@ -4,7 +4,8 @@
 use crate::network::provider::endpoints::Endpoint;
 use crate::network::provider::prices::{PriceSource, Prices};
 use crate::spec::{Budget, BudgetAction};
-use crate::state::usage::{ReservationId, UsageStore};
+use crate::state::budget_store::{BudgetStore, Reserve, reserve_waiting};
+use crate::state::usage::ReservationId;
 use serde_json::Value;
 
 /// Output tokens assumed when a request does not set a limit.
@@ -100,10 +101,12 @@ pub(super) enum Admission {
     },
     /// Refuse it: a hard limit would be exceeded.
     Denied,
+    /// Refuse it: the shared budget cannot be reached.
+    StoreUnavailable,
 }
 
-pub(super) fn admit(
-    usage: &UsageStore,
+pub(super) async fn admit(
+    budgets: &dyn BudgetStore,
     agent: &str,
     budget: Option<&Budget>,
     estimate: &Estimate,
@@ -114,24 +117,27 @@ pub(super) fn admit(
             over_budget: false,
         });
     };
-    let reserved = usage.try_reserve_egress_in(
-        agent,
-        budget.period,
-        budget.max_tokens,
-        budget.max_cost_usd,
-        estimate.tokens(),
-        estimate.cost,
-    )?;
+    let reserved = reserve_waiting(budgets, agent, || {
+        budgets.try_reserve_egress(agent, budget, estimate.tokens(), estimate.cost)
+    })
+    .await?;
     Ok(match (reserved, &budget.on_exceed) {
-        (Some(id), _) => Admission::Admitted {
+        (Reserve::Admitted(id), _) => Admission::Admitted {
             reservation: Some(id),
             over_budget: false,
         },
-        (None, BudgetAction::Warn) => Admission::Admitted {
-            reservation: Some(usage.force_reserve_egress(agent, estimate.tokens(), estimate.cost)),
+        (_, BudgetAction::Warn) => Admission::Admitted {
+            reservation: Some(budgets.force_reserve_egress(
+                agent,
+                estimate.tokens(),
+                estimate.cost,
+            )),
             over_budget: true,
         },
-        (None, BudgetAction::Stop | BudgetAction::Pause) => Admission::Denied,
+        (Reserve::Exhausted, BudgetAction::Stop | BudgetAction::Pause) => Admission::Denied,
+        (Reserve::Unavailable, BudgetAction::Stop | BudgetAction::Pause) => {
+            Admission::StoreUnavailable
+        }
     })
 }
 
