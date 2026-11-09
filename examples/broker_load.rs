@@ -786,11 +786,12 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
 
     let mut failed = Vec::new();
     let soak = if args.soak {
-        // Skip warm-up: the first tenth of the broker phase, at least a
-        // minute when the run is long enough.
+        // Skip warm-up: the first tenth of the broker phase, and at least
+        // 15 minutes or half the phase, whichever is less. RSS can take
+        // over ten minutes to level off under steady load.
         let from = load_start.unwrap_or(0.0);
         let length = samples.last().map_or(0.0, |s| s.t_s) - from;
-        let warm = from + (length / 10.0).max(60.0f64.min(length / 2.0));
+        let warm = from + (length / 10.0).max(900.0f64.min(length / 2.0));
         let steady: Vec<&Sample> = samples.iter().filter(|s| s.t_s >= warm).collect();
         let rss = slope_per_hour(
             &steady

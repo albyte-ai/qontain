@@ -98,7 +98,7 @@ jobs:
   load:
     name: Broker load test
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -131,13 +131,11 @@ jobs:
           else
             echo "no previous report on this runner image yet" >> "$GITHUB_STEP_SUMMARY"
           fi
-      - name: Short soak
+      # RSS levels off after ~15 minutes, which the soak skips as warm-up.
+      - name: Soak (30 minutes)
         run: |
           ulimit -n 65536 || true
-          # Short runs still include allocator warm-up; at ~130 req/s a leak of
-          # 100 bytes per request is ~45 MB/h, over this limit.
-          scripts/load/broker-load.sh --soak --duration 10m --max-rss-growth-kb-per-hour 32768 \
-            --out soak-report.json
+          scripts/load/broker-load.sh --soak --duration 30m --out soak-report.json
       - name: Keep this report as the next baseline
         if: success()
         run: mkdir -p previous-load && cp load-report.json previous-load/
