@@ -49,14 +49,15 @@ directory, so root never trusts that user's files.
 | `~/.qontain/logs/` | `run-<agent>.log` for detached agents, `supervisor-*.log` for detached compose runs | `run -d`, `compose up -d` |
 | `~/.qontain/images/`, `~/.qontain/agent-images/` | Cached base images; agent images from `qontain build`/`pull` | `run`, `build`, `pull` |
 
-There is **no shared/replicated store and no cross-node coordination.** Two
-qontain processes on different hosts do not see each other's agents, usage,
-or budgets. Budgets, metering, and the aggregate circuit breaker are
-enforced **per broker process**, so run one broker per trust/accounting
-boundary and scope budgets to it. A compose file's top-level
-`max_total_cost_usd` (like the broker config's) trips that run's breaker,
-halting all egress, once its agents' recorded costs add up to it. A proposal for sharing budgets across
-brokers: [design/multi-node-budgets.md](design/multi-node-budgets.md).
+By default there is **no shared/replicated store and no cross-node
+coordination.** Two qontain processes on different hosts do not see each
+other's agents, usage, or budgets. Budgets, metering, and the aggregate
+circuit breaker are enforced **per broker process**, so run one broker per
+trust/accounting boundary and scope budgets to it. A compose file's
+top-level `max_total_cost_usd` (like the broker config's) trips that run's
+breaker, halting all egress, once its agents' recorded costs add up to it.
+Standalone brokers that serve the same agents can share their budgets and
+breaker through Redis instead: see [Shared budgets](#shared-budgets-several-brokers).
 
 **Failure semantics (by design):**
 - **Broker/supervisor crash** drops in-flight egress *reservations* (those
@@ -144,7 +145,8 @@ platform you already have.
   run `qontain broker` as a sidecar; agents route egress through it for
   attribution, allowlist, budget admission, metering, and flight recording —
   no redundant sandboxing. One broker (and its budget/breaker) per
-  task/pod/tenant.
+  task/pod/tenant, or a `budget_store` group when several brokers serve
+  one agent (see [Shared budgets](#shared-budgets-several-brokers)).
 - Let ECS/EKS/k8s own scheduling, placement, autoscaling, restart, and HA.
   qontain deliberately does not.
 
@@ -474,6 +476,99 @@ fail-closed:
   response that reports usage is charged, a request body naming a `model`
   is charged its estimate when the response reports none, and anything else
   is free. Budgets still count tool calls and duration for every agent.
+
+## Shared budgets (several brokers)
+
+When several `qontain broker` processes serve the same agent (N tasks of an
+ECS service or Kubernetes deployment, two brokers behind a load balancer),
+each would otherwise admit up to the whole budget. With a `budget_store`,
+brokers in one `group` share one budget per agent name, and one circuit
+breaker. It needs qontain built with `--features budget-redis`; a broker
+built without it refuses a config with a `budget_store`.
+
+```yaml
+# qontain broker --config
+budget_store:
+  url: rediss://budgets.internal:6379/0  # redis:// or rediss:// (TLS)
+  group: research-prod                   # brokers sharing budgets
+  password_file: /run/secrets/redis      # or password_env: REDIS_PASSWORD
+  ca_file: /etc/qontain/redis-ca.pem     # optional, for rediss://; default: system roots
+  run: "2026-11"                         # optional; a new run resets the counters
+  on_store_loss: refuse                  # or local, see below
+max_total_cost_usd: 200                  # optional: the group's breaker ceiling
+agents:
+  - name: researcher
+    source_ips: ["127.0.0.1"]
+    budget: {max_cost_usd: 50, max_tokens: 2000000, max_tool_calls: 500}
+```
+
+- **Configuration.** The URL may name a user (Redis ACLs) but never a
+  password: the password comes from `password_file` (whitespace trimmed) or
+  the variable `password_env` names, is never logged or recorded, and a URL
+  holding one is refused. Use `rediss://` across hosts. Keys are
+  `qontain/<group>/<agent>` (counters), `qontain/<group>/<agent>/leases`
+  and `qontain/<group>` (breaker), so give each tenant its own group and
+  its own Redis user scoped to `qontain/<group>*` (`~qontain/<group>*` in an
+  ACL). The store must not be reachable from agents. A single Redis (or a
+  primary) is required; Redis Cluster is not supported. `budget.period` is
+  refused with a `budget_store` for now. Compose files do not take a
+  `budget_store`: a `compose up` is one broker, and resetting the shared
+  counters on every `up` would reset other brokers' budgets.
+- **Registration.** At start every agent of the config is registered in the
+  group, with or without a budget. The first broker writes the limits
+  (`max_tokens`, `max_cost_usd`, `max_tool_calls`); a broker with other
+  limits for the same agent, or another `max_total_cost_usd`, refuses to
+  start. A broker with another `run` resets that agent's counters and
+  leases (and the group's breaker): every broker of a group must use the
+  same `run`, and a broker of the old run then refuses the agent with `503`.
+  A broker that cannot reach the store at start does not start.
+- **Leases.** Each broker holds a lease per agent: a slice of what is left
+  (`limit − committed − other leases`), at most a tenth of the limit and an
+  even share of what is left between twice the brokers holding leases.
+  Admission is local and in memory against the lease, exactly as it is
+  against the whole budget without a store. Every second, and as soon as
+  three quarters of a lease is used, the broker reports its metered usage;
+  one atomic update (a Lua script) commits it, renews the lease for 30 s
+  and tops it up. A request that does not fit waits up to 250 ms for a
+  top-up (which then grants at least what it needs, if that much is left)
+  and is otherwise refused with `429` like any exhausted budget. Tool calls
+  use the same leases, in whole calls. On SIGTERM or Ctrl-C the broker
+  reports what is unreported and returns its leases; a broker that dies
+  loses its lease after 30 s, and its unspent part goes back to the group.
+- **Overshoot bound.** Committed usage exceeds the budget only by metering
+  that arrives after admission: at most, per broker, `max_concurrent_requests`
+  requests' worth of usage beyond their estimates. So the bound across N
+  brokers is N times the single-broker bound; lower
+  `max_concurrent_requests` to tighten it. A broker that dies loses what it
+  metered but had not reported (at most its lease plus that overrun): that
+  spend happened but is not counted, and the expired lease returns it to
+  the group, so actual spend can exceed the budget by that much more per
+  crash. Brokers that hold leases they do not use strand them until they
+  report usage or shut down; the last few requests of a nearly spent budget
+  can therefore be refused on one broker while another holds a little.
+- **When the store is unreachable** (fail closed): a broker keeps admitting
+  against the lease it holds, without top-ups (a request that does not fit
+  gets `503`), until 30 s after its last successful report; then it refuses
+  the agent's egress and tool calls with `503` and records `egress_denied`
+  with reason `budget_store_unavailable`. Usage is reported once the store
+  is back. `on_store_loss: local` instead admits against the whole budget
+  minus what the group had committed at the last report, which **gives up
+  the shared bound**: N brokers cut off from the store may each spend what
+  was left. `on_exceed: warn` lets requests through either way, as it does
+  over budget.
+- **Fleet circuit breaker.** With a store, `max_total_cost_usd` is the
+  group's: the update that commits spend at or over it trips the shared
+  flag, and every broker reads the flag with its next report (about one
+  second) and halts egress, channels and tools with `503`. Spend reported
+  in that second can pass the ceiling. `POST /control/breaker` on any
+  broker (with `QONTAIN_CONTROL_TOKEN`) trips or resets every broker the
+  same way; a reset while the group's spend is still over the ceiling
+  trips again on the next report. Only changes are shared: a broker applies
+  each trip or reset once. A trip set while the store is down is written
+  when it is back.
+- **Visibility.** Each broker's `~/.qontain/usage.json`, `qontain top` and
+  the dashboard show what that broker metered; the group's totals are the
+  `committed_*` fields of `qontain/<group>/<agent>` in Redis.
 
 ## Flight recorder
 

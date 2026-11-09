@@ -66,6 +66,7 @@ pub(super) async fn handle_breaker_post(
         );
     };
     state.tripped.store(tripped, Ordering::SeqCst);
+    state.budgets().breaker_set(tripped);
     tracing::warn!(tripped, "Circuit breaker set via control endpoint");
     breaker_state(&state)
 }

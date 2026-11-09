@@ -1,0 +1,491 @@
+//! Several brokers sharing one budget through a lease store, under random
+//! request sizes, metering overruns, a broker crash and a store outage:
+//! committed spend stays within the budget plus the documented bound, and
+//! nothing is admitted once the store has been unreachable for longer than
+//! the lease TTL. Runs on the in-process store always, and on Redis with
+//! `--features budget-redis` and QONTAIN_TEST_REDIS_URL set.
+
+use proptest::prelude::*;
+use qontain::network::broker::{AgentPolicy, EgressBroker};
+use qontain::spec::{Budget, BudgetAction};
+use qontain::state::budget_store::{
+    Amounts, LeaseBackend, LeaseOptions, LeasedBudgets, MemoryBackend, Report,
+};
+use qontain::state::usage::UsageStore;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const AGENT: &str = "agent";
+const MAX_BODY: usize = 2000;
+
+fn options() -> LeaseOptions {
+    LeaseOptions {
+        ttl: Duration::from_secs(2),
+        report_every: Duration::from_millis(200),
+        call_timeout: Duration::from_millis(500),
+        ..LeaseOptions::default()
+    }
+}
+
+/// xorshift64*, seeded per case.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) % n.max(1)
+    }
+}
+
+/// A provider that bills more input than the broker estimates (up to
+/// `overrun_pct` of the estimate) and counts every token it bills.
+async fn upstream(overrun_pct: u64, seed: u64) -> (SocketAddr, Arc<AtomicU64>) {
+    let billed = Arc::new(AtomicU64::new(0));
+    let rng = Arc::new(Mutex::new(Rng(seed | 1)));
+    let counter = billed.clone();
+    let app = axum::Router::new().route(
+        "/v1/messages",
+        axum::routing::post(move |body: axum::body::Bytes| {
+            let billed = counter.clone();
+            let rng = rng.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let max_output = request["max_tokens"].as_u64().unwrap();
+                let estimated_input = body.len() as u64 / 4;
+                let (over, output) = {
+                    let mut rng = rng.lock().unwrap();
+                    (
+                        rng.below(estimated_input * overrun_pct / 100 + 1),
+                        rng.below(max_output + 1),
+                    )
+                };
+                let input = estimated_input + over;
+                billed.fetch_add(input + output, Ordering::SeqCst);
+                (
+                    [("content-type", "application/json")],
+                    format!(
+                        r#"{{"model":"claude-sonnet-4-5","usage":{{"input_tokens":{input},"output_tokens":{output}}}}}"#
+                    ),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (addr, billed)
+}
+
+/// How a case makes the store unreachable and back.
+trait Outage: Send + Sync {
+    fn set(&self, down: bool);
+}
+
+impl Outage for MemoryBackend {
+    fn set(&self, down: bool) {
+        self.set_unreachable(down);
+    }
+}
+
+/// A TCP relay to the store that can be cut: open connections are dropped
+/// and new ones refused, as a network partition would.
+#[cfg_attr(not(feature = "budget-redis"), allow(dead_code))]
+struct Relay {
+    addr: SocketAddr,
+    down: Arc<AtomicBool>,
+    conns: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+}
+
+#[cfg_attr(not(feature = "budget-redis"), allow(dead_code))]
+impl Relay {
+    async fn start(target: SocketAddr) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let down = Arc::new(AtomicBool::new(false));
+        let conns: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::default();
+        let (cut, held) = (down.clone(), conns.clone());
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                if cut.load(Ordering::SeqCst) {
+                    continue;
+                }
+                held.lock().unwrap().push(tokio::spawn(async move {
+                    if let Ok(mut server) = tokio::net::TcpStream::connect(target).await {
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                    }
+                }));
+            }
+        });
+        Self { addr, down, conns }
+    }
+}
+
+impl Outage for Relay {
+    fn set(&self, down: bool) {
+        self.down.store(down, Ordering::SeqCst);
+        if down {
+            for conn in self.conns.lock().unwrap().drain(..) {
+                conn.abort();
+            }
+        }
+    }
+}
+
+struct Broker {
+    addr: SocketAddr,
+    leased: Arc<LeasedBudgets>,
+    serve: tokio::task::JoinHandle<()>,
+    stop: Arc<AtomicBool>,
+}
+
+async fn broker(
+    i: usize,
+    backend: Arc<dyn LeaseBackend>,
+    group: &str,
+    budget: &Budget,
+    upstream: SocketAddr,
+    dir: &std::path::Path,
+) -> Broker {
+    let path = dir.join(format!("broker-{i}.json"));
+    let broker = EgressBroker::new_insecure_for_tests(UsageStore::with_path(path.clone()).unwrap());
+    let leased = Arc::new(
+        LeasedBudgets::connect(
+            backend,
+            UsageStore::with_path(path).unwrap(),
+            group,
+            &format!("broker-{i}"),
+            "",
+            options(),
+            None,
+            broker.breaker(),
+        )
+        .await
+        .unwrap(),
+    );
+    leased.register(AGENT, Some(budget)).await.unwrap();
+    let broker = broker.with_budget_store(leased.clone());
+    broker
+        .try_register(AgentPolicy {
+            agent_name: AGENT.into(),
+            source_ips: vec!["127.0.0.1".into()],
+            allowed_hosts: vec![format!("127.0.0.1:{}", upstream.port())],
+            budget: Some(budget.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    leased.start();
+    let (addr, bound) = broker
+        .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    Broker {
+        addr,
+        leased,
+        serve: tokio::spawn(async move {
+            let _ = bound.serve().await;
+        }),
+        stop: Arc::new(AtomicBool::new(false)),
+    }
+}
+
+/// Responses by send time: (seconds since `start`, status).
+type Log = Arc<Mutex<Vec<(Duration, u16)>>>;
+
+fn drive(
+    broker: &Broker,
+    upstream: SocketAddr,
+    workers: usize,
+    seed: u64,
+    start: Instant,
+    log: &Log,
+) {
+    let url = format!(
+        "http://{}/egress/127.0.0.1:{}/v1/messages",
+        broker.addr,
+        upstream.port()
+    );
+    for w in 0..workers {
+        let (url, stop, log) = (url.clone(), broker.stop.clone(), log.clone());
+        let mut rng = Rng(seed ^ ((w as u64 + 1) << 32) | 1);
+        tokio::spawn(async move {
+            let client = reqwest::Client::new();
+            while !stop.load(Ordering::SeqCst) {
+                let max_tokens = 50 + rng.below(450);
+                let pad = "x".repeat(100 + rng.below(MAX_BODY as u64 - 140) as usize);
+                let body = format!(r#"{{"max_tokens":{max_tokens},"pad":"{pad}"}}"#);
+                assert!(body.len() <= MAX_BODY);
+                let sent = start.elapsed();
+                let status = match client.post(&url).body(body).send().await {
+                    Ok(r) => {
+                        let status = r.status().as_u16();
+                        let _ = r.bytes().await;
+                        status
+                    }
+                    Err(_) => 0,
+                };
+                log.lock().unwrap().push((sent, status));
+                if status != 200 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        });
+    }
+}
+
+/// Usage the group has committed, read without taking a lease.
+async fn committed(backend: &dyn LeaseBackend, group: &str) -> Amounts {
+    let observe = Report {
+        broker: "observer",
+        run: "",
+        used: Amounts::default(),
+        want: Amounts::default(),
+        ttl: Duration::from_secs(1),
+        slice: 0.0,
+        release: true,
+        fleet_ceiling: None,
+    };
+    backend
+        .report(group, AGENT, &observe)
+        .await
+        .unwrap()
+        .unwrap()
+        .committed
+}
+
+#[derive(Debug, Clone)]
+struct Case {
+    brokers: usize,
+    cap: u32,
+    budget: u64,
+    overrun_pct: u64,
+    crash: bool,
+    seed: u64,
+}
+
+async fn wait_for(what: &str, timeout: Duration, mut done: impl AsyncFnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while !done().await {
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn run_case(case: Case, backend: Arc<dyn LeaseBackend>, outage: &dyn Outage) {
+    let dir = tempfile::tempdir().unwrap();
+    let group = format!("prop-{}", uuid::Uuid::new_v4().simple());
+    let budget = Budget {
+        max_tokens: Some(case.budget),
+        max_concurrent_requests: Some(case.cap),
+        on_exceed: BudgetAction::Stop,
+        ..Budget::default()
+    };
+    let (up, billed) = upstream(case.overrun_pct, case.seed).await;
+    let mut brokers = Vec::new();
+    for i in 0..case.brokers {
+        brokers.push(broker(i, backend.clone(), &group, &budget, up, dir.path()).await);
+    }
+    let start = Instant::now();
+    let log: Log = Arc::default();
+    for (i, b) in brokers.iter().enumerate() {
+        drive(
+            b,
+            up,
+            case.cap as usize + 1,
+            case.seed ^ i as u64,
+            start,
+            &log,
+        );
+    }
+    let spent = |share: f64| {
+        let backend = backend.clone();
+        let group = group.clone();
+        async move || committed(&*backend, &group).await.tokens as f64 >= case.budget as f64 * share
+    };
+
+    // A broker dies holding its lease and unreported usage.
+    wait_for(
+        "spend before the crash",
+        Duration::from_secs(20),
+        spent(0.15),
+    )
+    .await;
+    if case.crash {
+        brokers[0].stop.store(true, Ordering::SeqCst);
+        brokers[0].leased.crash_for_tests();
+        brokers[0].serve.abort();
+    }
+    wait_for(
+        "spend before the outage",
+        Duration::from_secs(20),
+        spent(0.35),
+    )
+    .await;
+
+    // The store goes away for longer than the lease TTL.
+    let cut = start.elapsed();
+    outage.set(true);
+    tokio::time::sleep(options().ttl + Duration::from_millis(600)).await;
+    outage.set(false);
+    let restored = start.elapsed();
+    let expired = cut + options().ttl;
+    {
+        let log = log.lock().unwrap();
+        let late: Vec<_> = log
+            .iter()
+            .filter(|(sent, status)| *status == 200 && *sent > expired && *sent < restored)
+            .collect();
+        assert!(
+            late.is_empty(),
+            "{case:?}: admitted after the TTL: {late:?}"
+        );
+        assert!(
+            log.iter()
+                .any(|(sent, status)| *status == 503 && *sent > expired && *sent < restored),
+            "{case:?}: nothing refused during the outage"
+        );
+    }
+
+    // Spend the rest: until every live broker has refused for a while.
+    let mut quiet_since = Instant::now();
+    let mut seen = 0;
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let log = log.lock().unwrap();
+        if log[seen..].iter().any(|(_, status)| *status == 200) {
+            quiet_since = Instant::now();
+        }
+        seen = log.len();
+        if quiet_since.elapsed() > options().ttl + Duration::from_millis(500) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{case:?}: the budget never ran out"
+        );
+    }
+    for b in &brokers {
+        b.stop.store(true, Ordering::SeqCst);
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    for b in brokers.iter().skip(usize::from(case.crash)) {
+        b.leased.shutdown().await;
+        b.serve.abort();
+    }
+
+    let committed = committed(&*backend, &group).await.tokens;
+    let billed = billed.load(Ordering::SeqCst);
+    let max_estimate = MAX_BODY as u64 / 4 + 500;
+    let max_overrun = MAX_BODY as u64 / 4 * case.overrun_pct / 100;
+    // docs/operations.md: N brokers x max_concurrent_requests x the largest
+    // overrun of one request's estimate.
+    let bound = case.brokers as u64 * u64::from(case.cap) * max_overrun;
+    // A dead broker's unreported usage is lost from the count, at most its
+    // lease (a slice, or what its waiting requests needed) plus overruns.
+    let lost = if case.crash {
+        (case.budget / 10).max((u64::from(case.cap) + 1) * max_estimate)
+            + u64::from(case.cap) * max_overrun
+    } else {
+        0
+    };
+    eprintln!(
+        "{case:?}: budget {} committed {committed} billed {billed} bound {bound} lost<= {lost}",
+        case.budget
+    );
+    assert!(
+        committed <= case.budget + bound,
+        "{case:?}: committed {committed} > budget {} + bound {bound}",
+        case.budget
+    );
+    assert!(
+        billed <= case.budget + bound + lost,
+        "{case:?}: billed {billed} > budget {} + bound {bound} + lost {lost}",
+        case.budget
+    );
+    if !case.crash {
+        assert_eq!(
+            billed, committed,
+            "{case:?}: every billed token is committed"
+        );
+    }
+    assert!(
+        billed as f64 >= case.budget as f64 * 0.8,
+        "{case:?}: only {billed} of {} spent",
+        case.budget
+    );
+}
+
+fn case() -> impl Strategy<Value = Case> {
+    (
+        2usize..=4,
+        1u32..=4,
+        100_000u64..300_000,
+        0u64..=100,
+        any::<bool>(),
+        any::<u64>(),
+    )
+        .prop_map(|(brokers, cap, budget, overrun_pct, crash, seed)| Case {
+            brokers,
+            cap,
+            budget,
+            overrun_pct,
+            crash,
+            seed,
+        })
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 2, failure_persistence: None, ..ProptestConfig::default() })]
+
+    #[test]
+    fn brokers_sharing_an_in_process_store_stay_within_the_bound(case in case()) {
+        runtime().block_on(async {
+            let memory = Arc::new(MemoryBackend::default());
+            run_case(case, memory.clone(), &*memory).await;
+        });
+    }
+}
+
+#[cfg(feature = "budget-redis")]
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 3, failure_persistence: None, ..ProptestConfig::default() })]
+
+    #[test]
+    fn brokers_sharing_redis_stay_within_the_bound(case in case()) {
+        let Ok(url) = std::env::var("QONTAIN_TEST_REDIS_URL") else {
+            eprintln!("QONTAIN_TEST_REDIS_URL unset; skipping");
+            return Ok(());
+        };
+        runtime().block_on(async {
+            let target: SocketAddr = tokio::net::lookup_host(
+                url.trim_start_matches("redis://").split('/').next().unwrap(),
+            )
+            .await
+            .unwrap()
+            .next()
+            .unwrap();
+            let relay = Relay::start(target).await;
+            let backend = qontain::state::budget_store::RedisBackend::new(
+                &format!("redis://{}", relay.addr),
+                None,
+                None,
+            )
+            .unwrap();
+            run_case(case, Arc::new(backend), &relay).await;
+        });
+    }
+}

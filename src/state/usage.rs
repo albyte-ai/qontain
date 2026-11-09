@@ -137,11 +137,11 @@ struct Reservation {
 /// or a meter task that never released) and stops counting against the
 /// budget. The broker refreshes the reservation of a response it is still
 /// relaying, so a long stream keeps its reservation.
-const RESERVATION_TTL_MS: u64 = 10 * 60 * 1000;
+pub(crate) const RESERVATION_TTL_MS: u64 = 10 * 60 * 1000;
 
 /// Handle for one reservation; release or commit exactly that one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReservationId(u64);
+pub struct ReservationId(pub(crate) u64);
 
 #[derive(Default)]
 struct LedgerState {
@@ -317,14 +317,14 @@ fn ledger_for(path: &Path) -> Result<Arc<Ledger>> {
     Ok(ledger)
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
 
-fn next_reservation_id() -> u64 {
+pub(crate) fn next_reservation_id() -> u64 {
     static SEQ: AtomicU64 = AtomicU64::new(1);
     SEQ.fetch_add(1, Ordering::Relaxed)
 }
