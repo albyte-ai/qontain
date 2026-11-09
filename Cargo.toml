@@ -38,7 +38,7 @@ axum = "0.8"
 # CONNECT tunnels take over the connection hyper serves.
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-base64 = "0.22"
+base64 = "0.23"
 futures-util = "0.3"
 # Already in the tree through rustls; signs wire deliveries, hashes recorded bodies.
 ring = "0.17"
