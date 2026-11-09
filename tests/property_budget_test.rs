@@ -97,6 +97,12 @@ struct InFlight {
 /// concurrency cap, commit the actual usage then release the reservation,
 /// keep live reservations refreshed, and let dead ones expire.
 fn run_workload(w: &Workload, ttl: Duration) -> Result<(), TestCaseError> {
+    // In a runtime, as in the broker, usage is written to disk in the
+    // background instead of on every record.
+    static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    let _runtime = RUNTIME
+        .get_or_init(|| tokio::runtime::Runtime::new().unwrap())
+        .enter();
     let dir = tempfile::tempdir().unwrap();
     let usage = UsageStore::with_path(dir.path().join("usage.json"))
         .unwrap()
@@ -203,14 +209,21 @@ proptest! {
     }
 }
 
-proptest! {
-    // Each case waits out a reservation TTL.
-    #![proptest_config(ProptestConfig { cases: cases(256) / 16 + 1, ..ProptestConfig::default() })]
-
-    #[test]
-    fn dead_reservations_expire_and_live_ones_do_not(w in workload(true)) {
-        run_workload(&w, Duration::from_millis(300))?;
-    }
+/// Each case waits out a reservation TTL, so it runs a sixteenth of the
+/// cases. (A runner of its own: proptest! lets PROPTEST_CASES override the
+/// configured count.)
+#[test]
+fn dead_reservations_expire_and_live_ones_do_not() {
+    let mut runner = TestRunner::new(Config {
+        cases: cases(256) / 16 + 1,
+        failure_persistence: None,
+        ..Config::default()
+    });
+    runner
+        .run(&workload(true), |w| {
+            run_workload(&w, Duration::from_millis(300))
+        })
+        .unwrap();
 }
 
 /// Answers with the request's own estimate (body bytes / 4 plus its
