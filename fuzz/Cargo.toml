@@ -1,0 +1,56 @@
+[package]
+name = "qontain-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+libfuzzer-sys = "0.4"
+qontain = { path = "..", default-features = false }
+qontain-oci = { path = "../crates/qontain-oci" }
+serde_json = "1"
+tar = "0.4"
+tempfile = "3"
+
+# Not part of the qontain workspace: normal builds never compile this.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "spec_parse"
+path = "fuzz_targets/spec_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "oci_extract"
+path = "fuzz_targets/oci_extract.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "egress_host"
+path = "fuzz_targets/egress_host.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "metering"
+path = "fuzz_targets/metering.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wire_schema"
+path = "fuzz_targets/wire_schema.rs"
+test = false
+doc = false
+bench = false

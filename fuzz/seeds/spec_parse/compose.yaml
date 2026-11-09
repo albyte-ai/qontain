@@ -1,0 +1,44 @@
+# Two agents, one typed wire, a tool budget and an egress allowlist.
+# No API key needed: the `search` tool is a stub served on the host by
+# tools.py. Run it with ./run.sh.
+agents:
+  writer:
+    image: python:3.12-alpine
+    isolation: microvm
+    entrypoint: /demo/writer.py
+    ports: ["18300:8080"]
+    volumes:
+      - .:/demo:ro
+      - ../../sdk/python/src:/sdk:ro
+    env:
+      PYTHONPATH: /sdk
+    healthcheck:
+      endpoint: /health
+      start_period_secs: 60
+
+  researcher:
+    image: python:3.12-alpine
+    isolation: microvm
+    entrypoint: /demo/researcher.py
+    depends_on: [writer]
+    volumes:
+      - .:/demo:ro
+      - ../../sdk/python/src:/sdk:ro
+    env:
+      PYTHONPATH: /sdk
+    tools: [search]
+    outbound: [api.anthropic.com]
+    budget:
+      max_tool_calls: 2
+
+# The only agent-to-agent route. Messages that break the schema are
+# rejected by the broker before they reach the writer.
+wires:
+  - from: researcher.findings
+    to: writer
+    schema:
+      type: object
+      required: [topic, confidence]
+      properties:
+        topic: {type: string}
+        confidence: {type: number}

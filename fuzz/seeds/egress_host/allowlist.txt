@@ -1,0 +1,6 @@
+anthropic.com
+API.OpenAI.com.:443
+generativelanguage.googleapis.com
+127.0.0.1:8080
+api.anthropic.com/v1/messages/batches
+evil-anthropic.com/v1/../messages
