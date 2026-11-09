@@ -127,7 +127,7 @@ proptest! {
             prop_assert!(host_allowed(&allowlist, &subdomain));
         }
         for lookalike in [format!("{prefix}{entry}"), format!("{prefix}-{entry}"), format!("{entry}.{prefix}")] {
-            if let Some(lookalike) = egress_host(&lookalike) {
+            if let Some(lookalike) = egress_host(&lookalike).filter(|l| !equal_or_subdomain(l, entry)) {
                 prop_assert!(!host_allowed(&allowlist, &lookalike), "{lookalike} matched {entry}");
             }
         }
