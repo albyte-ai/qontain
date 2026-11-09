@@ -125,6 +125,8 @@ first commit.
   Brokered agents get `AWS_ENDPOINT_URL_BEDROCK_RUNTIME` (with the region
   and placeholder keys) for such a host, `GOOGLE_GEMINI_BASE_URL`, and
   `AZURE_OPENAI_ENDPOINT` when one Azure resource is allowlisted.
+- The broker's upstream TLS also trusts the operating system's root
+  certificates, and the PEM bundle `QONTAIN_EXTRA_CA_FILE` names.
 - Price overrides in `~/.qontain/prices.yaml` and a compose file's or
   broker config's `prices:` (model id or `prefix*` to per-million rates);
   metered egress events record `price_source` (`builtin`, `override`,
