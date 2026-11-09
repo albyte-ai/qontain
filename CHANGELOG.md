@@ -255,6 +255,11 @@ first commit.
   process holding the agent. Rules removed outside qontain (a firewalld
   reload, `iptables -F`) are logged at error and restored; if they cannot
   be, the agent is killed. Before, isolation silently failed open.
+- Docker agents' host firewall (the INPUT rules on their bridge, as root on
+  Linux) is checked the same way while the agent lives: removed rules are
+  logged at error and put back in their order, and if they cannot be, the
+  agent's container is killed. Before, a firewalld reload or `iptables -F`
+  let a docker agent reach every service on the host.
 - Broker: `run` and `compose up` honour `QONTAIN_BROKER_TOKEN` (and
   `QONTAIN_METRICS_AUTH`) and give the token to their agents as
   `QONTAIN_BROKER_TOKEN`; before, only `qontain broker` did, and a run's

@@ -1322,6 +1322,7 @@ dependencies = [
  "nix",
  "proptest",
  "qontain-docker",
+ "qontain-firewall",
  "qontain-krun",
  "qontain-native",
  "qontain-oci",
@@ -1352,6 +1353,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "qontain-firewall"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "tracing",
+]
+
+[[package]]
 name = "qontain-guest"
 version = "0.1.0"
 dependencies = [
@@ -1375,6 +1384,7 @@ dependencies = [
  "anyhow",
  "libc",
  "nix",
+ "qontain-firewall",
  "seccompiler",
  "tracing",
 ]

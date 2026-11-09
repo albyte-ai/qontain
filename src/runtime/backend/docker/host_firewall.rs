@@ -7,14 +7,19 @@
 //! tag, never on the bridge: a bridge name comes back when a network of the
 //! same name is recreated, and matching on it removed another live agent's
 //! rules.
+//!
+//! While the agent lives its rules are checked as a native agent's are
+//! (see [`qontain_firewall::guard`]) and put back in order when removed.
 
 use anyhow::Result;
+use qontain_firewall::{Family, FirewallGuard, Item, Place};
 use std::process::Command;
 
 pub(crate) const TAG_PREFIX: &str = "qontain:";
 
 /// iptables INPUT rules for one agent, removed when dropped.
 pub(crate) struct HostFirewall {
+    bridge: String,
     rules: Vec<Vec<String>>,
 }
 
@@ -22,7 +27,10 @@ impl HostFirewall {
     /// Allow replies and the broker on `gateway:broker_port` from `bridge`;
     /// reject everything else that arrives from it for the host. Blocking.
     pub(crate) fn lock(bridge: &str, gateway: &str, broker_port: u16, tag: &str) -> Result<Self> {
-        let mut firewall = Self { rules: Vec::new() };
+        let mut firewall = Self {
+            bridge: bridge.to_string(),
+            rules: Vec::new(),
+        };
         // -I puts each rule first, so insert the catch-all reject first.
         for rule in rules(bridge, gateway, broker_port, tag).iter().rev() {
             iptables("-I", rule)?;
@@ -30,6 +38,47 @@ impl HostFirewall {
         }
         Ok(firewall)
     }
+
+    /// What keeps these rules installed once the agent exists.
+    pub(crate) fn watch(&self) -> Watch {
+        Watch {
+            bridge: self.bridge.clone(),
+            items: items(&self.rules),
+        }
+    }
+}
+
+/// A docker agent's host firewall, to be guarded once the agent exists.
+pub(crate) struct Watch {
+    bridge: String,
+    items: Vec<Item>,
+}
+
+impl Watch {
+    /// Check the rules every [`qontain_firewall::FIREWALL_CHECK_INTERVAL`]
+    /// until the guard is dropped (before the firewall is), calling
+    /// `fail_closed` to stop the agent if they cannot be put back.
+    pub(crate) fn start(
+        self,
+        fail_closed: impl FnOnce() + Send + 'static,
+    ) -> Result<FirewallGuard> {
+        qontain_firewall::guard(&self.bridge, self.items, fail_closed)
+    }
+}
+
+/// Installed rules (each `INPUT` then its arguments, in the order they
+/// were inserted at the top) as firewall items.
+fn items(installed: &[Vec<String>]) -> Vec<Item> {
+    installed
+        .iter()
+        .map(|rule| Item::Rule {
+            family: Family::V4,
+            table: "filter",
+            chain: rule[0].clone(),
+            at: Place::Stack,
+            args: rule[1..].to_vec(),
+        })
+        .collect()
 }
 
 impl Drop for HostFirewall {
@@ -201,5 +250,117 @@ mod tests {
         let tags: Vec<&str> = stale.iter().map(|r| r.tag.as_str()).collect();
         assert_eq!(tags, ["dead", "live2"]);
         assert_eq!(stale[0].args[..3], ["INPUT", "-i", "br-aaa"]);
+    }
+
+    /// The agent's rules as installed: reject inserted first, so last.
+    fn installed() -> Vec<Item> {
+        items(
+            &rules("br-0123456789ab", "240.11.4.1", 41000, "abc")
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// `iptables -S INPUT` with the agent's rules as iptables prints them:
+    /// basic matches first in its own order, `-m tcp` after `-p tcp`, the
+    /// default reject type, and (on older iptables) the comment quoted.
+    fn printed(quote: bool) -> Vec<String> {
+        let tag = if quote {
+            "\"qontain:abc\""
+        } else {
+            "qontain:abc"
+        };
+        vec![
+            format!(
+                "-A INPUT -i br-0123456789ab -m comment --comment {tag} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
+            ),
+            format!(
+                "-A INPUT -d 240.11.4.1/32 -i br-0123456789ab -p tcp -m comment --comment {tag} -m tcp --dport 41000 -j ACCEPT"
+            ),
+            format!(
+                "-A INPUT -i br-0123456789ab -m comment --comment {tag} -j REJECT --reject-with icmp-port-unreachable"
+            ),
+        ]
+    }
+
+    fn listing(lines: &[String]) -> qontain_firewall::Listings {
+        let text = format!(
+            "-P INPUT ACCEPT\n-A INPUT -i docker0 -j ACCEPT\n{}\n-A INPUT -j ACCEPT\n",
+            lines.join("\n")
+        );
+        qontain_firewall::Listings::from([(
+            (Family::V4, "filter"),
+            qontain_firewall::Listing::parse(&text),
+        )])
+    }
+
+    /// The INPUT chain after running `plan` on `chain`, each rule as
+    /// normalized arguments.
+    fn apply(chain: &[String], plan: &[(Family, Vec<String>)]) -> Vec<Vec<String>> {
+        let mut chain: Vec<Vec<String>> = chain
+            .iter()
+            .map(|l| {
+                let args: Vec<String> = l.split_whitespace().skip(2).map(String::from).collect();
+                qontain_firewall::normalize(&args)
+            })
+            .collect();
+        for (_, cmd) in plan {
+            if cmd[..5] == ["-t", "filter", "-I", "INPUT", "1"] {
+                chain.insert(0, qontain_firewall::normalize(&cmd[5..]));
+            } else {
+                assert_eq!(cmd[..4], ["-t", "filter", "-D", "INPUT"], "{cmd:?}");
+                let rule = qontain_firewall::normalize(&cmd[4..]);
+                let at = chain
+                    .iter()
+                    .position(|r| *r == rule)
+                    .expect("rule to delete");
+                chain.remove(at);
+            }
+        }
+        chain
+    }
+
+    #[test]
+    fn an_intact_firewall_matches_as_iptables_prints_it() {
+        for quote in [false, true] {
+            let plan = qontain_firewall::repair_plan(&installed(), &listing(&printed(quote)));
+            assert!(plan.is_empty(), "{plan:?}");
+        }
+    }
+
+    #[test]
+    fn a_deleted_rule_goes_back_in_its_place() {
+        let intact = apply(&printed(false), &[]);
+        for deleted in 0..3 {
+            let mut lines = printed(deleted == 1);
+            lines.remove(deleted);
+            let plan = qontain_firewall::repair_plan(&installed(), &listing(&lines));
+            assert!(!plan.is_empty(), "rule {deleted} not missed");
+            assert_eq!(apply(&lines, &plan), intact, "rule {deleted}");
+            // The reject is never taken out to restore the others.
+            let reject = &installed()[0];
+            assert!(!plan.iter().any(|(_, cmd)| *cmd == reject.remove_args()[0]));
+        }
+        let plan = qontain_firewall::repair_plan(&installed(), &listing(&[]));
+        assert_eq!(apply(&[], &plan), intact);
+        assert_eq!(
+            plan[0].1,
+            [
+                "-t",
+                "filter",
+                "-I",
+                "INPUT",
+                "1",
+                "-i",
+                "br-0123456789ab",
+                "-m",
+                "comment",
+                "--comment",
+                "qontain:abc",
+                "-j",
+                "REJECT"
+            ]
+        );
     }
 }

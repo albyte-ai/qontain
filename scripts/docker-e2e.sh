@@ -95,6 +95,24 @@ PYEOF
 bridge_rules=$(iptables -S INPUT | grep -c -- '-i br-' || true)
 [ "$bridge_rules" -ge 3 ] && pass "host firewall rules installed for the agent's bridge" \
   || fail "expected host firewall rules, found $bridge_rules"
+# Drift: the agent's catch-all reject, deleted behind qontain's back, is put
+# back within a few seconds, below the agent's accepts.
+reject=$(iptables -S INPUT | grep -- '-i br-' | grep -- '-j REJECT' | head -1 || true)
+bridge=$(echo "$reject" | sed -n 's/.*-i \(br-[^ ]*\).*/\1/p')
+if [ -n "$reject" ] && eval "iptables -D ${reject#-A }"; then
+  restored=no
+  for _ in $(seq 20); do
+    if iptables -S INPUT | grep -qxF -- "$reject"; then restored=yes; break; fi
+    sleep 0.5
+  done
+  last=$(iptables -S INPUT | grep -- "-i $bridge " | tail -1 || true)
+  count=$(iptables -S INPUT | grep -c -- "-i $bridge " || true)
+  [ "$restored" = yes ] && [ "$last" = "$reject" ] && [ "$count" -eq 3 ] \
+    && pass "a deleted host firewall rule is restored in place" \
+    || fail "deleted host firewall rule not restored in place (restored=$restored, $count rules)"
+else
+  fail "could not delete the agent's reject rule"
+fi
 [ "$(probe_port 127.0.0.1)" = pong ] && pass "published port answers on 127.0.0.1" \
   || fail "published port not answering on 127.0.0.1"
 [ "$(probe_port "$host_ip")" = refused ] && pass "published port refused on $host_ip" \
