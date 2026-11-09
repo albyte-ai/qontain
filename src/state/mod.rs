@@ -1,3 +1,4 @@
+pub mod budget_store;
 pub mod clock;
 pub mod events;
 pub mod paths;
