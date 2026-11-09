@@ -33,6 +33,7 @@ impl BrokerSession {
                     .with_context(|| format!("agent {name}"))?;
             }
         }
+        crate::network::broker::extra_roots()?;
         let replaying = replay.is_some();
         let mut broker = EgressBroker::new(UsageStore::new()?)
             .with_control_token(std::env::var("QONTAIN_CONTROL_TOKEN").ok())

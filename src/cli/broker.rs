@@ -122,6 +122,7 @@ pub async fn build_broker(
     metrics_auth: bool,
 ) -> anyhow::Result<(SocketAddr, qontain::network::broker::BoundBroker, String)> {
     config.validate()?;
+    qontain::network::broker::extra_roots()?;
     let broker = EgressBroker::new(UsageStore::new()?)
         .with_auth_token(token)
         .with_control_token(std::env::var("QONTAIN_CONTROL_TOKEN").ok())
