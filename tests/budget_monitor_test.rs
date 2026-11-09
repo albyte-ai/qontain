@@ -50,6 +50,7 @@ fn duration_budget(action: BudgetAction) -> Budget {
         max_tool_calls: None,
         max_concurrent_requests: None,
         on_exceed: action,
+        ..Default::default()
     }
 }
 
@@ -195,6 +196,7 @@ async fn monitor_leaves_agent_alone_when_under_budget() {
         max_tool_calls: None,
         max_concurrent_requests: None,
         on_exceed: BudgetAction::Stop,
+        ..Default::default()
     };
 
     let monitor = BudgetMonitor::with_interval(store, Duration::from_millis(50)).unwrap();
@@ -236,6 +238,7 @@ async fn monitor_enforces_token_budget_from_usage_store() {
         max_tool_calls: None,
         max_concurrent_requests: None,
         on_exceed: BudgetAction::Stop,
+        ..Default::default()
     };
 
     let monitor = BudgetMonitor::with_usage(store, usage, Duration::from_millis(100)).unwrap();

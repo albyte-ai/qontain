@@ -27,6 +27,16 @@ pub struct Credential {
     header: HeaderName,
     value: Arc<RwLock<HeaderValue>>,
     reload: Option<Arc<Reload>>,
+    /// A `sigv4` credential signs each request instead; `header` is then
+    /// `authorization` and `value` is unused.
+    sigv4: Option<Arc<SigV4>>,
+}
+
+/// The keys and scope a `sigv4` credential signs with.
+struct SigV4 {
+    keys: super::sigv4::AwsKeys,
+    region: String,
+    service: String,
 }
 
 /// Where a `from_file` credential is read again from, and when it last was.
@@ -86,6 +96,7 @@ impl Credential {
             header,
             value: Arc::new(RwLock::new(value)),
             reload: None,
+            sigv4: None,
         })
     }
 
@@ -101,6 +112,19 @@ impl Credential {
         resolved: &crate::spec::credentials::ResolvedCredential,
         interval: Duration,
     ) -> anyhow::Result<Self> {
+        if let Some(aws) = &resolved.sigv4 {
+            let mut credential = Self::new(&resolved.host, "authorization", "unused")?;
+            credential.sigv4 = Some(Arc::new(SigV4 {
+                keys: super::sigv4::AwsKeys {
+                    access_key_id: aws.access_key_id.clone(),
+                    secret_access_key: aws.secret_access_key.clone(),
+                    session_token: aws.session_token.clone(),
+                },
+                region: aws.region.clone(),
+                service: aws.service.clone(),
+            }));
+            return Ok(credential);
+        }
         let mut credential = Self::new(&resolved.host, &resolved.header, &resolved.value)?;
         if let Some((spec, host_key)) = &resolved.reload
             && let Some(path) = &spec.from_file
@@ -178,10 +202,56 @@ impl Credential {
         }
     }
 
+    /// Whether it signs requests (SigV4) rather than setting a header.
+    pub(super) fn is_sigv4(&self) -> bool {
+        self.sigv4.is_some()
+    }
+
+    /// The header to set and its value, for a header credential.
+    pub(super) fn header_value(&self) -> Option<(HeaderName, HeaderValue)> {
+        self.sigv4
+            .is_none()
+            .then(|| (self.header.clone(), self.value()))
+    }
+
+    /// Sign a request about to be sent (SigV4 credentials only; others
+    /// set their header in [`super::headers::upstream_request`]).
+    pub(super) fn sign(
+        &self,
+        method: &str,
+        url: &reqwest::Url,
+        headers: &mut axum::http::HeaderMap,
+        body: &[u8],
+    ) {
+        if let Some(aws) = &self.sigv4 {
+            let scope = super::sigv4::Scope {
+                region: &aws.region,
+                service: &aws.service,
+                time: crate::state::clock::now_secs(),
+            };
+            super::sigv4::sign(&aws.keys, &scope, method, url, headers, body);
+        }
+    }
+
     /// `text` with every occurrence of the secret replaced, for anything the
     /// broker records about a response (an upstream that reflects request
     /// headers would otherwise put it in the flight recorder).
     pub(super) fn redact<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        if let Some(aws) = &self.sigv4 {
+            let keys = &aws.keys;
+            let needles = [
+                Some(keys.secret_access_key.as_str()),
+                keys.session_token.as_deref(),
+                Some(keys.access_key_id.as_str()),
+            ];
+            let mut out = std::borrow::Cow::Borrowed(text);
+            for needle in needles.into_iter().flatten().filter(|n| !n.is_empty()) {
+                if out.contains(needle) {
+                    out = out.replace(needle, "<redacted>").into();
+                }
+            }
+            return out;
+        }
         let current = self.current();
         let Ok(value) = current.to_str() else {
             return text.into();
@@ -215,6 +285,7 @@ impl std::fmt::Debug for Credential {
             .field("host", &self.host)
             .field("header", &self.header)
             .field("value", &"<redacted>")
+            .field("sigv4", &self.sigv4.is_some())
             .finish()
     }
 }
@@ -263,6 +334,7 @@ mod tests {
             header: "authorization".into(),
             value: spec.resolve("api.example.com").unwrap(),
             reload: Some((spec, "api.example.com".into())),
+            sigv4: None,
         }
     }
 

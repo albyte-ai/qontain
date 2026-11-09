@@ -14,7 +14,14 @@ pub struct MeteredUsage {
     pub completion_tokens: u64,
     pub cache_creation_tokens: u64,
     pub cache_read_tokens: u64,
+    /// At the compiled-in prices; see [`Self::counts`] and [`Self::model`]
+    /// to price it otherwise.
     pub cost_usd: f64,
+    /// The token counts the response reported.
+    pub counts: TokenCounts,
+    /// The model it was priced at: the one the response names, else the
+    /// hint.
+    pub model: Option<String>,
 }
 
 impl MeteredUsage {
@@ -32,6 +39,8 @@ impl MeteredUsage {
             cache_creation_tokens: counts.cache_creation,
             cache_read_tokens: counts.cache_read,
             cost_usd: provider::cost(&counts, model),
+            counts,
+            model: model.map(str::to_string),
         })
     }
 }

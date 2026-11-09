@@ -8,6 +8,7 @@ fn make_budget(tokens: Option<u64>, cost: Option<f64>, tool_calls: Option<u64>) 
         max_tool_calls: tool_calls,
         max_concurrent_requests: None,
         on_exceed: BudgetAction::Stop,
+        ..Default::default()
     }
 }
 
@@ -108,6 +109,7 @@ fn no_violation_with_no_limits() {
         max_tool_calls: None,
         max_concurrent_requests: None,
         on_exceed: BudgetAction::Stop,
+        ..Default::default()
     };
     let tracker = UsageTracker {
         tokens_used: 999_999,
@@ -205,6 +207,7 @@ fn detect_duration_exceeded() {
         max_tool_calls: None,
         max_concurrent_requests: None,
         on_exceed: BudgetAction::Stop,
+        ..Default::default()
     };
     // Set started_at to far in the past so elapsed > 10 seconds
     let started = std::time::SystemTime::now()
@@ -240,6 +243,7 @@ fn no_duration_violation_when_within_limit() {
         max_tool_calls: None,
         max_concurrent_requests: None,
         on_exceed: BudgetAction::Stop,
+        ..Default::default()
     };
     let started = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -263,6 +267,7 @@ fn no_duration_check_when_started_at_is_none() {
         max_tool_calls: None,
         max_concurrent_requests: None,
         on_exceed: BudgetAction::Stop,
+        ..Default::default()
     };
     let tracker = UsageTracker {
         tokens_used: 0,

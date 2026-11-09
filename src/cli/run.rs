@@ -272,14 +272,7 @@ fn local_volume(volume: &str) -> anyhow::Result<VolumeMount> {
 fn effective_budget(spec: &AgentSpec, args: &RunArgs) -> anyhow::Result<Option<Budget>> {
     let mut budget = spec.budget.clone();
     if args.budget_tokens.is_some() || args.budget_cost.is_some() {
-        let b = budget.get_or_insert_with(|| Budget {
-            max_tokens: None,
-            max_cost_usd: None,
-            max_duration_secs: None,
-            max_tool_calls: None,
-            max_concurrent_requests: None,
-            on_exceed: Default::default(),
-        });
+        let b = budget.get_or_insert_with(Budget::default);
         if let Some(tokens) = args.budget_tokens {
             b.max_tokens = Some(tokens);
         }

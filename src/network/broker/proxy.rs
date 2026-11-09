@@ -228,9 +228,10 @@ async fn connect(state: Arc<BrokerState>, peer: SocketAddr, mut req: Request) ->
         );
     }
     let with_port = format!("{host}:{port}");
-    let listed = policy.allows(&with_port) || (port == DEFAULT_TUNNEL_PORT && policy.allows(&host));
-    if !listed {
-        return if policy.allows(&host) {
+    if !policy.allowlist.allows_connect(&host, port) {
+        return if port != DEFAULT_TUNNEL_PORT
+            && policy.allowlist.allows_connect(&host, DEFAULT_TUNNEL_PORT)
+        {
             refuse(
                 agent,
                 Outcome::DeniedNotInAllowlist,

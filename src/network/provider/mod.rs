@@ -10,6 +10,7 @@ pub mod bedrock;
 pub mod endpoints;
 pub mod gemini;
 pub mod openai;
+pub mod prices;
 
 use serde_json::Value;
 
@@ -123,12 +124,6 @@ pub fn container_model(container: &Value) -> Option<&str> {
         .find_map(|k| container.get(*k).and_then(Value::as_str))
 }
 
-/// Prompt-cache writes cost 1.25x base input (2x for the one-hour TTL);
-/// cache reads are charged at 0.1x, the highest read rate of any model.
-const CACHE_WRITE: f64 = 1.25;
-const CACHE_WRITE_1H_EXTRA: f64 = 0.75;
-const CACHE_READ: f64 = 0.1;
-
 /// Token counts from a `usage` object of any known provider.
 pub fn counts(usage: &Value) -> Option<TokenCounts> {
     PROVIDERS.iter().find_map(|p| p.counts(usage))
@@ -146,23 +141,16 @@ pub fn fallback_price() -> (f64, f64) {
     })
 }
 
-/// $/1M (input, output) for a model, at a prompt of `input_tokens`.
+/// $/1M (input, output) for a model at the compiled-in prices, at a prompt
+/// of `input_tokens`.
 pub fn price_for(model: Option<&str>, input_tokens: u64) -> (f64, f64) {
-    model
-        .map(normalize_model)
-        .and_then(|id| known_prices().find(|p| p.model == id))
-        .map_or_else(fallback_price, |p| p.rates(input_tokens))
+    let rates = prices::Prices::builtin().rates(model, input_tokens);
+    (rates.input, rates.output)
 }
 
-/// Dollar cost of `counts` on `model`.
+/// Dollar cost of `counts` on `model` at the compiled-in prices.
 pub fn cost(counts: &TokenCounts, model: Option<&str>) -> f64 {
-    let (input, output) = price_for(model, counts.prompt_tokens());
-    let per_token = |n: u64, rate: f64| n as f64 * rate / 1_000_000.0;
-    per_token(counts.input, input)
-        + per_token(counts.cache_creation, input * CACHE_WRITE)
-        + per_token(counts.cache_creation_1h, input * CACHE_WRITE_1H_EXTRA)
-        + per_token(counts.cache_read, input * CACHE_READ)
-        + per_token(counts.output, output)
+    prices::Prices::builtin().cost(counts, model).0
 }
 
 /// The price-table id for a model as an API reports it: lowercase, without

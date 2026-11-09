@@ -5,6 +5,7 @@ use super::agent::{
 use super::credentials::{CredentialMap, validate_credential_shapes, validate_unmetered};
 use super::name::{AgentName, parse_wire_source};
 use super::{Budget, RecordMode};
+use crate::network::provider::prices::{PriceMap, validate_prices};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -28,6 +29,10 @@ pub struct ComposeSpec {
     /// costs add up to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_total_cost_usd: Option<f64>,
+    /// Price overrides for this run, over `~/.qontain/prices.yaml`; see
+    /// [`crate::network::provider::prices`].
+    #[serde(default, skip_serializing_if = "PriceMap::is_empty")]
+    pub prices: PriceMap,
 }
 
 /// One wire declaration: `from: researcher.findings` / `to: coder`.
@@ -132,11 +137,11 @@ pub struct AgentService {
     /// become healthy before starting agents that depend on this one.
     #[serde(default)]
     pub healthcheck: Option<HealthCheck>,
-    /// Outbound hostname allowlist enforced by the egress broker. Absent:
-    /// a qontain-built image's own (see `accept_image_policy`), else none;
-    /// `[]`: no external egress.
+    /// Outbound allowlist enforced by the egress broker (and the native
+    /// backend's firewall). Absent: a qontain-built image's own (see
+    /// `accept_image_policy`), else none; `[]`: no external egress.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub outbound: Option<Vec<String>>,
+    pub outbound: Option<Vec<crate::spec::outbound::OutboundEntry>>,
     /// Grant a qontain-built image the outbound hosts and tools its own
     /// spec asks for where this service does not set `outbound:` or
     /// `tools:`. Without it such a service is refused.
@@ -205,7 +210,9 @@ impl AgentService {
             if self.budget.is_some() {
                 spec.budget = self.budget.clone();
             }
-            let inherited = |own: bool, image: Vec<String>| if own { Vec::new() } else { image };
+            fn inherited<T>(own: bool, image: Vec<T>) -> Vec<T> {
+                if own { Vec::new() } else { image }
+            }
             let outbound = inherited(
                 self.outbound.is_some(),
                 spec.permissions.network.outbound.clone(),
@@ -215,10 +222,13 @@ impl AgentService {
                 && let Some(grants) =
                     super::agent::requested_grants(&outbound, &tools, spec.budget.as_ref())
             {
-                let unset: Vec<&str> = [("`outbound:`", &outbound), ("`tools:`", &tools)]
-                    .into_iter()
-                    .filter_map(|(field, granted)| (!granted.is_empty()).then_some(field))
-                    .collect();
+                let unset: Vec<&str> = [
+                    ("`outbound:`", !outbound.is_empty()),
+                    ("`tools:`", !tools.is_empty()),
+                ]
+                .into_iter()
+                .filter_map(|(field, asked)| asked.then_some(field))
+                .collect();
                 anyhow::bail!(
                     "Agent '{name}': image {image} asks for {grants}, and qontain does not grant \
                      an image's own policy. Set {} on the service ([] for none), or add \
@@ -391,6 +401,7 @@ impl ComposeSpec {
         {
             anyhow::bail!("max_total_cost_usd must be positive and finite, got {ceiling}");
         }
+        validate_prices(&self.prices)?;
         if !self.networks.is_empty() {
             anyhow::bail!(
                 "'networks' is not supported yet: every agent gets its own isolated network and \

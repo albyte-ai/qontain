@@ -78,9 +78,17 @@ impl BudgetMonitor {
                 }
                 any_working = true;
                 let recorded = self.usage.get(&agent.name).unwrap_or_default();
+                // A period budget's spend limits count the whole period.
+                let spend = match agent.budget.period {
+                    Some(period) => self
+                        .usage
+                        .get_period(&agent.name, period)
+                        .unwrap_or_default(),
+                    None => recorded.clone(),
+                };
                 let tracker = UsageTracker {
-                    tokens_used: recorded.total_tokens(),
-                    cost_usd: recorded.cost_usd,
+                    tokens_used: spend.total_tokens(),
+                    cost_usd: spend.cost_usd,
                     tool_calls: recorded.tool_calls,
                     started_at: Some(agent.started_at),
                 };
@@ -190,6 +198,7 @@ mod tests {
                 max_tool_calls: None,
                 max_concurrent_requests: None,
                 on_exceed: action,
+                ..Default::default()
             },
             started_at: crate::runtime::now_secs() - 100,
         }

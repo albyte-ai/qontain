@@ -71,15 +71,17 @@ pub(super) fn upstream_request(
             || name == header::ACCEPT_ENCODING.as_str()
             || (strip_authorization && name == header::AUTHORIZATION.as_str())
             || credential.is_some_and(|c| {
-                AGENT_CREDENTIAL_HEADERS.contains(&name) || name == c.header().as_str()
+                AGENT_CREDENTIAL_HEADERS.contains(&name)
+                    || name == c.header().as_str()
+                    || (c.is_sigv4() && name.starts_with("x-amz-"))
             })
     });
     out.insert(
         header::ACCEPT_ENCODING,
         axum::http::HeaderValue::from_static("identity"),
     );
-    if let Some(credential) = credential {
-        out.insert(credential.header().clone(), credential.value());
+    if let Some((name, value)) = credential.and_then(Credential::header_value) {
+        out.insert(name, value);
     }
     out
 }
@@ -91,19 +93,19 @@ pub(super) fn upstream_query(
     credential: Option<&Credential>,
 ) -> Option<String> {
     let query = query?;
-    if credential.is_none() {
+    let Some(credential) = credential else {
         return Some(query.to_string());
-    }
-    without_key_params(query)
+    };
+    without_key_params(query, credential.is_sigv4())
 }
 
 /// The query string as the flight recorder keeps it: without API-key
 /// parameters, whoever's key they carry.
 pub(super) fn recorded_query(query: Option<&str>) -> Option<String> {
-    without_key_params(query?)
+    without_key_params(query?, false)
 }
 
-fn without_key_params(query: &str) -> Option<String> {
+fn without_key_params(query: &str, sigv4: bool) -> Option<String> {
     let kept: Vec<&str> = query
         .split('&')
         .filter(|pair| {
@@ -111,6 +113,7 @@ fn without_key_params(query: &str) -> Option<String> {
             !AGENT_CREDENTIAL_PARAMS
                 .iter()
                 .any(|p| name.eq_ignore_ascii_case(p))
+                && !(sigv4 && name.to_ascii_lowercase().starts_with("x-amz-"))
         })
         .collect();
     (!kept.is_empty()).then(|| kept.join("&"))

@@ -5,6 +5,7 @@ use super::compose::{WireSpec, validate_wires};
 use super::credentials::{CredentialMap, validate_credentials, validate_unmetered};
 use super::name::AgentName;
 use super::{Budget, RecordMode};
+use crate::network::provider::prices::{PriceMap, validate_prices};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -22,6 +23,9 @@ pub struct BrokerConfig {
     /// aggregate cap.
     #[serde(default)]
     pub max_total_cost_usd: Option<f64>,
+    /// Price overrides, over `~/.qontain/prices.yaml`.
+    #[serde(default)]
+    pub prices: PriceMap,
 }
 
 #[derive(Debug, Deserialize)]
@@ -33,7 +37,7 @@ pub struct AgentConfig {
     /// 127.0.0.1 for a co-located sidecar). Each IP belongs to one agent.
     pub source_ips: Vec<String>,
     #[serde(default)]
-    pub outbound: Vec<String>,
+    pub outbound: Vec<crate::spec::outbound::OutboundEntry>,
     #[serde(default)]
     pub tools: Vec<String>,
     #[serde(default)]
@@ -130,6 +134,7 @@ impl BrokerConfig {
         {
             anyhow::bail!("max_total_cost_usd must be positive and finite, got {ceiling}");
         }
+        validate_prices(&self.prices)?;
         let mut names = HashSet::new();
         let mut owners: HashMap<IpAddr, &str> = HashMap::new();
         for agent in &self.agents {

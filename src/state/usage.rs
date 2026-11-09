@@ -13,6 +13,7 @@
 //! broker serving it, and dies with it.
 
 use super::store::JsonFileStore;
+use crate::spec::BudgetPeriod;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -63,6 +64,37 @@ fn add_cost(a: f64, b: f64) -> f64 {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct UsageFile {
     agents: HashMap<String, AgentUsage>,
+    /// Usage per agent and calendar period (`agent@day:2026-11-08`), for
+    /// budgets with a `period`. Kept across runs; only the current day's
+    /// and month's are kept.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    periods: HashMap<String, AgentUsage>,
+}
+
+/// The ledger key of an agent's usage in a calendar period. Agent names
+/// cannot contain `@`, so it never collides with an agent's own key.
+fn period_key(agent: &str, period: BudgetPeriod) -> String {
+    format!("{agent}@{}", period.current_key())
+}
+
+fn is_period_key(key: &str) -> bool {
+    key.contains('@')
+}
+
+/// Whether a period key names the current day or month.
+fn is_current_period(key: &str) -> bool {
+    key.rsplit_once('@').is_some_and(|(_, period)| {
+        period == BudgetPeriod::Day.current_key() || period == BudgetPeriod::Month.current_key()
+    })
+}
+
+impl UsageFile {
+    /// Run and period usage under their ledger keys.
+    fn ledger_view(&self) -> HashMap<String, AgentUsage> {
+        let mut all = self.agents.clone();
+        all.extend(self.periods.iter().map(|(k, v)| (k.clone(), v.clone())));
+        all
+    }
 }
 
 /// Changes to one agent not yet written: optionally a reset, then additions.
@@ -140,9 +172,10 @@ impl LedgerState {
         self.pending.entry(agent.to_string()).or_default()
     }
 
-    /// Recorded usage plus live reservations, after sweeping expired ones.
-    fn projected(&mut self, agent: &str, now: u64, ttl_ms: u64) -> (u64, f64) {
-        let recorded = self.view(agent);
+    /// Usage recorded under `key` (the agent's, or one of its periods) plus
+    /// the agent's live reservations, after sweeping expired ones.
+    fn projected(&mut self, key: &str, agent: &str, now: u64, ttl_ms: u64) -> (u64, f64) {
+        let recorded = self.view(key);
         let bucket = self.egress.entry(agent.to_string()).or_default();
         bucket.retain(|_, r| now.saturating_sub(r.created_ms) < ttl_ms);
         let held_tokens = bucket
@@ -185,7 +218,7 @@ impl Ledger {
         let loaded = self.file.load();
         let mut state = self.state();
         state.loaded = true;
-        state.base = loaded?.agents;
+        state.base = loaded?.ledger_view();
         Ok(())
     }
 
@@ -209,14 +242,20 @@ impl Ledger {
             batch
         };
         let written = self.file.update(|file| {
-            for (agent, delta) in &batch {
-                let usage = file.agents.entry(agent.clone()).or_default();
+            for (key, delta) in &batch {
+                let map = if is_period_key(key) {
+                    &mut file.periods
+                } else {
+                    &mut file.agents
+                };
+                let usage = map.entry(key.clone()).or_default();
                 delta.apply(usage);
                 if *usage == AgentUsage::default() {
-                    file.agents.remove(agent);
+                    map.remove(key);
                 }
             }
-            file.agents.clone()
+            file.periods.retain(|key, _| is_current_period(key));
+            file.ledger_view()
         });
         let mut state = self.state();
         let inflight = std::mem::take(&mut state.inflight);
@@ -355,6 +394,42 @@ impl UsageStore {
         Ok(())
     }
 
+    /// Add one metered response to the agent's usage in the current
+    /// `period`, which a new run does not reset.
+    pub fn record_period(
+        &self,
+        agent: &str,
+        period: BudgetPeriod,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        cost_usd: f64,
+    ) {
+        self.ledger
+            .state()
+            .pending_mut(&period_key(agent, period))
+            .add
+            .add(&AgentUsage {
+                prompt_tokens,
+                completion_tokens,
+                cost_usd,
+                requests: 1,
+                ..AgentUsage::default()
+            });
+        self.ledger.schedule_flush();
+    }
+
+    /// The agent's usage in the current `period`, including changes from
+    /// other processes.
+    pub fn get_period(&self, agent: &str, period: BudgetPeriod) -> Result<AgentUsage> {
+        self.ledger.refresh()?;
+        Ok(self.current_period(agent, period))
+    }
+
+    /// This process's view of the agent's usage in the current `period`.
+    pub fn current_period(&self, agent: &str, period: BudgetPeriod) -> AgentUsage {
+        self.ledger.state().view(&period_key(agent, period))
+    }
+
     pub fn record_tool_call(&self, agent: &str) -> Result<()> {
         let mut state = self.ledger.state();
         let calls = &mut state.pending_mut(agent).add.tool_calls;
@@ -433,11 +508,26 @@ impl UsageStore {
         est_tokens: u64,
         est_cost: f64,
     ) -> Result<Option<ReservationId>> {
+        self.try_reserve_egress_in(agent, None, max_tokens, max_cost, est_tokens, est_cost)
+    }
+
+    /// [`Self::try_reserve_egress`] against the agent's usage in the current
+    /// `period` when one is given, instead of its usage in this run.
+    pub fn try_reserve_egress_in(
+        &self,
+        agent: &str,
+        period: Option<BudgetPeriod>,
+        max_tokens: Option<u64>,
+        max_cost: Option<f64>,
+        est_tokens: u64,
+        est_cost: f64,
+    ) -> Result<Option<ReservationId>> {
         self.ledger.ensure_loaded()?;
         let est_tokens = est_tokens.max(1);
         let now = now_ms();
+        let key = period.map_or_else(|| agent.to_string(), |p| period_key(agent, p));
         let mut state = self.ledger.state();
-        let (tokens, cost) = state.projected(agent, now, self.reservation_ttl_ms);
+        let (tokens, cost) = state.projected(&key, agent, now, self.reservation_ttl_ms);
         if max_tokens.is_some_and(|max| tokens.saturating_add(est_tokens) > max)
             || max_cost.is_some_and(|max| add_cost(cost, est_cost) > max)
         {
@@ -511,13 +601,15 @@ impl UsageStore {
         agents.extend(state.pending.keys());
         Ok(agents
             .into_iter()
+            .filter(|a| !is_period_key(a))
             .map(|a| (a.clone(), state.view(a)))
             .filter(|(_, usage)| *usage != AgentUsage::default())
             .collect())
     }
 
     /// Forget an agent's usage, on disk before returning: a new run must not
-    /// start from the previous run's spend.
+    /// start from the previous run's spend. Its usage per calendar period
+    /// is kept: a period budget spans runs.
     pub fn reset(&self, agent: &str) -> Result<()> {
         *self.ledger.state().pending_mut(agent) = Delta {
             reset: true,
@@ -689,6 +781,64 @@ mod reservation_tests {
             s.try_reserve_egress("a", None, Some(1e300), 1, 0.0)
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn period_usage_survives_a_run_reset_and_bounds_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("u.json");
+        let s = UsageStore::with_path(path.clone()).unwrap();
+        let day = Some(BudgetPeriod::Day);
+        s.record("a", 600, 0, 0.6, 0, 0).unwrap();
+        s.record_period("a", BudgetPeriod::Day, 600, 0, 0.6);
+        s.reset("a").unwrap();
+        assert_eq!(s.current("a"), AgentUsage::default());
+        assert_eq!(s.current_period("a", BudgetPeriod::Day).prompt_tokens, 600);
+        assert_eq!(s.current_period("a", BudgetPeriod::Month).prompt_tokens, 0);
+        assert!(
+            s.try_reserve_egress_in("a", day, Some(1000), None, 500, 0.0)
+                .unwrap()
+                .is_none(),
+            "the day's earlier run still counts"
+        );
+        assert!(
+            s.try_reserve_egress("a", Some(1000), None, 500, 0.0)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            s.try_reserve_egress_in("a", day, None, Some(1.0), 1, 0.5)
+                .unwrap()
+                .is_none(),
+            "reservations count against the period too"
+        );
+
+        let on_disk: UsageFile = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(on_disk.agents.is_empty());
+        assert_eq!(on_disk.periods.len(), 1);
+        assert!(s.all().unwrap().is_empty(), "periods are not agents");
+
+        let stale = UsageFile {
+            agents: HashMap::new(),
+            periods: HashMap::from([(
+                "a@day:2000-01-01".to_string(),
+                AgentUsage {
+                    prompt_tokens: 1,
+                    ..Default::default()
+                },
+            )]),
+        };
+        let other = dir.path().join("v.json");
+        std::fs::write(&other, serde_json::to_vec(&stale).unwrap()).unwrap();
+        let v = UsageStore::with_path(other.clone()).unwrap();
+        v.record_period("b", BudgetPeriod::Month, 1, 1, 0.0);
+        v.flush().unwrap();
+        let on_disk: UsageFile = serde_json::from_slice(&std::fs::read(&other).unwrap()).unwrap();
+        assert_eq!(
+            on_disk.periods.keys().collect::<Vec<_>>(),
+            [&format!("b@{}", BudgetPeriod::Month.current_key())],
+            "past periods are dropped"
         );
     }
 

@@ -1,3 +1,4 @@
+pub mod clock;
 pub mod events;
 pub mod paths;
 pub mod store;
