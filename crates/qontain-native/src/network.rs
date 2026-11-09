@@ -414,16 +414,46 @@ impl Listing {
 }
 
 /// Rule arguments as `iptables -S` prints them back, so that a rule as
-/// installed and as listed compare equal: without the `-m tcp` that
-/// `--dport` implies and the default `--reject-with`, and with conntrack
-/// states sorted.
+/// installed and as listed compare equal: the basic matches (`-s`, `-d`,
+/// `-i`, `-o`, `-p`, possibly negated) sorted, since iptables prints them in
+/// its own order, addresses with their prefix length, without the `-m tcp`
+/// that `--dport` implies and the default `--reject-with`, and with
+/// conntrack states sorted.
 fn normalize(args: &[String]) -> Vec<String> {
+    const BASIC: [&str; 5] = ["-s", "-d", "-i", "-o", "-p"];
+    let mut basic: Vec<Vec<String>> = Vec::new();
     let mut out: Vec<String> = Vec::with_capacity(args.len());
     let mut tokens = args.iter().peekable();
     while let Some(token) = tokens.next() {
+        let negated = token == "!" && tokens.peek().is_some_and(|t| BASIC.contains(&t.as_str()));
+        let flag = if negated { tokens.next() } else { Some(token) };
+        if let Some(flag) = flag
+            && BASIC.contains(&flag.as_str())
+        {
+            let Some(value) = tokens.next() else {
+                out.push(flag.clone());
+                continue;
+            };
+            let value = match flag.as_str() {
+                "-s" | "-d" if !value.contains('/') => {
+                    format!("{value}/{}", if value.contains(':') { 128 } else { 32 })
+                }
+                _ => value.clone(),
+            };
+            let mut pair = Vec::with_capacity(3);
+            if negated {
+                pair.push("!".to_string());
+            }
+            pair.push(flag.clone());
+            pair.push(value);
+            basic.push(pair);
+            continue;
+        }
         let implied = match token.as_str() {
             "-m" => tokens.peek().is_some_and(|t| *t == "tcp"),
-            "--reject-with" => tokens.peek().is_some_and(|t| *t == "icmp-port-unreachable"),
+            "--reject-with" => tokens
+                .peek()
+                .is_some_and(|t| *t == "icmp-port-unreachable" || *t == "icmp6-port-unreachable"),
             _ => false,
         };
         if implied {
@@ -439,7 +469,8 @@ fn normalize(args: &[String]) -> Vec<String> {
             out.push(states.join(","));
         }
     }
-    out
+    basic.sort_by(|a, b| a[a.len() - 2].cmp(&b[b.len() - 2]));
+    basic.into_iter().flatten().chain(out).collect()
 }
 
 /// The commands that put `items` (an agent's installed firewall, in
@@ -527,7 +558,7 @@ fn enforce(veth: &str, items: &[Item]) -> Result<()> {
     }
     tracing::error!(
         veth,
-        commands = plan.len(),
+        missing = %describe(&plan),
         "Agent firewall rules were removed outside qontain; restoring them"
     );
     for _ in 0..RESTORE_ATTEMPTS {
@@ -545,9 +576,16 @@ fn enforce(veth: &str, items: &[Item]) -> Result<()> {
         }
     }
     bail!(
-        "{} firewall commands still needed after {RESTORE_ATTEMPTS} attempts to restore it",
-        plan.len()
+        "still missing after {RESTORE_ATTEMPTS} attempts to restore it: {}",
+        describe(&plan)
     )
+}
+
+fn describe(plan: &[(Family, Vec<String>)]) -> String {
+    plan.iter()
+        .map(|(family, args)| format!("{} {}", family.tool(), args.join(" ")))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// Keeps an agent's firewall as installed while it lives; see
@@ -1566,6 +1604,58 @@ mod tests {
         assert!(
             plan.iter()
                 .any(|c| c.contains("ip6tables -t filter -I INPUT 1"))
+        );
+    }
+
+    #[test]
+    fn rules_match_whatever_order_iptables_prints_the_basic_options_in() {
+        let installed = strings(&[
+            "-i",
+            "qvh-b8222c2403e",
+            "-s",
+            "10.200.1.0/24",
+            "-d",
+            "169.254.169.253",
+            "-p",
+            "tcp",
+            "-j",
+            "DNAT",
+            "--to-destination",
+            "10.200.0.1:39635",
+        ]);
+        let listed = Listing::parse(
+            "-A PREROUTING -s 10.200.1.0/24 -d 169.254.169.253/32 -i qvh-b8222c2403e -p tcp -j DNAT --to-destination 10.200.0.1:39635\n",
+        );
+        assert!(
+            listed
+                .rules
+                .contains(&("PREROUTING".to_string(), normalize(&installed)))
+        );
+        assert_eq!(
+            normalize(&strings(&[
+                "!",
+                "-d",
+                "10.0.0.0/8",
+                "-i",
+                "x",
+                "-j",
+                "REJECT"
+            ])),
+            normalize(&strings(&[
+                "-i",
+                "x",
+                "!",
+                "-d",
+                "10.0.0.0/8",
+                "-j",
+                "REJECT",
+                "--reject-with",
+                "icmp-port-unreachable"
+            ])),
+        );
+        assert_ne!(
+            normalize(&strings(&["!", "-d", "10.0.0.0/8", "-j", "DROP"])),
+            normalize(&strings(&["-d", "10.0.0.0/8", "-j", "DROP"])),
         );
     }
 

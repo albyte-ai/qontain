@@ -51,9 +51,41 @@ pub(super) async fn intercept(
         return connect(state, peer, req).await;
     }
     if req.uri().scheme().is_some() {
+        if addressed_to_broker(&state, req.uri()) {
+            return match as_origin_form(req) {
+                Some(req) => next.run(req).await,
+                None => super::deny(StatusCode::BAD_REQUEST, "invalid request target"),
+            };
+        }
         return absolute_form(state, peer, req).await;
     }
     next.run(req).await
+}
+
+/// A proxy-form request (`GET http://10.200.0.1:9000/healthz`) whose target
+/// is an address egress may not reach is meant for the broker itself: a
+/// client honouring `HTTP_PROXY` but not `NO_PROXY` (busybox wget) sends
+/// its requests to the broker this way. It is served as the origin-form
+/// request it stands for.
+fn addressed_to_broker(state: &BrokerState, uri: &axum::http::Uri) -> bool {
+    if uri.scheme_str() != Some("http") {
+        return false;
+    }
+    let Some(host) = uri.host() else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| !state.destinations.permits(ip))
+}
+
+fn as_origin_form(req: Request) -> Option<Request> {
+    let (mut parts, body) = req.into_parts();
+    let origin = parts.uri.path_and_query().map_or("/", |pq| pq.as_str());
+    parts.uri = origin.parse().ok()?;
+    Some(Request::from_parts(parts, body))
 }
 
 /// `host:port` of a CONNECT request, normalized as egress hosts are. The
