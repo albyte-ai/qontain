@@ -1,6 +1,11 @@
 # Budgets across several brokers
 
-Status: proposal. Nothing here is implemented.
+Status: rollout phases 1-3 are implemented (the `BudgetStore` trait, the
+Redis backend behind `--features budget-redis`, and the fleet circuit
+breaker); phase 4 (DynamoDB) is not. Configuration and failure semantics
+are in [operations.md](../operations.md#shared-budgets-several-brokers);
+[Implementation notes](#implementation-notes) lists where the
+implementation differs from the proposal below.
 
 ## Problem
 
@@ -229,3 +234,71 @@ reserved before it is sent and committed when it returns, as today.
 - How should the lease split adapt to load, so that a busy broker is not
   starved by idle brokers holding leases? A first version could
   grant less to brokers that return most of their lease unspent.
+
+## Implementation notes
+
+What was built, and where it departs from the proposal above.
+
+- **Two traits.** `BudgetStore` (`src/state/budget_store/`) is what
+  admission calls: reserve, release, refresh and charge egress estimates,
+  reserve and commit tool calls, wait for a top-up, and hear of breaker
+  changes. The usage ledger (`UsageStore`) implements it exactly as
+  admission worked before and is the default; `LeasedBudgets` implements it
+  over leases. The store the proposal calls `BudgetStore` is
+  `LeaseBackend`: register, report (commit, renew, top up or return), and
+  the group's breaker. `MemoryBackend` (in-process, the reference) and
+  `RedisBackend` implement it; a DynamoDB backend would be a third.
+- **Grants.** A lease is topped up *to* a target, not *by* one each second
+  (that would let an idle broker collect the whole remainder): the target
+  is `min(limit / 10, (limit − committed − other leases) / (2 × brokers))`,
+  `slice_max` being a tenth of the limit. When the target does not cover a
+  waiting request, the grant is what that request needs (with the broker's
+  reservations), up to what is left, rather than everything that is left.
+  A lease is also cut to what is left when overruns have used it, which
+  keeps the bound below. The `leased` total is summed from the live lease
+  records in each update instead of being kept as a counter, so a dead
+  broker's lease cannot leave it wrong; expired leases are dropped by the
+  update that finds them. Times are the store's (`TIME` in Redis).
+- **The overshoot bound, corrected.** Committed usage stays within the
+  budget plus N × `max_concurrent_requests` × the largest overrun of one
+  request. A broker that dies, though, loses usage it metered but had not
+  reported, and its expired lease returns that amount to the group, where
+  it can be spent again: actual spend can exceed the bound by that usage
+  (at most its lease plus its in-flight overruns) per crash. It is not
+  merely lost from the accounting, as the proposal says.
+- **Store loss.** As proposed, with one addition: while a broker's lease is
+  still valid but its last report failed, a request that does not fit the
+  lease gets `503` (`budget_store_unavailable`) rather than `429`, since no
+  top-up can come. A broker refuses to start if it cannot reach the store.
+  `on_exceed: warn` admits during a store loss as it admits over budget.
+- **Runs.** The run id is the config's `budget_store.run` (default empty).
+  A standalone broker does not reset usage when it starts, so restarting
+  one broker must not reset the group either; operators change `run` to
+  start over. A report from a broker of a superseded run is refused, and
+  that broker refuses the agent with `503`.
+- **Fleet breaker.** As proposed, with a generation counter next to the
+  flag so each broker applies every trip or reset exactly once and
+  otherwise keeps its own state; the flag is read once a second. The fleet
+  ceiling is checked in the reporting update, so spend reported within one
+  interval of the ceiling can pass it (the single-broker watcher polls
+  every two seconds and behaves the same way). Without a store the
+  existing per-broker watcher is unchanged.
+- **Scope.** Only `qontain broker` takes a `budget_store`; compose does not
+  (open question 1: a compose run is one broker, and its reset on every
+  `up` would reset the group). `budget.period` with a store is refused for
+  now. Redis Cluster is not supported (the keys of one budget are not
+  hash-tagged). Events do not carry a broker id yet, and the store holds
+  committed usage and leases but nothing is shown from it in `qontain top`
+  or the dashboard (open question 2). Added beyond the proposal:
+  `password_env`, `ca_file` and `run`.
+- **Tests.** Contract tests run admission against the ledger and against
+  leases, and the lease store against memory and a real Redis
+  (`QONTAIN_TEST_REDIS_URL`). A property test (`tests/shared_budget_test.rs`)
+  runs 2-4 in-process brokers on one store with random request sizes,
+  metering overruns, a broker crash and a store outage (a TCP relay to Redis
+  that is cut), and checks the bound above and that nothing is admitted
+  once the store has been gone for longer than the lease TTL.
+  `scripts/multi-broker-e2e.sh` runs three `qontain broker` processes on a
+  TLS, password-protected Redis and a fake provider, drives them past the
+  budget, and checks the bound, fleet-wide trips and resets, and that
+  leases are returned on shutdown.

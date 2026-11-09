@@ -75,7 +75,7 @@ Wire 'from' must be 'agent.channel', got 'a'
 Wire 'a.out' schema: $: unsupported schema keyword 'oneOf'; supported: type, enum, const, properties, required, additionalProperties, items, minItems, maxItems, minLength, maxLength, minimum, maximum, exclusiveMinimum, exclusiveMaximum, pattern
 
 ## broker unknown field
-Failed to parse broker config: unknown field `agentz`, expected one of `agents`, `wires`, `max_total_cost_usd`, `prices`
+Failed to parse broker config: unknown field `agentz`, expected one of `agents`, `wires`, `max_total_cost_usd`, `prices`, `budget_store`
 
 ## broker agent without source ips
 agent 'a' has no source_ips, so no request could be attributed to it
