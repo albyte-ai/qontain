@@ -167,6 +167,9 @@ async fn dashboard_serves_fleet_state_to_loopback_only() {
         get(addr, "/app.js", &local).await.headers()["content-type"],
         "text/javascript; charset=utf-8"
     );
+    let favicon = get(addr, "/favicon.svg", &local).await;
+    assert_eq!(favicon.headers()["content-type"], "image/svg+xml");
+    assert!(favicon.text().await.unwrap().starts_with("<svg"));
 
     let api = get(addr, "/api/snapshot", "localhost:7300").await;
     assert_eq!(api.status(), 200);
