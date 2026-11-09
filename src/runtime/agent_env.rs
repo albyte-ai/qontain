@@ -49,7 +49,7 @@ pub fn proxy_env(base_url: &str, token: Option<&str>) -> Vec<String> {
     let mut no_proxy = vec![host, "127.0.0.1", "localhost", "::1"];
     no_proxy.dedup();
     let no_proxy = no_proxy.join(",");
-    ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"]
+    ["HTTPS_PROXY", "https_proxy"]
         .iter()
         .map(|name| format!("{name}={proxy_url}"))
         .chain(
@@ -248,9 +248,7 @@ mod tests {
             proxy_env("http://127.0.0.1:9118", None),
             [
                 "HTTPS_PROXY=http://127.0.0.1:9118",
-                "HTTP_PROXY=http://127.0.0.1:9118",
                 "https_proxy=http://127.0.0.1:9118",
-                "http_proxy=http://127.0.0.1:9118",
                 "NO_PROXY=127.0.0.1,localhost,::1",
                 "no_proxy=127.0.0.1,localhost,::1",
             ]
@@ -265,7 +263,11 @@ mod tests {
             Some(url("http://172.17.0.1:9000")),
         );
         assert!(env.contains(&"HTTPS_PROXY=http://corp:3128".into()));
-        assert!(env.contains(&"http_proxy=http://172.17.0.1:9000".into()));
+        assert!(env.contains(&"https_proxy=http://172.17.0.1:9000".into()));
+        assert!(
+            !env.iter()
+                .any(|e| e.starts_with("http_proxy=") || e.starts_with("HTTP_PROXY="))
+        );
         assert!(env.contains(&"no_proxy=internal".into()));
         assert!(env.contains(&"NO_PROXY=172.17.0.1,127.0.0.1,localhost,::1".into()));
         assert!(
@@ -346,8 +348,8 @@ mod tests {
         let spec = HashMap::from([("B".to_string(), "2".to_string())]);
         let env = agent_env(&["A=1".into()], &spec, Some(url("http://10.0.0.1:9")));
         assert_eq!(env[..2], PLACEHOLDER_KEYS);
-        assert_eq!(env[2..8], proxy_env("http://10.0.0.1:9", None)[..]);
-        assert_eq!(env[8..10], ["A=1", "B=2"]);
+        assert_eq!(env[2..6], proxy_env("http://10.0.0.1:9", None)[..]);
+        assert_eq!(env[6..8], ["A=1", "B=2"]);
         assert!(
             env.contains(&"ANTHROPIC_BASE_URL=http://10.0.0.1:9/egress/api.anthropic.com".into())
         );

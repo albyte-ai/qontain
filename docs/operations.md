@@ -284,11 +284,16 @@ Tools that have no base-URL variable (pip, npm, curl, language SDKs)
 reach allowlisted hosts through the broker's forward-proxy mode, on the
 same listeners as `/egress` (including the per-agent Unix socket and the
 guest relay at `127.0.0.1:9118` of vsock microVMs, which carries bytes
-unchanged). Every brokered agent, on every backend, gets `HTTPS_PROXY`,
-`HTTP_PROXY`, `https_proxy` and `http_proxy` set to the broker's URL, and
-`NO_PROXY`/`no_proxy` set to the broker's own host, `127.0.0.1`,
-`localhost` and `::1`. A `-e`, compose `env:` or spec `env` value of the
-same name replaces each one.
+unchanged). Every brokered agent, on every backend, gets `HTTPS_PROXY` and
+`https_proxy` set to the broker's URL, and `NO_PROXY`/`no_proxy` set to
+the broker's own host, `127.0.0.1`, `localhost` and `::1`. A `-e`, compose
+`env:` or spec `env` value of the same name replaces each one.
+
+`HTTP_PROXY` is not set: the broker itself is a plain-HTTP address, and
+clients that ignore `NO_PROXY` (busybox `wget`, which also turns a POST
+into a GET through a proxy) would send their broker calls through it. Set
+`http_proxy` yourself for plain-HTTP downloads; a proxy-form request for
+the broker's own address is still answered as a request to the broker.
 
 - **`CONNECT host:port`.** The request is attributed like `/egress` (by
   source address or per-agent socket) and checked against the same
