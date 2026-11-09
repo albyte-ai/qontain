@@ -1,0 +1,4 @@
+{"seq":0,"ts_ms":1748779200000,"kind":"egress","agent":"legacy","detail":{"host":"api.anthropic.com","status":200,"prompt_tokens":600,"completion_tokens":400,"cost_usd":0.0078}}
+{"seq":1,"ts_ms":1748779200500,"kind":"tool_call","agent":"legacy"}
+{"seq":2,"ts_ms":1748779201000,"kind":"egress_denied","agent":"legacy","detail":{"host":"evil.example.com","reason":"not_in_allowlist"}}
+{"seq":3,"ts_ms":1748779201500,"kind":"channel_message","agent":"legacy","detail":{"channel":"out","to_agent":"b","bytes":4

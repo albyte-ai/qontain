@@ -1,0 +1,38 @@
+# An agent's package, sandbox and limits. `qontain build` turns this
+# directory into an image; `qontain run` starts it with its own broker.
+name: my-agent
+version: "0.1.0"
+description: "An example AI agent running in qontain"
+
+runtime:
+  base: python:3.12-slim # any OCI image
+  isolation: microvm # or: container
+  resources:
+    memory: 512m
+    cpus: 1.0
+
+model: claude-sonnet-4-6
+
+ports:
+  - host: 8080 # published on 127.0.0.1 only
+    container: 8080
+    label: agent-api
+
+permissions:
+  network:
+    outbound: # reachable through the broker; everything else is denied
+      - api.anthropic.com
+
+budget:
+  max_tokens: 100000
+  max_cost_usd: 1.00
+  max_duration_secs: 3600
+  on_exceed: stop # or: warn, pause
+
+env:
+  LOG_LEVEL: info
+
+entrypoint: agent.py
+
+healthcheck:
+  endpoint: http://localhost:8080/health

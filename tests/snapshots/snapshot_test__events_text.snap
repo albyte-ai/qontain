@@ -1,0 +1,16 @@
+---
+source: tests/snapshot_test.rs
+expression: "qontain(home.path(), &[\"events\", \"run-fixture\"])"
+---
+Run: run-fixture (10 events)
+SEQ    T+         KIND             AGENT              DETAIL
+0      0.000s     egress           researcher         api.anthropic.com [200] tokens=1200+350 cost=$0.00885
+1      0.420s     tool_call        researcher         web-search -> ok
+2      1.007s     egress_denied    rogue              exfil.example.net (not_in_allowlist)
+3      1.500s     channel_message  researcher         findings -> writer (512 bytes)
+4      2.250s     channel_message  researcher         findings -> writer REJECTED by schema: ["$.summary: required property missing"]
+5      2.300s     channel_message  researcher         findings -> writer REJECTED: not JSON
+6      3.999s     egress_denied    writer             api.openai.com (budget_exhausted)
+7      5.000s     tool_call        writer             publish -> denied_not_allowed
+8      12.345s    egress           writer             generativelanguage.googleapis.com [200] tokens=800+95 cost=$0.0004775
+9      13.000s    egress           rogue              api.anthropic.com\u{1b}[31m [502] tokens=0+0 cost=$0

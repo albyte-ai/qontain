@@ -1,0 +1,43 @@
+# cargo-deny: `cargo deny check` (the CI "Dependencies" job).
+
+[graph]
+all-features = true
+
+[advisories]
+# RustSec advisories, including unmaintained and yanked crates.
+yanked = "deny"
+# Each entry needs a reason and should be short-lived.
+ignore = [
+    # ruzstd 0.8 decompression bomb; the fix (0.9) is a breaking upgrade of
+    # qontain-oci's zstd layer decoding. Remove once it is upgraded.
+    { id = "RUSTSEC-2026-0344", reason = "needs the ruzstd 0.9 upgrade in qontain-oci" },
+    # unsafe-libyaml (through serde_yaml) is unmaintained; no maintained
+    # drop-in replacement is chosen yet.
+    { id = "RUSTSEC-2024-0449", reason = "serde_yaml's libyaml backend; replacement not chosen yet" },
+]
+
+[licenses]
+# What the dependency tree actually uses; anything new needs a look first.
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Path dependencies within the workspace carry versions, so they are not
+# wildcards.
+allow-wildcard-paths = false
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

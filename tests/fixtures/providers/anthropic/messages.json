@@ -1,0 +1,25 @@
+{
+  "id": "msg_fixture00000000000000001",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-sonnet-4-5-20250929",
+  "content": [
+    {
+      "type": "text",
+      "text": "The three largest risks in the plan are the data migration window, the untested rollback path and the dependency on a single region."
+    }
+  ],
+  "stop_reason": "end_turn",
+  "stop_sequence": null,
+  "usage": {
+    "input_tokens": 2048,
+    "cache_creation_input_tokens": 1024,
+    "cache_read_input_tokens": 512,
+    "cache_creation": {
+      "ephemeral_5m_input_tokens": 1024,
+      "ephemeral_1h_input_tokens": 0
+    },
+    "output_tokens": 503,
+    "service_tier": "standard"
+  }
+}

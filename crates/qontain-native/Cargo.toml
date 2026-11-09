@@ -2,6 +2,7 @@
 name = "qontain-native"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 description = "Native Linux container isolation for qontain (namespaces + cgroups + seccomp)"
 license = "Apache-2.0"
 

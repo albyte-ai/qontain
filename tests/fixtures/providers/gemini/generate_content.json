@@ -1,0 +1,30 @@
+{
+  "candidates": [
+    {
+      "content": {
+        "parts": [
+          {
+            "text": "A haiku about rivers:\nStone worn smooth by time,\nthe current keeps its counsel,\nsea waits patiently."
+          }
+        ],
+        "role": "model"
+      },
+      "finishReason": "STOP",
+      "index": 0
+    }
+  ],
+  "usageMetadata": {
+    "promptTokenCount": 1024,
+    "candidatesTokenCount": 256,
+    "totalTokenCount": 1792,
+    "promptTokensDetails": [
+      {
+        "modality": "TEXT",
+        "tokenCount": 1024
+      }
+    ],
+    "thoughtsTokenCount": 512
+  },
+  "modelVersion": "gemini-2.5-flash",
+  "responseId": "fixture-gemini-0001"
+}

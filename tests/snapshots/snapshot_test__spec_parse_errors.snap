@@ -1,0 +1,93 @@
+---
+source: tests/snapshot_test.rs
+expression: report
+---
+## empty
+missing field `name`
+
+## not yaml
+name: invalid type: sequence, expected a string at line 1 column 7
+
+## missing entrypoint
+missing field `entrypoint`
+
+## unknown field
+unknown field `budjet`, expected one of `name`, `version`, `description`, `runtime`, `model`, `tools`, `ports`, `permissions`, `budget`, `record`, `env`, `volumes`, `entrypoint`, `workdir`, `healthcheck` at line 8 column 1
+
+## bad name
+Invalid agent name "Bad_Name!": must start with a lowercase letter or digit
+
+## bad version
+version is required
+
+## wasm isolation
+isolation: wasm is not supported; use microvm or container
+
+## unknown isolation
+runtime.isolation: unknown variant `vm`, expected one of `microvm`, `container`, `wasm` at line 5 column 14
+
+## zero budget
+budget max_tokens must be greater than 0
+
+## negative cost
+budget max_cost_usd must be positive and finite, got -1
+
+## bad on_exceed
+budget.on_exceed: unknown variant `explode`, expected one of `stop`, `warn`, `pause` at line 10 column 14
+
+## bad port
+Host port cannot be 0
+
+## bad memory
+resources.memory "lots" is invalid: use megabytes with an optional m or g suffix, e.g. 512m or 2g
+
+## unmetered not allowlisted
+permissions.network.unmetered: unmetered entry api.anthropic.com/v1/messages/batches: api.anthropic.com is not in the outbound allowlist
+
+## credential not allowlisted
+permissions.network.credentials: credential for api.anthropic.com: the host is not in the outbound allowlist; add it to outbound
+
+## credential without source
+permissions.network.credentials: credential for api.anthropic.com: set from_env or from_file
+
+## compose empty
+missing field `agents`
+
+## compose bad version
+unsupported compose version "2"; only "1" exists
+
+## compose unknown field
+agents.a: unknown field `budjet`, expected one of `image`, `build`, `ports`, `env`, `volumes`, `depends_on`, `tools`, `networks`, `budget`, `replicas`, `entrypoint`, `healthcheck`, `outbound`, `accept_image_policy`, `isolation`, `credentials`, `unmetered`, `record` at line 5 column 5
+
+## compose dependency cycle
+Circular dependency detected involving 'a'
+
+## compose unknown dependency
+Agent 'a' depends on 'ghost' which is not defined
+
+## compose wire to nobody
+Wire 'a.out' references destination agent 'ghost' which is not defined
+
+## compose bad wire source
+Wire 'from' must be 'agent.channel', got 'a'
+
+## compose unsupported schema keyword
+Wire 'a.out' schema: $: unsupported schema keyword 'oneOf'; supported: type, enum, const, properties, required, additionalProperties, items, minItems, maxItems, minLength, maxLength, minimum, maximum, exclusiveMinimum, exclusiveMaximum, pattern
+
+## broker unknown field
+Failed to parse broker config: unknown field `agentz`, expected one of `agents`, `wires`, `max_total_cost_usd`, `prices`
+
+## broker agent without source ips
+agent 'a' has no source_ips, so no request could be attributed to it
+
+## broker duplicate agent
+agent 'a' is declared twice
+
+## broker shared source ip
+source IP 10.0.0.1 is claimed by both 'a' and 'b'; requests from it could not be attributed
+
+## broker bad ceiling
+max_total_cost_usd must be positive and finite, got 0
+
+## broker bad wire address
+wire 'a.out': to_addr 'nowhere' must be host:port

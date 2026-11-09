@@ -17,7 +17,9 @@ cargo clippy --features krun -- -D warnings
 scripts/check-coverage.sh         # needs cargo-llvm-cov
 ```
 
-CI runs these on every push. Line coverage stays above 90%.
+CI runs these on every push. Line coverage stays at or above 80%: the
+workspace in CI (`cargo llvm-cov --workspace --fail-under-lines 80`) and
+each core module in `scripts/check-coverage.sh`.
 
 The SDKs have their own tests:
 
@@ -25,6 +27,27 @@ The SDKs have their own tests:
 cd sdk/python && PYTHONPATH=src python -m unittest discover -s tests
 cd sdk/typescript && npm install && npm run typecheck && npm test
 ```
+
+The minimum supported Rust version is `rust-version` in Cargo.toml (1.89);
+the MSRV CI job builds with it.
+
+## Property, snapshot, fuzz and load tests
+
+- Property tests (`tests/property_*.rs`, proptest) run with `cargo test`;
+  `PROPTEST_CASES=4096` runs many more cases, as the nightly workflow does.
+- Snapshots (`tests/snapshots`, insta) cover CLI help, `qontain events`
+  output and spec errors. After an intended change, review and accept the
+  new output with `cargo insta review` (or `INSTA_UPDATE=always cargo test`
+  and read the diff) and commit it.
+- `tests/fixtures/providers` holds recorded provider responses that must be
+  metered exactly; `tests/fixtures/state` holds state files older versions
+  wrote. Add a fixture when a provider shape or a state format changes.
+- Fuzz targets live in `fuzz/` (cargo-fuzz, nightly):
+  `cd fuzz && cargo +nightly fuzz run metering corpus/metering seeds/metering -- -max_total_time=60`.
+- `scripts/load/broker-load.sh` measures the broker's added latency, RSS and
+  fds, and `scripts/soak-native.sh` checks native sandboxes leak nothing
+  over many starts and stops; see [scripts/load](scripts/load/README.md).
+- `cargo deny check` checks advisories, licenses and sources (`deny.toml`).
 
 ## End-to-end tests
 
