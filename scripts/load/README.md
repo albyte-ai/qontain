@@ -46,12 +46,14 @@ JSON on stdout (and in `--out`). Per level (agents x concurrency x mode):
 `samples` has RSS, fd count and CPU ticks over the whole run. With
 `--soak`, one level runs for `--duration` after a short direct phase, and
 `soak` holds the least-squares slope of RSS and fd count over time after a
-warm-up (the first tenth of the run); the run fails if either is above
+warm-up (a tenth of the broker phase, and at least 15 minutes or half of it,
+whichever is less); the run fails if either is above
 `--max-rss-growth-kb-per-hour` (default 4096) or `--max-fd-growth-per-hour`
-(default 20). The defaults suit runs of hours; a run of minutes still
-includes the allocator settling (a 4-minute run here rose by about 2 MB
-after its first minute), so give short runs a looser limit, as the nightly
-10-minute soak does with 32768. Think of the limit in bytes per request: at
+(default 20). The warm-up is long because RSS takes a while to level off:
+in a 20-minute soak here (4 agents x 8 SSE streams, ~130 requests a
+second) it rose from 27 MB to 41.5 MB over the first 13 minutes and then
+stayed flat (3 MB/h over the second half). Runs shorter than about half an
+hour do not reach that plateau. Think of the limit in bytes per request: at
 130 requests a second, 100 bytes leaked per request is about 45 MB an hour.
 
 ## Baseline and compare
@@ -78,7 +80,11 @@ the broker take about 40 ms longer than direct ones, the shape of Nagle's
 algorithm meeting delayed ACKs on the agent-facing connection (the broker's
 listener does not set `TCP_NODELAY`). And unpaced streams are expensive to
 relay: `--mode sse --sse-events 500 --sse-interval-ms 0 --concurrency 16`
-kept the broker at about nine cores on the recording host.
+kept the broker at about nine cores on the recording host. Each agent's
+budget allows exactly as many requests in flight as it has workers, and a
+few still get `429` (`concurrency_limit`): about 1% in a 20-minute soak, as
+a worker's next request can arrive before the broker frees the slot of the
+one it just finished.
 
 ## On a real host
 
