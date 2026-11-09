@@ -3,10 +3,12 @@ name = "qontain"
 version = "0.1.0"
 edition = "2024"
 rust-version.workspace = true
-authors = ["Albin"]
+authors.workspace = true
 description = "Run AI agents like untrusted code: own kernel, no network, a broker for every request"
-license = "Apache-2.0"
-repository = "https://github.com/albyte-ai/qontain"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
 keywords = ["ai", "agents", "containers", "microvm", "isolation"]
 categories = ["command-line-utilities", "virtualization"]
 
@@ -90,3 +92,7 @@ exclude = ["fuzz"]
 # own code needs 1.85 (edition 2024) to 1.88 (let chains).
 [workspace.package]
 rust-version = "1.89"
+authors = ["Albin <albin@albyte.ai>"]
+license = "Apache-2.0"
+repository = "https://github.com/albyte-ai/qontain"
+homepage = "https://github.com/albyte-ai/qontain"
