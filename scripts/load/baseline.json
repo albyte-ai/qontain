@@ -1,0 +1,732 @@
+{
+  "broker_peak_fds": 171,
+  "broker_peak_rss_kb": 28160,
+  "config": {
+    "agents": 4,
+    "concurrency": [
+      1,
+      4,
+      16
+    ],
+    "duration_s": 5.0,
+    "flight_recorder": false,
+    "mode": [
+      "json",
+      "sse"
+    ],
+    "provider": {
+      "event_bytes": 48,
+      "latency_ms": 5,
+      "response_bytes": 2048,
+      "sse_events": 100,
+      "sse_interval_ms": 1
+    },
+    "request_bytes": 1024,
+    "soak": false
+  },
+  "format": 1,
+  "host": {
+    "arch": "x86_64",
+    "cpu_model": "AMD EPYC 9R14",
+    "cpus": 32,
+    "kernel": "5.10.271-286.1121.amzn2int.x86_64",
+    "os": "linux"
+  },
+  "levels": [
+    {
+      "added_latency_ms": {
+        "p50": 43.488,
+        "p95": 53.024,
+        "p99": 55.36
+      },
+      "agents": 4,
+      "broker": {
+        "errors": {},
+        "latency_ms": {
+          "max": 70.887,
+          "p50": 49.92,
+          "p95": 60.16,
+          "p99": 66.048
+        },
+        "ok": 467,
+        "requests": 467,
+        "throughput_rps": 91.185
+      },
+      "broker_cpu_percent": 5.075,
+      "broker_fds": {
+        "end": 18,
+        "max": 24,
+        "start": 16
+      },
+      "broker_rss_kb": {
+        "end": 8840,
+        "max": 8840,
+        "start": 7940
+      },
+      "concurrency_per_agent": 1,
+      "direct": {
+        "errors": {},
+        "latency_ms": {
+          "max": 20.494,
+          "p50": 6.432,
+          "p95": 7.136,
+          "p99": 10.688
+        },
+        "ok": 3091,
+        "requests": 3091,
+        "throughput_rps": 616.208
+      },
+      "mode": "json",
+      "total_concurrency": 4
+    },
+    {
+      "added_latency_ms": {
+        "p50": 42.976,
+        "p95": 54.72,
+        "p99": 56.896
+      },
+      "agents": 4,
+      "broker": {
+        "errors": {},
+        "latency_ms": {
+          "max": 89.951,
+          "p50": 49.92,
+          "p95": 64.768,
+          "p99": 70.144
+        },
+        "ok": 1643,
+        "requests": 1643,
+        "throughput_rps": 314.031
+      },
+      "broker_cpu_percent": 10.892,
+      "broker_fds": {
+        "end": 26,
+        "max": 49,
+        "start": 14
+      },
+      "broker_rss_kb": {
+        "end": 12392,
+        "max": 12392,
+        "start": 9000
+      },
+      "concurrency_per_agent": 4,
+      "direct": {
+        "errors": {},
+        "latency_ms": {
+          "max": 17.293,
+          "p50": 6.944,
+          "p95": 10.048,
+          "p99": 13.248
+        },
+        "ok": 11168,
+        "requests": 11168,
+        "throughput_rps": 2218.14
+      },
+      "mode": "json",
+      "total_concurrency": 16
+    },
+    {
+      "added_latency_ms": {
+        "p50": 43.488,
+        "p95": 52.832,
+        "p99": 280.0
+      },
+      "agents": 4,
+      "broker": {
+        "errors": {},
+        "latency_ms": {
+          "max": 545.708,
+          "p50": 49.92,
+          "p95": 60.16,
+          "p99": 288.768
+        },
+        "ok": 6122,
+        "requests": 6122,
+        "throughput_rps": 1177.312
+      },
+      "broker_cpu_percent": 33.45,
+      "broker_fds": {
+        "end": 136,
+        "max": 171,
+        "start": 26
+      },
+      "broker_rss_kb": {
+        "end": 20548,
+        "max": 20548,
+        "start": 12392
+      },
+      "concurrency_per_agent": 16,
+      "direct": {
+        "errors": {},
+        "latency_ms": {
+          "max": 273.852,
+          "p50": 6.432,
+          "p95": 7.328,
+          "p99": 8.768
+        },
+        "ok": 47801,
+        "requests": 47801,
+        "throughput_rps": 9507.945
+      },
+      "mode": "json",
+      "total_concurrency": 64
+    },
+    {
+      "added_latency_ms": {
+        "p50": 0.0,
+        "p95": -2.048,
+        "p99": 0.0
+      },
+      "agents": 4,
+      "broker": {
+        "errors": {},
+        "latency_ms": {
+          "max": 255.931,
+          "p50": 240.64,
+          "p95": 250.88,
+          "p99": 254.976
+        },
+        "ok": 100,
+        "requests": 100,
+        "throughput_rps": 16.695
+      },
+      "broker_cpu_percent": 5.675,
+      "broker_fds": {
+        "end": 81,
+        "max": 82,
+        "start": 128
+      },
+      "broker_rss_kb": {
+        "end": 20548,
+        "max": 20548,
+        "start": 20548
+      },
+      "concurrency_per_agent": 1,
+      "direct": {
+        "errors": {},
+        "latency_ms": {
+          "max": 261.435,
+          "p50": 240.64,
+          "p95": 252.928,
+          "p99": 254.976
+        },
+        "ok": 100,
+        "requests": 100,
+        "throughput_rps": 16.82
+      },
+      "mode": "sse",
+      "total_concurrency": 4
+    },
+    {
+      "added_latency_ms": {
+        "p50": 0.0,
+        "p95": 2.048,
+        "p99": -4.096
+      },
+      "agents": 4,
+      "broker": {
+        "errors": {},
+        "latency_ms": {
+          "max": 260.037,
+          "p50": 240.64,
+          "p95": 252.928,
+          "p99": 254.976
+        },
+        "ok": 400,
+        "requests": 400,
+        "throughput_rps": 66.015
+      },
+      "broker_cpu_percent": 16.994,
+      "broker_fds": {
+        "end": 80,
+        "max": 97,
+        "start": 81
+      },
+      "broker_rss_kb": {
+        "end": 21360,
+        "max": 21360,
+        "start": 20548
+      },
+      "concurrency_per_agent": 4,
+      "direct": {
+        "errors": {},
+        "latency_ms": {
+          "max": 260.077,
+          "p50": 240.64,
+          "p95": 250.88,
+          "p99": 259.072
+        },
+        "ok": 400,
+        "requests": 400,
+        "throughput_rps": 66.148
+      },
+      "mode": "sse",
+      "total_concurrency": 16
+    },
+    {
+      "added_latency_ms": {
+        "p50": 2.048,
+        "p95": 6.144,
+        "p99": 5.12
+      },
+      "agents": 4,
+      "broker": {
+        "errors": {},
+        "latency_ms": {
+          "max": 302.237,
+          "p50": 246.784,
+          "p95": 259.072,
+          "p99": 264.192
+        },
+        "ok": 1568,
+        "requests": 1568,
+        "throughput_rps": 252.536
+      },
+      "broker_cpu_percent": 63.279,
+      "broker_fds": {
+        "end": 80,
+        "max": 145,
+        "start": 80
+      },
+      "broker_rss_kb": {
+        "end": 28096,
+        "max": 28160,
+        "start": 21360
+      },
+      "concurrency_per_agent": 16,
+      "direct": {
+        "errors": {},
+        "latency_ms": {
+          "max": 261.119,
+          "p50": 244.736,
+          "p95": 252.928,
+          "p99": 259.072
+        },
+        "ok": 1600,
+        "requests": 1600,
+        "throughput_rps": 259.437
+      },
+      "mode": "sse",
+      "total_concurrency": 64
+    }
+  ],
+  "note": "Host-specific baseline: latency and RSS depend on the CPU, kernel and load of the host it was recorded on (see host). Compare only against runs on the same host class; rerecord with scripts/load/broker-load.sh --record-baseline.",
+  "samples": [
+    {
+      "cpu_ticks": 0,
+      "fds": 10,
+      "rss_kb": 7068,
+      "t_s": 0.0
+    },
+    {
+      "cpu_ticks": 6,
+      "fds": 18,
+      "rss_kb": 7940,
+      "t_s": 1.001
+    },
+    {
+      "cpu_ticks": 7,
+      "fds": 14,
+      "rss_kb": 7940,
+      "t_s": 2.002
+    },
+    {
+      "cpu_ticks": 11,
+      "fds": 21,
+      "rss_kb": 7940,
+      "t_s": 3.003
+    },
+    {
+      "cpu_ticks": 11,
+      "fds": 14,
+      "rss_kb": 7940,
+      "t_s": 4.005
+    },
+    {
+      "cpu_ticks": 16,
+      "fds": 18,
+      "rss_kb": 7940,
+      "t_s": 5.006
+    },
+    {
+      "cpu_ticks": 16,
+      "fds": 14,
+      "rss_kb": 8200,
+      "t_s": 6.007
+    },
+    {
+      "cpu_ticks": 22,
+      "fds": 18,
+      "rss_kb": 8200,
+      "t_s": 7.008
+    },
+    {
+      "cpu_ticks": 23,
+      "fds": 14,
+      "rss_kb": 8200,
+      "t_s": 8.009
+    },
+    {
+      "cpu_ticks": 27,
+      "fds": 20,
+      "rss_kb": 8200,
+      "t_s": 9.01
+    },
+    {
+      "cpu_ticks": 27,
+      "fds": 14,
+      "rss_kb": 8200,
+      "t_s": 10.014
+    },
+    {
+      "cpu_ticks": 32,
+      "fds": 24,
+      "rss_kb": 8260,
+      "t_s": 11.015
+    },
+    {
+      "cpu_ticks": 33,
+      "fds": 14,
+      "rss_kb": 9000,
+      "t_s": 12.016
+    },
+    {
+      "cpu_ticks": 41,
+      "fds": 48,
+      "rss_kb": 10140,
+      "t_s": 13.018
+    },
+    {
+      "cpu_ticks": 44,
+      "fds": 26,
+      "rss_kb": 10428,
+      "t_s": 14.019
+    },
+    {
+      "cpu_ticks": 50,
+      "fds": 45,
+      "rss_kb": 10928,
+      "t_s": 15.02
+    },
+    {
+      "cpu_ticks": 52,
+      "fds": 26,
+      "rss_kb": 11508,
+      "t_s": 16.025
+    },
+    {
+      "cpu_ticks": 59,
+      "fds": 49,
+      "rss_kb": 11508,
+      "t_s": 17.026
+    },
+    {
+      "cpu_ticks": 64,
+      "fds": 26,
+      "rss_kb": 11508,
+      "t_s": 18.032
+    },
+    {
+      "cpu_ticks": 71,
+      "fds": 49,
+      "rss_kb": 12032,
+      "t_s": 19.033
+    },
+    {
+      "cpu_ticks": 76,
+      "fds": 26,
+      "rss_kb": 12068,
+      "t_s": 20.034
+    },
+    {
+      "cpu_ticks": 84,
+      "fds": 47,
+      "rss_kb": 12168,
+      "t_s": 21.035
+    },
+    {
+      "cpu_ticks": 90,
+      "fds": 26,
+      "rss_kb": 12392,
+      "t_s": 22.036
+    },
+    {
+      "cpu_ticks": 95,
+      "fds": 157,
+      "rss_kb": 12392,
+      "t_s": 23.037
+    },
+    {
+      "cpu_ticks": 110,
+      "fds": 78,
+      "rss_kb": 14212,
+      "t_s": 24.039
+    },
+    {
+      "cpu_ticks": 129,
+      "fds": 171,
+      "rss_kb": 15508,
+      "t_s": 25.041
+    },
+    {
+      "cpu_ticks": 148,
+      "fds": 78,
+      "rss_kb": 16396,
+      "t_s": 26.042
+    },
+    {
+      "cpu_ticks": 167,
+      "fds": 171,
+      "rss_kb": 17580,
+      "t_s": 27.043
+    },
+    {
+      "cpu_ticks": 190,
+      "fds": 78,
+      "rss_kb": 17580,
+      "t_s": 28.046
+    },
+    {
+      "cpu_ticks": 206,
+      "fds": 164,
+      "rss_kb": 18120,
+      "t_s": 29.047
+    },
+    {
+      "cpu_ticks": 227,
+      "fds": 78,
+      "rss_kb": 20032,
+      "t_s": 30.048
+    },
+    {
+      "cpu_ticks": 240,
+      "fds": 156,
+      "rss_kb": 20288,
+      "t_s": 31.05
+    },
+    {
+      "cpu_ticks": 264,
+      "fds": 78,
+      "rss_kb": 20548,
+      "t_s": 32.051
+    },
+    {
+      "cpu_ticks": 266,
+      "fds": 82,
+      "rss_kb": 20548,
+      "t_s": 33.052
+    },
+    {
+      "cpu_ticks": 271,
+      "fds": 82,
+      "rss_kb": 20548,
+      "t_s": 34.054
+    },
+    {
+      "cpu_ticks": 271,
+      "fds": 78,
+      "rss_kb": 20548,
+      "t_s": 35.055
+    },
+    {
+      "cpu_ticks": 276,
+      "fds": 82,
+      "rss_kb": 20548,
+      "t_s": 36.057
+    },
+    {
+      "cpu_ticks": 277,
+      "fds": 78,
+      "rss_kb": 20548,
+      "t_s": 37.058
+    },
+    {
+      "cpu_ticks": 281,
+      "fds": 82,
+      "rss_kb": 20548,
+      "t_s": 38.06
+    },
+    {
+      "cpu_ticks": 285,
+      "fds": 78,
+      "rss_kb": 20548,
+      "t_s": 39.061
+    },
+    {
+      "cpu_ticks": 285,
+      "fds": 78,
+      "rss_kb": 20548,
+      "t_s": 40.062
+    },
+    {
+      "cpu_ticks": 291,
+      "fds": 82,
+      "rss_kb": 20548,
+      "t_s": 41.063
+    },
+    {
+      "cpu_ticks": 292,
+      "fds": 78,
+      "rss_kb": 20548,
+      "t_s": 42.064
+    },
+    {
+      "cpu_ticks": 296,
+      "fds": 82,
+      "rss_kb": 20548,
+      "t_s": 43.066
+    },
+    {
+      "cpu_ticks": 298,
+      "fds": 78,
+      "rss_kb": 20548,
+      "t_s": 44.068
+    },
+    {
+      "cpu_ticks": 304,
+      "fds": 94,
+      "rss_kb": 20548,
+      "t_s": 45.069
+    },
+    {
+      "cpu_ticks": 318,
+      "fds": 95,
+      "rss_kb": 20548,
+      "t_s": 46.07
+    },
+    {
+      "cpu_ticks": 320,
+      "fds": 78,
+      "rss_kb": 20548,
+      "t_s": 47.071
+    },
+    {
+      "cpu_ticks": 333,
+      "fds": 97,
+      "rss_kb": 20808,
+      "t_s": 48.073
+    },
+    {
+      "cpu_ticks": 340,
+      "fds": 78,
+      "rss_kb": 21068,
+      "t_s": 49.074
+    },
+    {
+      "cpu_ticks": 348,
+      "fds": 96,
+      "rss_kb": 21308,
+      "t_s": 50.075
+    },
+    {
+      "cpu_ticks": 360,
+      "fds": 81,
+      "rss_kb": 21360,
+      "t_s": 51.076
+    },
+    {
+      "cpu_ticks": 360,
+      "fds": 78,
+      "rss_kb": 21360,
+      "t_s": 52.078
+    },
+    {
+      "cpu_ticks": 376,
+      "fds": 96,
+      "rss_kb": 21360,
+      "t_s": 53.079
+    },
+    {
+      "cpu_ticks": 381,
+      "fds": 78,
+      "rss_kb": 21360,
+      "t_s": 54.082
+    },
+    {
+      "cpu_ticks": 392,
+      "fds": 96,
+      "rss_kb": 21360,
+      "t_s": 55.083
+    },
+    {
+      "cpu_ticks": 401,
+      "fds": 78,
+      "rss_kb": 21360,
+      "t_s": 56.085
+    },
+    {
+      "cpu_ticks": 405,
+      "fds": 142,
+      "rss_kb": 21360,
+      "t_s": 57.086
+    },
+    {
+      "cpu_ticks": 465,
+      "fds": 145,
+      "rss_kb": 23268,
+      "t_s": 58.087
+    },
+    {
+      "cpu_ticks": 475,
+      "fds": 78,
+      "rss_kb": 23488,
+      "t_s": 59.088
+    },
+    {
+      "cpu_ticks": 521,
+      "fds": 143,
+      "rss_kb": 24472,
+      "t_s": 60.089
+    },
+    {
+      "cpu_ticks": 561,
+      "fds": 78,
+      "rss_kb": 25740,
+      "t_s": 61.09
+    },
+    {
+      "cpu_ticks": 569,
+      "fds": 142,
+      "rss_kb": 26780,
+      "t_s": 62.091
+    },
+    {
+      "cpu_ticks": 625,
+      "fds": 142,
+      "rss_kb": 27240,
+      "t_s": 63.093
+    },
+    {
+      "cpu_ticks": 632,
+      "fds": 78,
+      "rss_kb": 27292,
+      "t_s": 64.094
+    },
+    {
+      "cpu_ticks": 681,
+      "fds": 142,
+      "rss_kb": 27912,
+      "t_s": 65.095
+    },
+    {
+      "cpu_ticks": 714,
+      "fds": 78,
+      "rss_kb": 28160,
+      "t_s": 66.096
+    },
+    {
+      "cpu_ticks": 730,
+      "fds": 142,
+      "rss_kb": 28064,
+      "t_s": 67.097
+    },
+    {
+      "cpu_ticks": 789,
+      "fds": 142,
+      "rss_kb": 28132,
+      "t_s": 68.099
+    }
+  ],
+  "soak": null,
+  "tool": "qontain-broker-load"
+}
