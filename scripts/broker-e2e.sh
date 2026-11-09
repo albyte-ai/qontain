@@ -57,8 +57,10 @@ if timeout 8 nc -z -w 5 1.1.1.1 443; then echo "direct=reached"; else echo "dire
 proxy=${HTTPS_PROXY#http://}; proxy_host=${proxy%%:*}; proxy_port=80
 case "$proxy" in *:*) proxy_port=${proxy##*:} ;; esac
 connect() { # host:port -> the proxy's status code
-  printf 'CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n' "$1" "$1" \
-    | timeout 10 nc -w 5 "$proxy_host" "$proxy_port" 2> /dev/null | head -1 | cut -d' ' -f2
+  # Keep the request side open: busybox nc hangs up when its input ends,
+  # before the broker has connected upstream and answered.
+  { printf 'CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n' "$1" "$1"; sleep 4; } \
+    | timeout 10 nc "$proxy_host" "$proxy_port" 2> /dev/null | head -1 | cut -d' ' -f2
 }
 echo "proxy_env=${HTTPS_PROXY:+set}"
 echo "proxy_allowed=$(connect api.anthropic.com:443)"
