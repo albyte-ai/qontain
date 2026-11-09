@@ -18,6 +18,9 @@ LIBKRUNFW_SHA256_x86_64=016c32ddb2a28aa300382cab33352d63a41a901eb36ee8d1ca24b389
 LIBKRUNFW_SHA256_aarch64=dea7905a167eee17d482200ea2fe15871aceb293b0674ac825ed7ae69759399f
 LIBKRUN_VERSION=v1.19.7
 LIBKRUN_COMMIT=43b2f5aadeebb90f42053c9df2ec8b16583e554f
+# macOS takes libkrun and libkrunfw from the slp/krun Homebrew tap, which
+# moves on its own; the install stops unless it gives the versions above
+# (QONTAIN_ALLOW_LIBKRUN_VERSION=<version> accepts another libkrun).
 PREFIX=${PREFIX:-$HOME/.local}
 microvm=1
 [ "${1:-}" = --no-microvm ] && microvm=0
@@ -33,7 +36,11 @@ arch=$(uname -m)
 
 install_libkrun_linux() {
   if ldconfig -p 2> /dev/null | grep -q 'libkrun\.so\.1 '; then
-    say "libkrun already installed"
+    local have
+    have=$(pkg-config --modversion libkrun 2> /dev/null || echo unknown)
+    say "libkrun already installed ($have)"
+    [ "$have" = "${LIBKRUN_VERSION#v}" ] \
+      || say "note: qontain is tested with libkrun ${LIBKRUN_VERSION#v}; this host has $have"
     return
   fi
   say "installing build dependencies"
@@ -74,10 +81,28 @@ install_libkrun_linux() {
   rm -rf "$tmp"
 }
 
+# Fail unless Homebrew installed the tested version of a formula (a
+# revision suffix such as 1.19.7_1 is the same upstream version).
+check_brew_version() { # formula tested-version also-accepted
+  local got
+  got=$(brew list --versions "$1" | awk '{print $NF}')
+  case "${got%%_*}" in
+    "$2") ;;
+    "") die "brew did not install $1" ;;
+    *)
+      if [ -n "$3" ] && [ "${got%%_*}" = "$3" ]; then
+        say "note: using $1 $got, not the tested $2 (QONTAIN_ALLOW_LIBKRUN_VERSION)"
+      else
+        die "Homebrew installed $1 $got, but qontain is tested with $2. Install $1 $2 (for example from an slp/krun tap checkout at that version)$([ "$1" = libkrun ] && echo ", or accept $got with QONTAIN_ALLOW_LIBKRUN_VERSION=${got%%_*}")"
+      fi
+      ;;
+  esac
+}
+
 build_guest() { # rust target
   rustup target add "$1" > /dev/null 2>&1 || die "rustup target add $1 failed"
   CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
-    cargo build --release -q -p qontain-guest --target "$1"
+    cargo build --release --locked -q -p qontain-guest --target "$1"
   cp "target/$1/release/qontain-guest" target/release/qontain-guest
 }
 
@@ -91,7 +116,7 @@ case "$os" in
       [ -c /dev/kvm ] || say "note: /dev/kvm is missing; isolation: microvm agents will be refused (QONTAIN_ALLOW_ISOLATION_DOWNGRADE=1 runs them in the namespace sandbox)"
     fi
     say "building qontain"
-    cargo build --release -q ${features[@]+"${features[@]}"}
+    cargo build --release --locked -q ${features[@]+"${features[@]}"}
     [ "$microvm" = 1 ] && build_guest "$arch-unknown-linux-musl"
     ;;
   Darwin)
@@ -101,14 +126,16 @@ case "$os" in
       say "installing libkrun from the slp/krun Homebrew tap"
       brew tap slp/krun
       brew install libkrun || die "brew install failed; if Homebrew refused an untrusted tap, run: brew trust slp/krun"
+      check_brew_version libkrun "${LIBKRUN_VERSION#v}" "${QONTAIN_ALLOW_LIBKRUN_VERSION:-}"
+      check_brew_version libkrunfw "${LIBKRUNFW_VERSION#v}" ""
       say "building qontain"
-      cargo build --release -q --features krun
+      cargo build --release --locked -q --features krun
       build_guest aarch64-unknown-linux-musl
       say "signing qontain with the hypervisor entitlement"
       codesign --force --sign - --entitlements packaging/macos/qontain.entitlements target/release/qontain
     else
       say "building qontain (docker backend)"
-      cargo build --release -q --no-default-features --features docker
+      cargo build --release --locked -q --no-default-features --features docker
     fi
     ;;
   *) die "unsupported OS: $os" ;;

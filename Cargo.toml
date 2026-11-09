@@ -2,6 +2,7 @@
 name = "qontain"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 authors = ["Albin KM"]
 description = "Run AI agents like untrusted code: own kernel, no network, a broker for every request"
 license = "Apache-2.0"
@@ -34,17 +35,17 @@ axum = "0.8"
 futures-util = "0.3"
 # Already in the tree through tracing-subscriber; used for wire schema `pattern`.
 regex = "1"
-qontain-docker = { path = "crates/qontain-docker", optional = true }
-qontain-oci = { path = "crates/qontain-oci" }
+qontain-docker = { version = "0.1.0", path = "crates/qontain-docker", optional = true }
+qontain-oci = { version = "0.1.0", path = "crates/qontain-oci" }
 
 # The native and microVM sandboxes are Linux-only. On other systems the
 # native/krun features compile to nothing (see build.rs).
 [target.'cfg(target_os = "linux")'.dependencies]
-qontain-native = { path = "crates/qontain-native", optional = true }
+qontain-native = { version = "0.1.0", path = "crates/qontain-native", optional = true }
 libc = "0.2"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-qontain-krun = { path = "crates/qontain-krun", optional = true }
+qontain-krun = { version = "0.1.0", path = "crates/qontain-krun", optional = true }
 
 [features]
 default = ["native"]
@@ -65,9 +66,16 @@ proptest = "1"
 insta = "1"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-qontain-native = { path = "crates/qontain-native" }
+qontain-native = { version = "0.1.0", path = "crates/qontain-native" }
 
 [workspace]
 members = ["crates/*"]
 # cargo-fuzz targets, built only by `cargo fuzz` (see fuzz/Cargo.toml).
 exclude = ["fuzz"]
+
+# One MSRV for every crate: they share Cargo.lock, and the MSRV-aware
+# resolver picks dependency versions for the lowest rust-version in the
+# workspace. 1.89 is what qontain-oci needs (File::lock); the other crates'
+# own code needs 1.85 (edition 2024) to 1.88 (let chains).
+[workspace.package]
+rust-version = "1.89"
