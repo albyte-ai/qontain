@@ -133,6 +133,14 @@ jobs:
             echo "::error title=Docker tests skipped::$(grep '^SKIP' docker-tests.log | sort -u | tr '\n' ' ')"
             exit 1
           fi
+      - run: cargo test --features docker --test docker_firewall_root --no-run
+      - name: Docker host firewall guard (root)
+        run: |
+          sudo -E env PATH="$PATH" QONTAIN_REQUIRE_PRIVILEGED_TESTS=1 \
+            cargo test --features docker --test docker_firewall_root
+      - name: Hand target/ back to the runner user for the cache
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" target
 
   # MicroVMs need a usable /dev/kvm, which some GitHub-hosted Linux runners
   # have and others do not. Without one this job says so and skips the
