@@ -135,8 +135,9 @@ first commit.
   per agent, time out when idle (5 minutes) or after an hour, and are
   recorded as `tunnel` events with bytes and duration, but are not
   metered. Absolute-form `http://` requests are handled as `/egress`
-  (sent over HTTPS). Brokered agents get `HTTPS_PROXY`, `HTTP_PROXY` and
-  `NO_PROXY` (and lowercase forms) pointing at the broker.
+  (sent over HTTPS). Brokered agents get `HTTPS_PROXY` and `NO_PROXY` (and
+  lowercase forms) pointing at the broker; `HTTP_PROXY` is left to the
+  agent, since the broker itself is plain HTTP.
 - Flight recorder: a hash chain over each run's events (`qontain events
   --verify <run>`), a per-run byte cap past which bodies are dropped
   (`QONTAIN_EVENTS_MAX_BYTES`, default 256 MiB, marked by a

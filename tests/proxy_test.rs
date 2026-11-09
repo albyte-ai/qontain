@@ -515,3 +515,19 @@ async fn proxy_form_requests_to_the_broker_itself_are_served_by_the_broker() {
         );
     }
 }
+
+#[tokio::test]
+async fn proxy_form_posts_to_the_broker_reach_their_routes() {
+    let b = start(Setup::default()).await;
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::http(format!("http://{}", b.addr)).unwrap())
+        .build()
+        .unwrap();
+    let r = client
+        .post(format!("http://{}/tools/lookup", b.addr))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(r.status(), 405, "{:?}", r.text().await);
+}

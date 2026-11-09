@@ -353,8 +353,8 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
   have at most 16 requests in flight (`budget.max_concurrent_requests`).
   `budget.requests_per_minute` and `tokens_per_minute` rate-limit it, and
   `budget.period: day|month` makes spend limits span runs.
-- **Forward proxy.** Brokered agents get `HTTPS_PROXY`, `HTTP_PROXY` and
-  `NO_PROXY` pointing at the broker, so pip, npm, curl and the like reach
+- **Forward proxy.** Brokered agents get `HTTPS_PROXY` and `NO_PROXY`
+  pointing at the broker, so pip, npm, curl and the like reach
   allowlisted hosts (port 443, or a listed `host:port`) through a CONNECT
   tunnel. A tunnel is attributed, allowlisted, capped and recorded, but
   not metered, and never reaches a private or link-local address. A known

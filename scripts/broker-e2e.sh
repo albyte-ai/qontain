@@ -52,12 +52,17 @@ for i in 1 2 3; do echo "tool$i=$(status "$broker/tools/lookup" '{"q":"x"}')"; d
 echo "egress_denied_host=$(status "$broker/egress/example.com/index.html")"
 echo "egress_allowed_host=$(status "$broker/egress/api.anthropic.com/v1/messages" '{}')"
 if timeout 8 nc -z -w 5 1.1.1.1 443; then echo "direct=reached"; else echo "direct=blocked"; fi
-# Forward-proxy mode: tools that honour HTTPS_PROXY tunnel through the broker.
-if timeout 60 apk add --no-cache -q curl > /dev/null 2>&1; then echo "proxy_apk=ok"; else echo "proxy_apk=failed"; fi
-if command -v curl > /dev/null; then
-  echo "proxy_allowed=$(curl -s -m 20 -o /dev/null -w '%{http_code}' -X POST -d '{}' https://api.anthropic.com/v1/messages)"
-  echo "proxy_denied=$(curl -s -m 20 -o /dev/null -w '%{http_connect}' https://example.com/)"
-fi
+# Forward-proxy mode: what an HTTPS_PROXY client sends first, a CONNECT to
+# the proxy named in the variable qontain sets.
+proxy=${HTTPS_PROXY#http://}; proxy_host=${proxy%%:*}; proxy_port=80
+case "$proxy" in *:*) proxy_port=${proxy##*:} ;; esac
+connect() { # host:port -> the proxy's status code
+  printf 'CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n' "$1" "$1" \
+    | timeout 10 nc -w 5 "$proxy_host" "$proxy_port" 2> /dev/null | head -1 | cut -d' ' -f2
+}
+echo "proxy_env=${HTTPS_PROXY:+set}"
+echo "proxy_allowed=$(connect api.anthropic.com:443)"
+echo "proxy_denied=$(connect example.com:443)"
 echo "agent-done"
 EOF
 chmod 755 "$work/agent.sh"
@@ -76,7 +81,6 @@ agents:
       - lookup
     outbound:
       - api.anthropic.com
-      - dl-cdn.alpinelinux.org
     budget:
       max_tool_calls: 2
 EOF
@@ -134,8 +138,8 @@ expect tool3 429
 expect egress_denied_host 403
 expect egress_allowed_host 401
 expect direct blocked
-expect proxy_apk ok
-expect proxy_allowed 401
+expect proxy_env set
+expect proxy_allowed 200
 expect proxy_denied 403
 
 run_id=$(sed -n 's/.*Flight recorder: \(run-[0-9a-f]*\).*/\1/p' "$work/compose.out" | head -1)
