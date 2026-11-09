@@ -15,6 +15,7 @@ mod auth;
 mod channels;
 mod control;
 mod credentials;
+mod destination;
 mod egress;
 mod headers;
 mod host;
@@ -131,6 +132,8 @@ struct BrokerState {
     usage: UsageStore,
     client: reqwest::Client,
     upstream_scheme: &'static str,
+    /// Where egress and tunnels may connect (see `destination`).
+    destinations: Arc<destination::Destinations>,
     events: OnceLock<Arc<EventLog>>,
     replay: OnceLock<ReplayCache>,
     metrics: Arc<BrokerMetrics>,
@@ -161,6 +164,7 @@ struct BrokerState {
 fn upstream_client(
     resolve: &[(String, SocketAddr)],
     extra_roots: &[reqwest::Certificate],
+    destinations: Option<&Arc<destination::Destinations>>,
 ) -> reqwest::Client {
     let builder = |native: bool| {
         let mut builder = reqwest::Client::builder()
@@ -173,6 +177,10 @@ fn upstream_client(
         }
         for cert in extra_roots {
             builder = builder.add_root_certificate(cert.clone());
+        }
+        if let Some(destinations) = destinations {
+            builder =
+                builder.dns_resolver(Arc::new(destination::GuardedResolver(destinations.clone())));
         }
         builder
     };
@@ -274,13 +282,20 @@ impl EgressBroker {
         if let Err(e) = usage.preload() {
             tracing::error!(error = %e, "Could not load recorded usage; budgets start from zero");
         }
+        let destinations = Arc::new(destination::Destinations::from_env().unwrap_or_else(|e| {
+            tracing::error!(error = %e, "Ignoring the private egress allowance");
+            destination::Destinations::default()
+        }));
+        // Test brokers reach loopback upstreams by design.
+        let guard = (upstream_scheme == "https").then_some(&destinations);
         Self {
             state: Arc::new(BrokerState {
                 attribution: attribution::Attribution::default(),
                 wires: RwLock::default(),
                 usage,
-                client: upstream_client(&[], env_extra_roots()),
+                client: upstream_client(&[], env_extra_roots(), guard),
                 upstream_scheme,
+                destinations: destinations.clone(),
                 events: OnceLock::new(),
                 replay: OnceLock::new(),
                 metrics: Arc::new(BrokerMetrics::new()),
@@ -316,7 +331,7 @@ impl EgressBroker {
             "test resolution is only for insecure test brokers"
         );
         state.resolve_overrides.push((host.to_string(), addr));
-        state.client = upstream_client(&state.resolve_overrides, env_extra_roots());
+        state.client = upstream_client(&state.resolve_overrides, env_extra_roots(), None);
         self
     }
 
@@ -812,14 +827,14 @@ mod tests {
         let url = format!("https://localhost:{}/", addr.port());
         let resolve = [("localhost".to_string(), addr)];
 
-        let without = upstream_client(&resolve, &[]);
+        let without = upstream_client(&resolve, &[], None);
         assert!(
             without.get(&url).send().await.is_err(),
             "the test CA is not a public or system root"
         );
         let roots = load_ca_bundle(&fixture("test-ca.pem")).unwrap();
         assert_eq!(roots.len(), 1);
-        let with = upstream_client(&resolve, &roots);
+        let with = upstream_client(&resolve, &roots, None);
         let response = with.get(&url).send().await.unwrap();
         assert_eq!(response.status(), 200);
         assert_eq!(response.text().await.unwrap(), "ok");

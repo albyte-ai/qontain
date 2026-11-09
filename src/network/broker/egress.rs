@@ -109,6 +109,18 @@ pub(super) async fn handle_egress(
             "invalid egress host",
         );
     };
+    if state.upstream_scheme == "https"
+        && let Some(ip) = literal_ip(&host)
+        && !state.destinations.permits(ip)
+    {
+        return refuse(
+            policy.agent(),
+            Outcome::DeniedNotInAllowlist,
+            "private_address",
+            StatusCode::FORBIDDEN,
+            "egress to a private, loopback or link-local address is not allowed",
+        );
+    }
     match policy.check(&host, method.as_str(), &path) {
         Verdict::Allowed => {}
         Verdict::HostNotAllowed => {
@@ -315,6 +327,17 @@ pub(super) async fn handle_egress(
 
     let response = match request.send().await {
         Ok(r) => r,
+        Err(e) if super::destination::is_private_destination(&e) => {
+            release(reservation);
+            state.rates.refund_tokens(agent, rate_tokens);
+            return refuse(
+                agent,
+                Outcome::DeniedNotInAllowlist,
+                "private_address",
+                StatusCode::FORBIDDEN,
+                &format!("{host} resolves only to addresses egress may not reach"),
+            );
+        }
         Err(e) => {
             // Without the query, which may carry an agent-supplied key.
             let target = format!("{}://{host}/{path}", state.upstream_scheme);
@@ -531,4 +554,14 @@ impl Meter {
         }
         drop(tx);
     }
+}
+
+/// The address of an IP-literal egress host (`1.2.3.4`, `[::1]`, with or
+/// without a port), which no resolver sees.
+fn literal_ip(host: &str) -> Option<std::net::IpAddr> {
+    if let Some(rest) = host.strip_prefix('[') {
+        return rest.split_once(']')?.0.parse().ok();
+    }
+    let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
+    name.parse().ok().or_else(|| host.parse().ok())
 }

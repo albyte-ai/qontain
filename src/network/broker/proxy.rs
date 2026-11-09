@@ -371,7 +371,9 @@ async fn resolve(state: &BrokerState, host: &str, port: u16) -> std::io::Result<
     let addrs = tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::lookup_host((host, port)))
         .await
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
-    Ok(addrs.filter(|a| is_public(a.ip())).collect())
+    Ok(addrs
+        .filter(|a| state.destinations.permits(a.ip()))
+        .collect())
 }
 
 async fn connect_first(addrs: &[SocketAddr]) -> Option<(tokio::net::TcpStream, IpAddr)> {

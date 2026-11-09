@@ -13,6 +13,13 @@ first commit.
 
 ### Security
 
+- **Breaking:** the broker connects only to public unicast addresses for
+  `/egress` as well as CONNECT tunnels. An allowlisted name that resolves
+  only to a private, loopback, link-local (instance metadata), CGNAT or
+  reserved address, or an IP-literal host in those ranges, is refused with
+  `403` (`private_address`), so a wildcard allowlist entry whose subdomain
+  an attacker controls cannot reach the host's network. List internal
+  ranges an agent must reach in `QONTAIN_EGRESS_ALLOW_PRIVATE`.
 - **Native sandbox rebuilt.** Each sandbox maps its users to a dedicated
   host uid range (from `0x40000000`) instead of running the workload as host
   uid 1000, drops groups and capabilities before exec, and runs under a
