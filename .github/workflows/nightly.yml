@@ -1,0 +1,235 @@
+name: Nightly
+
+# Slower checks than every pull request can afford: a fuzzing smoke run of
+# every target, property tests with many more cases, the broker load test
+# against last night's numbers, a sandbox churn soak and, where the runner
+# has KVM, the microVM end-to-end suites.
+
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: Seconds per fuzz target
+        default: "60"
+      proptest_cases:
+        description: PROPTEST_CASES
+        default: "4096"
+      load_duration:
+        description: Time per load phase and level
+        default: "10s"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  fuzz:
+    name: Fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [spec_parse, oci_extract, egress_host, metering, wire_schema]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@2c76c034f9e32a5d6e2c104dc4df23a22476db04 # nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+      - run: cargo install cargo-fuzz --version 0.13.2 --locked
+      # Each night starts from the corpus the previous nights grew.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Fuzz for ${{ inputs.fuzz_seconds || '60' }} s
+        working-directory: fuzz
+        env:
+          TARGET: ${{ matrix.target }}
+          SECONDS_PER_TARGET: ${{ inputs.fuzz_seconds || '60' }}
+        run: |
+          mkdir -p "corpus/$TARGET"
+          seeds=()
+          [ -d "seeds/$TARGET" ] && seeds=("seeds/$TARGET")
+          cargo +nightly fuzz run "$TARGET" "corpus/$TARGET" ${seeds[@]+"${seeds[@]}"} -- \
+            -max_total_time="$SECONDS_PER_TARGET" -rss_limit_mb=2048
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure()
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+
+  property:
+    name: Property tests (many cases)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Property tests
+        env:
+          PROPTEST_CASES: ${{ inputs.proptest_cases || '4096' }}
+        run: |
+          cargo test --release --lib property_tests
+          cargo test --release --test property_allowlist_test --test property_budget_test \
+            --test property_credentials_test
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure()
+        with:
+          name: proptest-regressions
+          path: "**/*.proptest-regressions"
+
+  load:
+    name: Broker load test
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --release --example broker_load
+      # Last night's report from this runner image is the baseline.
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: previous-load
+          key: broker-load-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}
+          restore-keys: broker-load-${{ runner.os }}-${{ runner.arch }}-
+      - name: Load test
+        env:
+          LOAD_DURATION: ${{ inputs.load_duration || '10s' }}
+        run: |
+          ulimit -n 65536 || true
+          scripts/load/broker-load.sh --no-compare --duration "$LOAD_DURATION" --out load-report.json
+      - name: Compare with the committed baseline (informational)
+        run: |
+          target/release/examples/broker_load compare --baseline scripts/load/baseline.json \
+            --report load-report.json \
+            || echo "::warning title=Load baseline::regressed against scripts/load/baseline.json (recorded on another host)"
+      - name: Compare with last night
+        run: |
+          if [ -f previous-load/load-report.json ]; then
+            target/release/examples/broker_load compare --baseline previous-load/load-report.json \
+              --report load-report.json
+          else
+            echo "no previous report on this runner image yet" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Short soak
+        run: |
+          ulimit -n 65536 || true
+          # Short runs still include allocator warm-up; at ~130 req/s a leak of
+          # 100 bytes per request is ~45 MB/h, over this limit.
+          scripts/load/broker-load.sh --soak --duration 10m --max-rss-growth-kb-per-hour 32768 \
+            --out soak-report.json
+      - name: Keep this report as the next baseline
+        if: success()
+        run: mkdir -p previous-load && cp load-report.json previous-load/
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: success()
+        with:
+          path: previous-load
+          key: broker-load-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: broker-load-reports
+          path: |
+            load-report.json
+            soak-report.json
+          if-no-files-found: ignore
+
+  churn:
+    name: Native sandbox churn soak (root)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --release --locked
+      - run: sudo scripts/soak-native.sh target/release/qontain 50 4
+      - name: Hand target/ back to the runner user for the cache
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" target
+
+  # The same KVM check as ci.yml's microvm job: without a usable /dev/kvm
+  # the job says so and skips; it never reports the suites as passed.
+  microvm:
+    name: MicroVM e2e (${{ matrix.suite }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [tsi, vsock, broker]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - id: kvm
+        name: Check for a usable /dev/kvm
+        run: |
+          reason=""
+          if [ ! -e /dev/kvm ]; then
+            reason="this runner has no /dev/kvm"
+          else
+            # Hosted runners ship /dev/kvm root:kvm 0660.
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+              | sudo tee /etc/udev/rules.d/99-kvm4all.rules > /dev/null
+            sudo udevadm control --reload-rules
+            sudo udevadm trigger --name-match=kvm
+            # KVM_GET_API_VERSION, which a working KVM answers with 12.
+            if ! python3 -c 'import fcntl, os; fd = os.open("/dev/kvm", os.O_RDWR); assert fcntl.ioctl(fd, 0xAE00) == 12'; then
+              reason="/dev/kvm exists but does not answer KVM_GET_API_VERSION"
+            fi
+          fi
+          if [ -z "$reason" ]; then
+            echo "usable=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "usable=false" >> "$GITHUB_OUTPUT"
+            echo "::warning title=MicroVM e2e (${{ matrix.suite }}) skipped::$reason, so the checks did not run"
+            echo "**MicroVM e2e (${{ matrix.suite }}) skipped:** $reason; the checks did not run." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - if: steps.kvm.outputs.usable == 'true'
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - if: steps.kvm.outputs.usable == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install libkrun and build qontain with microVM support
+        if: steps.kvm.outputs.usable == 'true'
+        run: ./install.sh
+      - name: TSI microVMs
+        if: steps.kvm.outputs.usable == 'true' && matrix.suite == 'tsi'
+        run: sudo scripts/microvm-e2e.sh target/release/qontain
+      - name: Vsock-only microVMs (the macOS model) in the native sandbox
+        if: steps.kvm.outputs.usable == 'true' && matrix.suite == 'vsock'
+        run: |
+          sudo QONTAIN_MICROVM_NETWORK=vsock scripts/microvm-e2e.sh target/release/qontain
+          sudo QONTAIN="$PWD/target/release/qontain" QONTAIN_GUEST="$PWD/target/release/qontain-guest" \
+            scripts/macos-e2e.sh --skip-setup
+      - name: Broker
+        if: steps.kvm.outputs.usable == 'true' && matrix.suite == 'broker'
+        run: sudo scripts/broker-e2e.sh target/release/qontain
+      - name: Hand target/ back to the runner user for the cache
+        if: always() && steps.kvm.outputs.usable == 'true'
+        run: sudo chown -R "$(id -u):$(id -g)" target
