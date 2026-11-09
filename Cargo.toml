@@ -51,6 +51,8 @@ qontain-oci = { version = "0.1.0", path = "crates/qontain-oci" }
 # native/krun features compile to nothing (see build.rs).
 [target.'cfg(target_os = "linux")'.dependencies]
 qontain-native = { version = "0.1.0", path = "crates/qontain-native", optional = true }
+# Guards the docker backend's host firewall.
+qontain-firewall = { version = "0.1.0", path = "crates/qontain-firewall", optional = true }
 libc = "0.2"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
@@ -59,7 +61,7 @@ qontain-krun = { version = "0.1.0", path = "crates/qontain-krun", optional = tru
 [features]
 default = ["native"]
 native = ["dep:qontain-native"]
-docker = ["dep:qontain-docker"]
+docker = ["dep:qontain-docker", "dep:qontain-firewall"]
 krun = ["dep:qontain-krun", "native"]
 
 [dev-dependencies]

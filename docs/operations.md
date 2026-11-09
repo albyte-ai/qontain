@@ -81,7 +81,10 @@ brokers: [design/multi-node-budgets.md](design/multi-node-budgets.md).
   (`iptables -F`, `firewall-cmd --reload`) is logged at error and put back,
   and if it cannot be, the agent is killed rather than left unconfined. On Linux each docker-backend agent gets an internal network
   with no route out, and, when qontain runs as root, a firewall on its
-  bridge that admits only the broker port; without root it can reach
+  bridge that admits only the broker port, checked the same way by the
+  process holding the agent: its INPUT rules are put back in their order
+  (the catch-all reject below the accepts), and if they cannot be, its
+  container is killed; without root it can reach
   services listening on the host; on macOS they could also open direct
   outbound connections, so brokered docker agents are refused there unless
   `QONTAIN_ALLOW_DOCKER_EGRESS=1`, and then the broker governs only what is

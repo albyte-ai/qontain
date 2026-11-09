@@ -79,6 +79,8 @@ pub(crate) struct DockerParts {
     pub network: Option<String>,
     pub ports: Option<Box<dyn Send>>,
     pub listener: Option<Box<dyn Send>>,
+    /// Keeps `firewall` installed; stopped before it is removed.
+    pub firewall_guard: Option<Box<dyn Send>>,
     pub firewall: Option<Box<dyn Send>>,
 }
 
@@ -89,8 +91,13 @@ impl DockerParts {
         }
         drop(self.ports.take());
         drop(self.listener.take());
-        if let Some(firewall) = self.firewall.take() {
-            let _ = tokio::task::spawn_blocking(move || drop(firewall)).await;
+        let (firewall_guard, firewall) = (self.firewall_guard.take(), self.firewall.take());
+        if firewall_guard.is_some() || firewall.is_some() {
+            let _ = tokio::task::spawn_blocking(move || {
+                drop(firewall_guard);
+                drop(firewall);
+            })
+            .await;
         }
         if let Some(network) = self.network.take() {
             docker.remove_network(&network).await;
@@ -212,6 +219,8 @@ async fn start_guarded(
             Some(network)
         }
     };
+    #[cfg(target_os = "linux")]
+    let mut watch = None;
     let mut broker_host = "host.docker.internal".to_string();
     if egress == Egress::Lockdown
         && let (Some(network), Some(broker)) = (&network_mode, &config.broker)
@@ -239,6 +248,7 @@ async fn start_guarded(
                 host_firewall::HostFirewall::lock(&bridge, &gateway, port, &tag)
             })
             .await??;
+            watch = Some(firewall.watch());
             guard.parts.firewall = Some(Box::new(firewall));
         } else {
             eprintln!(
@@ -310,6 +320,11 @@ async fn start_guarded(
     guard.parts.container = Some(config.name.clone());
     let container = docker.create_and_start(&docker_config).await?;
     guard.parts.container = Some(container.id.clone());
+    #[cfg(target_os = "linux")]
+    if let Some(watch) = watch {
+        let fail_closed = stop_on_firewall_loss(docker, &container.id, &config.name);
+        guard.parts.firewall_guard = Some(Box::new(watch.start(fail_closed)?));
+    }
     let info = docker.inspect_container(&container.id).await?;
     if egress == Egress::Lockdown && !ports.is_empty() {
         let forwarder = PortForwarder::start(
@@ -328,6 +343,24 @@ async fn start_guarded(
     state.container_ip = Some(info.ip_address).filter(|ip| !ip.is_empty());
     tracing::info!(agent = %config.name, id = %container.id, "Agent started in Docker");
     Ok(state)
+}
+
+/// Kills the agent's container, for a host firewall that cannot be put
+/// back: an agent whose isolation cannot be kept is stopped, not left open.
+#[cfg(target_os = "linux")]
+fn stop_on_firewall_loss(
+    docker: &qontain_docker::DockerBackend,
+    container: &str,
+    name: &str,
+) -> impl FnOnce() + Send + 'static {
+    let runtime = tokio::runtime::Handle::current();
+    let (docker, container, name) = (docker.clone(), container.to_string(), name.to_string());
+    move || {
+        tracing::error!(name = %name, "Stopping the docker agent: its host firewall is gone");
+        if let Err(e) = runtime.block_on(docker.kill(&container)) {
+            tracing::error!(name = %name, error = %e, "Failed to stop the docker agent");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -374,6 +407,7 @@ mod tests {
             network: Some("qontain-w".into()),
             ports: Some(Box::new(Released(log.clone(), "ports"))),
             listener: Some(Box::new(Released(log.clone(), "listener"))),
+            firewall_guard: Some(Box::new(Released(log.clone(), "firewall guard"))),
             firewall: Some(Box::new(Released(log.clone(), "firewall"))),
         };
         guard
@@ -389,6 +423,7 @@ mod tests {
                 "container c1",
                 "ports",
                 "listener",
+                "firewall guard",
                 "firewall",
                 "network qontain-w"
             ]
@@ -411,7 +446,7 @@ mod tests {
         let log = Arc::new(Log::default());
         drop(armed_guard(&log));
         for _ in 0..100 {
-            if log.events().len() == 5 {
+            if log.events().len() == 6 {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -422,6 +457,7 @@ mod tests {
                 "container c1",
                 "ports",
                 "listener",
+                "firewall guard",
                 "firewall",
                 "network qontain-w"
             ]
