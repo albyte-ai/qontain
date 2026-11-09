@@ -339,6 +339,9 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
   `run` and `compose` get it as `QONTAIN_BROKER_TOKEN`, and the SDKs send it
   as `X-Qontain-Token`, leaving the agent's own `Authorization` header for
   its upstream API; a plain provider SDK must add that header itself.
+- **Allowlist entries.** `host` (with its subdomains), `=host` (exactly),
+  `*.host` (subdomains only), or `{host, methods, paths}` to limit a host
+  to some HTTP methods and path prefixes.
 - **Credentials.** `permissions.network.credentials` maps an allowlisted
   host to a header and a source (`from_env` or `from_file`). The broker
   drops whatever credentials the agent sends to that host and sets its own.
@@ -348,6 +351,8 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
   the broker cannot meter (batch APIs, file uploads) is refused with `403`
   unless listed in `permissions.network.unmetered`. Each budgeted agent may
   have at most 16 requests in flight (`budget.max_concurrent_requests`).
+  `budget.requests_per_minute` and `tokens_per_minute` rate-limit it, and
+  `budget.period: day|month` makes spend limits span runs.
 - **Forward proxy.** Brokered agents get `HTTPS_PROXY`, `HTTP_PROXY` and
   `NO_PROXY` pointing at the broker, so pip, npm, curl and the like reach
   allowlisted hosts (port 443, or a listed `host:port`) through a CONNECT

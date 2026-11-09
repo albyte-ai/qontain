@@ -254,9 +254,9 @@ async fn start_guarded(
         .broker
         .as_ref()
         .map(|b| format!("http://{broker_host}:{}", b.port));
-    let env = agent_env::agent_env(
+    let env = agent_env::agent_env_for(
         &config.env,
-        &spec.env,
+        spec,
         broker_url.as_deref().map(|url| agent_env::BrokerEnv {
             url,
             token: config.broker.as_ref().and_then(|b| b.token.as_deref()),

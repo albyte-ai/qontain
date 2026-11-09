@@ -56,10 +56,12 @@ pub async fn apply_config(config: &BrokerConfig, broker: &EgressBroker) -> anyho
             .iter()
             .map(Credential::from_resolved)
             .collect::<anyhow::Result<Vec<_>>>()?;
+        let (allowed_hosts, outbound_rules) = qontain::spec::outbound::split(&agent.outbound);
         policies.push(AgentPolicy {
             agent_name: agent.name.clone(),
             source_ips: agent.source_ips.clone(),
-            allowed_hosts: agent.outbound.clone(),
+            allowed_hosts,
+            outbound_rules,
             budget: agent.budget.clone(),
             tools_allowed: agent.tools.clone(),
             credentials,
@@ -101,10 +103,14 @@ pub async fn build_broker(
     metrics_auth: bool,
 ) -> anyhow::Result<(SocketAddr, qontain::network::broker::BoundBroker, String)> {
     config.validate()?;
+    qontain::network::broker::extra_roots()?;
     let broker = EgressBroker::new(UsageStore::new()?)
         .with_auth_token(token)
         .with_control_token(std::env::var("QONTAIN_CONTROL_TOKEN").ok())
-        .with_metrics_auth(metrics_auth);
+        .with_metrics_auth(metrics_auth)
+        .with_prices(qontain::network::provider::prices::Prices::load_default(
+            &config.prices,
+        )?);
 
     let run_id = format!("broker-{}", &uuid::Uuid::new_v4().to_string()[..8]);
     let log = std::sync::Arc::new(qontain::state::events::EventLog::create(&run_id)?);
@@ -213,6 +219,7 @@ mod tests {
             agents: vec![agent("a"), agent("b")],
             wires: vec![],
             max_total_cost_usd: None,
+            prices: Default::default(),
         };
         let broker = EgressBroker::new_insecure_for_tests(usage_store(&dir));
         let err = apply_config(&shared_ip, &broker).await.unwrap_err();
@@ -234,6 +241,7 @@ mod tests {
             agents: vec![],
             wires: vec![wire(), wire()],
             max_total_cost_usd: None,
+            prices: Default::default(),
         };
         let broker = EgressBroker::new_insecure_for_tests(usage_store(&dir));
         let err = apply_config(&duplicate_wire, &broker).await.unwrap_err();

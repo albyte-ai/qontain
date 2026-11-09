@@ -42,7 +42,7 @@ directory, so root never trusts that user's files.
 | Path | Contents | Written by |
 |------|----------|------------|
 | `~/.qontain/state.json` | Running agents (id, pid, ports, container IP) | runtime |
-| `~/.qontain/usage.json` | Per-agent token/cost/tool/byte totals for the current run (reset when a live `run` or `compose up` has claimed the agent's name; a start refused because the name is taken leaves it alone) | egress broker (atomic write + advisory `flock`) |
+| `~/.qontain/usage.json` | Per-agent token/cost/tool/byte totals for the current run (reset when a live `run` or `compose up` has claimed the agent's name; a start refused because the name is taken leaves it alone), and per-agent totals for the current UTC day and month for budgets with a `period` (not reset) | egress broker (atomic write + advisory `flock`) |
 | `~/.qontain/events/<run>.jsonl` | Flight recorder (append-only and hash-chained, newest 100 runs kept; see [Flight recorder](#flight-recorder)) | broker |
 | `~/.qontain/supervisors/*.json` | Detached-supervisor registry | `compose up --detach` |
 | `~/.qontain/run/<agent>/` | One directory per live agent: a vsock microVM's own root (an overlay or copy of the cached image, with the guest helper installed in it), its broker and published-port sockets, and the name claim held while it starts. Removed when the agent stops; leftovers of crashed runs are reconciled on the next start. Native agents' writable layers live under `/run/qontain/layers/<agent>` instead. | runtime |
@@ -155,6 +155,7 @@ platform you already have.
 | `QONTAIN_BROKER_BIND` | Extra address for the `run` and compose egress broker (default `127.0.0.1`). Anything but a loopback address is refused unless `QONTAIN_BROKER_TOKEN` is set, as is a value that is not an IP address. It always also listens where agents reach it: `.0.1` of `QONTAIN_SUBNET` (`10.200.0.1` by default) on the `qontain0` interface for native and microVM agents, and the `docker0` address for docker agents. A wildcard such as `0.0.0.0` exposes it on every interface and is only for setups that need that. `qontain broker` (sidecar) takes `--bind` instead and defaults to `127.0.0.1:9900`, which every container in the same ECS task or Kubernetes pod can reach. |
 | `QONTAIN_SUBNET` | The /16 native and microVM agents get their addresses from (default `10.200.0.0/16`): agent *n* gets `<a>.<b>.<n>.0/24`, and `<a>.<b>.0.1` on `qontain0` is the broker. Agents are never forwarded to anything in it. Must be a /16 that is not loopback, link-local or multicast; qontain refuses to start an agent when it overlaps a route on this host (other than the default route and qontain's own interfaces), naming the route. Set it to a range your network does not use, e.g. `172.31.0.0/16`, and use the same value for every qontain process on the host. |
 | `QONTAIN_MAX_REQUEST_BYTES` | Max inbound egress request body (default 32 MB). Raise for very large vision/context requests; bounds per-request memory. |
+| `QONTAIN_EXTRA_CA_FILE` | A PEM bundle of extra CA certificates the broker trusts for upstream TLS (a TLS-inspecting proxy, a private model gateway), on top of the bundled Mozilla roots and the operating system's roots (on Linux, the system bundle such as `/etc/ssl/certs/ca-certificates.crt`, or `SSL_CERT_FILE`/`SSL_CERT_DIR`). A file that cannot be read or holds no certificate fails `compose up`, `run` and `qontain broker` at start. Read once per process. |
 | `QONTAIN_LOG_FORMAT` | Set to `json` for structured JSON logs (log aggregation on EC2/ECS/k8s); default is human-readable. Levels via `RUST_LOG`. |
 | `QONTAIN_BROKER_TOKEN` | When set, the broker (`run`, `compose up` and `qontain broker`) requires the token on egress, channel and tool routes, sent as `X-Qontain-Token: <token>` (what the Python, TypeScript and Rust SDKs send) or `Authorization: Bearer <token>` (proxy requests: `Proxy-Authorization`, see "Forward proxy" below); `/healthz` and `/metrics` stay open. `run` and `compose` give it to their agents as `QONTAIN_BROKER_TOKEN`; a provider SDK pointed at the broker through `ANTHROPIC_BASE_URL`/`OPENAI_BASE_URL` does not send it, so add the header to its requests. A `qontain broker` sidecar's agents set the variable themselves. Unset/empty = auth off. |
 | `QONTAIN_CONTROL_TOKEN` | Operator credential for `POST /control/breaker` (trip or reset the circuit breaker). Never give it to agents. Unset: the breaker cannot be changed over HTTP. |
@@ -171,6 +172,45 @@ platform you already have.
 | `QONTAIN_MACOS_SANDBOX` | macOS: each VMM is confined with a sandbox profile; set to `0` to turn it off. |
 | `QONTAIN_HOME` | The state directory, used as is instead of `~/.qontain` (including under sudo). Absolute path. See "State is node-local" above. |
 | `QONTAIN_MOCK_RUNTIME=1` | Run without a real backend (used by tests). |
+
+## Outbound allowlist
+
+`permissions.network.outbound` (compose and broker config `outbound`) lists
+what an agent may reach through the broker. Each entry is one of:
+
+| Entry | Allows |
+|-------|--------|
+| `api.example.com` | The host and every subdomain (`x.api.example.com`) |
+| `=api.example.com` | That host only |
+| `*.example.com` | Subdomains only, not `example.com` itself |
+| `{host: =api.github.com, methods: [GET, HEAD], paths: [/repos/, /user]}` | Requests to the host (any of the three forms) with one of `methods` to a path under one of `paths` |
+
+```yaml
+outbound:
+  - api.anthropic.com
+  - =api.openai.com
+  - {host: =api.github.com, methods: [GET], paths: [/repos/]}
+```
+
+- A host may end in `:port`; the request's port must then be that port,
+  and an entry without one matches only requests without one.
+- `methods` and `paths` are each optional; omitting one allows every
+  method or path. `paths` are prefixes of whole segments: `/repos` allows
+  `/repos` and `/repos/o/r`, not `/repository`. A request to a host with a
+  path rule is refused if its path has an empty, `.` or `..` segment, a
+  backslash or a percent sign left after decoding (a second encoding the
+  upstream might resolve elsewhere).
+- A request matching no entry's host is refused with `403` (reason
+  `not_in_allowlist`); one whose host is listed but whose method or path no
+  entry allows, with `403` (reason `outside_outbound_rules`).
+- Entries are checked when the spec is parsed: an invalid host, an unknown
+  key, an empty `methods`/`paths` list or a path that is not plain segments
+  is an error.
+- A credential or an `unmetered` entry names a host covered by some entry,
+  whatever that entry's port, methods and paths.
+- A tunnel (`CONNECT`), which hides the method and path, is only allowed by
+  an entry without `methods` and `paths`, on the entry's port or 443 when
+  it names none (`qontain::network::broker::connect_allowed`).
 
 ## Credentials
 
@@ -289,6 +329,55 @@ same name replaces each one.
   Basic`; `Proxy-Authorization: Bearer <token>` and `X-Qontain-Token` work
   as well.
 
+### AWS (Bedrock): SigV4
+
+An AWS SDK signs its own request, and that signature covers the broker's
+host and the `/egress/...` path, so it can never verify upstream. A `sigv4`
+credential makes the broker sign instead:
+
+```yaml
+credentials:
+  bedrock-runtime.us-east-1.amazonaws.com:
+    sigv4:
+      service: bedrock          # the signing name, also for bedrock-runtime
+      region: us-east-1         # optional: taken from the host
+      from_env:                 # optional: these are the defaults
+        access_key_id: AWS_ACCESS_KEY_ID
+        secret_access_key: AWS_SECRET_ACCESS_KEY
+        session_token: AWS_SESSION_TOKEN   # used if set; required if named
+```
+
+- The broker drops the agent's `Authorization`, every `X-Amz-*` header and
+  `X-Amz-*` query parameter (`X-Amzn-*` headers such as
+  `X-Amzn-Bedrock-Trace` pass), and signs the request as it sends it:
+  method, path, query, `host`, `x-amz-date`, `x-amz-security-token` with
+  temporary keys, and the SHA-256 of the body. The body is already
+  buffered (within `QONTAIN_MAX_REQUEST_BYTES`), so it is hashed rather
+  than sent as `UNSIGNED-PAYLOAD`; responses still stream.
+- Keys are read from qontain's environment at start, like `from_env`, and
+  are not re-read: temporary keys need a restart before they expire.
+  Profiles, SSO and instance or container roles are not read. The keys
+  never appear in specs, logs or events, and the flight recorder redacts
+  the key id, secret and session token from recorded response bodies.
+- The signing is checked against the AWS SigV4 test suite's `get-vanilla`
+  vector and against botocore's signer for Bedrock-shaped requests. It has
+  not been run against the live Bedrock service.
+
+### Provider base URLs
+
+A brokered agent gets these variables, under any it is given with `-e`,
+compose `env:` or the spec's `env`:
+
+| Variable | When | Read by |
+|----------|------|---------|
+| `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` | Always | Anthropic and OpenAI SDKs |
+| `GOOGLE_GEMINI_BASE_URL` | Always (`GEMINI_API_KEY` placeholder with a credential for `generativelanguage.googleapis.com`) | Python `google-genai` (checked in 3.0.0); other Gemini SDKs not checked |
+| `AZURE_OPENAI_ENDPOINT` | `outbound` names exactly one Azure OpenAI resource host (`AZURE_OPENAI_API_KEY` placeholder with a credential for it) | OpenAI SDK `AzureOpenAI` (checked in Python `openai` 3.46; it appends `/openai/...`). `OPENAI_API_VERSION` is still yours to set |
+| `AWS_ENDPOINT_URL_BEDROCK_RUNTIME`, `AWS_ENDPOINT_URL_BEDROCK` | A `sigv4` credential for a `bedrock-runtime.*` / `bedrock.*` host, with `AWS_REGION`, `AWS_DEFAULT_REGION` and placeholder `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` (SDKs refuse to sign without keys; the broker replaces the signature) | AWS SDKs with service-specific endpoints (checked with boto3/botocore 1.35, which keeps the `/egress/...` path prefix); other SDKs not checked |
+
+Vertex AI has no standard base-URL variable for its regional hosts, so
+none is set.
+
 ## Budgets: what is metered
 
 A token or cost budget (`max_tokens`, `max_cost_usd`) is only as good as
@@ -334,10 +423,47 @@ fail-closed:
   egress requests in flight (default 16); more are refused with `429`
   (reason `concurrency_limit`). Requests are admitted on their estimates, so
   this bounds how far a burst can overshoot when actual usage exceeds them.
+- `budget.requests_per_minute` and `budget.tokens_per_minute` rate-limit a
+  budgeted agent's egress with token buckets that hold one minute's worth
+  and refill continuously. Every request takes one from the request bucket;
+  a request the budget counts takes its admission estimate (prompt size
+  plus output limit) from the token bucket, and what its metered usage
+  came in under the estimate is given back. A request larger than the whole
+  token bucket is admitted only when the bucket is full, and leaves it in
+  debt. A refused request gets `429` with a `Retry-After` header (whole
+  seconds) and is recorded as `egress_denied` with reason `rate_limited`,
+  whatever `on_exceed` says. The buckets are per broker process and start
+  full.
+- `budget.period: day` or `month` makes `max_tokens` and `max_cost_usd`
+  apply per UTC calendar day or month, across runs: that usage is kept in
+  `usage.json` under `periods` (only the current day's and month's), and a
+  new `compose up` does not reset it, while per-run usage still starts from
+  zero. `max_tool_calls` and `max_duration_secs` stay per run. A response is
+  counted in the period it finished in.
 - A request's reservation is refreshed while its response is still being
   relayed, so a long stream keeps counting against the budget until it is
   metered; only a reservation nobody refreshes (its request died) expires
   after the TTL.
+- **Prices** are compiled in. To override them (a new model, a negotiated
+  rate), write `~/.qontain/prices.yaml` (in the state directory, so
+  `QONTAIN_HOME` applies), or a top-level `prices:` in a compose file or
+  broker config, which wins over the file:
+
+  ```yaml
+  claude-sonnet-4-5: {input_per_mtok: 2.4, output_per_mtok: 12}
+  "my-finetune-*": {input_per_mtok: 1, output_per_mtok: 4, cache_read_per_mtok: 0.1, cache_write_per_mtok: 1.25}
+  ```
+
+  Keys are model ids, matched after the same normalization as the compiled
+  table (platform and region prefixes, versions and snapshot dates
+  dropped), or prefixes ending in `*`, the longest matching first. Rates
+  are dollars per million tokens, finite and not negative; unknown keys are
+  errors and a file that cannot be parsed fails the start. Cache reads
+  default to a tenth of the input rate, five-minute cache writes to 1.25
+  times it, and one-hour writes cost 1.6 times the cache-write rate. An
+  override wins over the compiled-in price; a model in neither is charged
+  the highest rate of both. Each metered egress event records
+  `price_source`: `builtin`, `override` or `fallback`.
 - Hosts that are not known providers keep the generic treatment: a
   response that reports usage is charged, a request body naming a `model`
   is charged its estimate when the response reports none, and anything else

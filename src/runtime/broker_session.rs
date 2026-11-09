@@ -40,6 +40,7 @@ impl BrokerSession {
                     .with_context(|| format!("agent {name}"))?;
             }
         }
+        crate::network::broker::extra_roots()?;
         let replaying = replay.is_some();
         let token = broker_token();
         // Loopback, plus the addresses agents' traffic arrives at: the
@@ -50,7 +51,10 @@ impl BrokerSession {
         let mut broker = EgressBroker::new(UsageStore::new()?)
             .with_auth_token(token.clone())
             .with_control_token(std::env::var("QONTAIN_CONTROL_TOKEN").ok())
-            .with_metrics_auth(std::env::var("QONTAIN_METRICS_AUTH").is_ok_and(|v| v == "1"));
+            .with_metrics_auth(std::env::var("QONTAIN_METRICS_AUTH").is_ok_and(|v| v == "1"))
+            .with_prices(crate::network::provider::prices::Prices::load_default(
+                &compose.prices,
+            )?);
         if let Some(cache) = replay {
             broker = broker.with_replay(cache);
             println!("  REPLAY MODE: serving recorded responses, no live egress");
@@ -126,6 +130,7 @@ impl BrokerSession {
             networks: Default::default(),
             wires: Vec::new(),
             max_total_cost_usd: None,
+            prices: Default::default(),
         };
         Self::start(&compose, None).await
     }
@@ -207,10 +212,12 @@ pub fn agent_policy(name: &str, spec: &AgentSpec, run_env: &[String]) -> Result<
         .iter()
         .map(Credential::from_resolved)
         .collect::<Result<Vec<_>>>()?;
+    let (allowed_hosts, outbound_rules) = crate::spec::outbound::split(&network.outbound);
     Ok(AgentPolicy {
         agent_name: name.to_string(),
         source_ips: vec![],
-        allowed_hosts: network.outbound.clone(),
+        allowed_hosts,
+        outbound_rules,
         budget: spec.budget.clone(),
         tools_allowed: spec.broker_tools(),
         credentials,

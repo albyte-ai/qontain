@@ -111,9 +111,9 @@ pub(crate) async fn start(
     );
     let env = agent_env::with_image_env(
         image_env,
-        agent_env::agent_env(
+        agent_env::agent_env_for(
             &config.env,
-            &spec.env,
+            spec,
             config.broker.as_ref().map(|b| agent_env::BrokerEnv {
                 url: microvm::BROKER_GUEST_URL,
                 token: b.token.as_deref(),

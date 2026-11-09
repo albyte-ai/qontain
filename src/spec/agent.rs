@@ -332,7 +332,7 @@ pub struct NetworkPermissions {
     /// Hosts the agent may reach through the broker, which meters, budgets
     /// and records every request.
     #[serde(default)]
-    pub outbound: Vec<String>,
+    pub outbound: Vec<crate::spec::outbound::OutboundEntry>,
     /// IPv4 addresses or CIDRs (no hostnames, no IPv6) opened in the native
     /// sandbox firewall for direct connections, bypassing the broker: for
     /// non-HTTP needs. Not metered. Never taken from an image.
@@ -429,7 +429,7 @@ pub fn looks_like_secret(key: &str) -> bool {
 
 /// See [`AgentSpec::requested_grants`].
 pub fn requested_grants(
-    outbound: &[String],
+    outbound: &[super::outbound::OutboundEntry],
     tools: &[String],
     budget: Option<&super::Budget>,
 ) -> Option<String> {
@@ -437,9 +437,16 @@ pub fn requested_grants(
         return None;
     }
     let list = |items: &[String]| format!("[{}]", items.join(", "));
+    let hosts: Vec<String> = outbound
+        .iter()
+        .map(|entry| match entry {
+            super::outbound::OutboundEntry::Host(host) => host.clone(),
+            super::outbound::OutboundEntry::Rule(rule) => format!("{} (restricted)", rule.host),
+        })
+        .collect();
     Some(format!(
         "outbound hosts {}, tools {}, budget {}",
-        list(outbound),
+        list(&hosts),
         list(tools),
         budget.map_or("none".to_string(), |b| format!("{{{}}}", b.summary()))
     ))

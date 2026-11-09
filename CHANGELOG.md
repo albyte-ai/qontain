@@ -147,6 +147,27 @@ first commit.
   held credentials redacted), tool arguments and results, and wire
   messages. `record: metadata` (Qontainfile, compose service, broker
   config agent) keeps the hashes without bodies; `full` is the default.
+- Finer outbound entries: `=host` allows that host only, `*.host` its
+  subdomains only, and `{host, methods, paths}` restricts a host to HTTP
+  methods and whole-segment path prefixes. A plain `host` still allows the
+  host and every subdomain.
+- Rate limits: `budget.requests_per_minute` and `budget.tokens_per_minute`
+  (on the admission estimate) refuse with `429`, a `Retry-After` header and
+  reason `rate_limited`.
+- `budget.period: day|month`: `max_tokens` and `max_cost_usd` apply per UTC
+  calendar day or month, across runs; that usage is kept in `usage.json`
+  and not reset when a new run starts.
+- `sigv4` broker-held credentials for AWS (Bedrock): the broker drops the
+  agent's signature and `X-Amz-*` headers and signs the request it sends.
+  Brokered agents get `AWS_ENDPOINT_URL_BEDROCK_RUNTIME` (with the region
+  and placeholder keys) for such a host, `GOOGLE_GEMINI_BASE_URL`, and
+  `AZURE_OPENAI_ENDPOINT` when one Azure resource is allowlisted.
+- The broker's upstream TLS also trusts the operating system's root
+  certificates, and the PEM bundle `QONTAIN_EXTRA_CA_FILE` names.
+- Price overrides in `~/.qontain/prices.yaml` and a compose file's or
+  broker config's `prices:` (model id or `prefix*` to per-million rates);
+  metered egress events record `price_source` (`builtin`, `override`,
+  `fallback`).
 
 ### Changed
 
@@ -197,6 +218,10 @@ first commit.
 - **Breaking:** `run --network`, `logs --ports-only` and `logs -f/-n` are
   gone (use `--follow`/`--tail`); `kill-all` needs `-y` when stdin is not
   a terminal.
+- An `outbound` entry that is not a valid host (`https://api.example.com`,
+  `bad host`) is refused when the spec is parsed; it used to match nothing.
+  A plain `host` entry keeps matching the host and all its subdomains:
+  write `=host` where subdomains should stay closed.
 - Warnings are shown by default and all logs go to stderr, so `--json`
   output stays parseable.
 - Supervisor state files are named by a stable hash of the compose path.

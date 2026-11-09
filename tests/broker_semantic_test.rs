@@ -215,6 +215,7 @@ async fn tool_call_denied_once_max_tool_calls_reached() {
         max_tool_calls: Some(2),
         max_concurrent_requests: None,
         on_exceed: BudgetAction::Stop,
+        ..Default::default()
     };
     broker
         .try_register(loopback_policy(
@@ -566,6 +567,7 @@ fn tool_budget(max: u64) -> Budget {
         max_tool_calls: Some(max),
         max_concurrent_requests: None,
         on_exceed: BudgetAction::Stop,
+        ..Default::default()
     }
 }
 

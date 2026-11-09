@@ -5,6 +5,7 @@
 use super::MAX_RECORDED_BODY;
 use super::admission::Estimate;
 use crate::network::metering::{self, MeteredUsage};
+use crate::network::provider::prices::{PriceSource, Prices};
 use std::collections::VecDeque;
 
 /// Bytes of the response tail retained for usage extraction.
@@ -42,6 +43,8 @@ impl Metering {
 pub(super) struct Charge {
     pub usage: MeteredUsage,
     pub metering: Metering,
+    /// Where the price charged came from; none when nothing was charged.
+    pub price_source: Option<PriceSource>,
 }
 
 impl Tap {
@@ -81,7 +84,7 @@ impl Tap {
     /// What to charge for the response. `billable` says whether the
     /// provider bills for it if it reports no usage: a generation request
     /// that succeeded or was cut off mid-stream.
-    pub fn charge(&mut self, estimate: &Estimate, billable: bool) -> Charge {
+    pub fn charge(&mut self, estimate: &Estimate, billable: bool, prices: &Prices) -> Charge {
         let complete = !self.truncated();
         let tail = self.tail.make_contiguous();
         let metered = metering::extract_usage_from_parts_with_model(
@@ -92,10 +95,15 @@ impl Tap {
             estimate.model.as_deref(),
         );
         match metered {
-            Some(usage) => Charge {
-                usage,
-                metering: Metering::Metered,
-            },
+            Some(mut usage) => {
+                let (cost, source) = prices.cost(&usage.counts, usage.model.as_deref());
+                usage.cost_usd = cost;
+                Charge {
+                    usage,
+                    metering: Metering::Metered,
+                    price_source: Some(source),
+                }
+            }
             None if estimate.generation && billable => Charge {
                 usage: MeteredUsage {
                     prompt_tokens: estimate.input_tokens,
@@ -104,10 +112,12 @@ impl Tap {
                     ..MeteredUsage::default()
                 },
                 metering: Metering::Failed,
+                price_source: Some(estimate.price_source),
             },
             None => Charge {
                 usage: MeteredUsage::default(),
                 metering: Metering::NotLlm,
+                price_source: None,
             },
         }
     }
@@ -124,6 +134,7 @@ mod tests {
             cost: 0.5,
             generation,
             model: None,
+            price_source: PriceSource::Fallback,
         }
     }
 
@@ -144,17 +155,19 @@ mod tests {
     fn unmetered_generations_are_charged_their_estimate() {
         let mut tap = Tap::new(false);
         tap.push(b"{\"no\":\"usage\"}");
-        let charge = tap.charge(&estimate(true), true);
+        let charge = tap.charge(&estimate(true), true, Prices::builtin());
         assert_eq!(charge.metering, Metering::Failed);
         assert_eq!(charge.usage.total_tokens(), 100);
         assert_eq!(charge.usage.cost_usd, 0.5);
 
         assert_eq!(
-            tap.charge(&estimate(false), true).metering,
+            tap.charge(&estimate(false), true, Prices::builtin())
+                .metering,
             Metering::NotLlm
         );
         assert_eq!(
-            tap.charge(&estimate(true), false).metering,
+            tap.charge(&estimate(true), false, Prices::builtin())
+                .metering,
             Metering::NotLlm
         );
     }

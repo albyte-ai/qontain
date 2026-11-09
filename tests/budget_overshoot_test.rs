@@ -51,6 +51,7 @@ async fn broker_with_budget(
                 max_tool_calls: None,
                 max_concurrent_requests: None,
                 on_exceed: BudgetAction::Stop,
+                ..Default::default()
             }),
             tools_allowed: vec![],
             ..Default::default()

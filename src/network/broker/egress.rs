@@ -6,7 +6,7 @@ use super::inflight::{Refresher, Slot};
 use super::meter_tap::{Metering, Tap};
 use super::replay;
 use super::{
-    BrokerState, UNKNOWN_AGENT, auth, deny, egress_host, headers as relay_headers, merge,
+    BrokerState, UNKNOWN_AGENT, Verdict, auth, deny, egress_host, headers as relay_headers, merge,
     next_req_id, record_body,
 };
 use crate::network::metrics::Surface;
@@ -109,14 +109,26 @@ pub(super) async fn handle_egress(
             "invalid egress host",
         );
     };
-    if !policy.allows(&host) {
-        return refuse(
-            agent,
-            Outcome::DeniedNotInAllowlist,
-            "not_in_allowlist",
-            StatusCode::FORBIDDEN,
-            "destination host not in this agent's outbound allowlist",
-        );
+    match policy.check(&host, method.as_str(), &path) {
+        Verdict::Allowed => {}
+        Verdict::HostNotAllowed => {
+            return refuse(
+                agent,
+                Outcome::DeniedNotInAllowlist,
+                "not_in_allowlist",
+                StatusCode::FORBIDDEN,
+                "destination host not in this agent's outbound allowlist",
+            );
+        }
+        Verdict::RequestNotAllowed => {
+            return refuse(
+                agent,
+                Outcome::DeniedNotInAllowlist,
+                "outside_outbound_rules",
+                StatusCode::FORBIDDEN,
+                "method or path not allowed by this agent's outbound rules for this host",
+            );
+        }
     }
 
     let budget = policy.policy.budget.as_ref();
@@ -160,7 +172,7 @@ pub(super) async fn handle_egress(
         None => None,
     };
 
-    let estimate = admission::estimate(&body, &endpoint);
+    let estimate = admission::estimate(&body, &endpoint, &state.prices);
     // Known-free endpoints (model listings, token counting) reserve nothing.
     let admit_budget = match endpoint {
         Endpoint::Safe { .. } => None,
@@ -177,7 +189,10 @@ pub(super) async fn handle_egress(
             over_budget,
         }) => (reservation, over_budget),
         Ok(Admission::Denied) => {
-            let used = state.usage.current(agent);
+            let used = match budget.and_then(|b| b.period) {
+                Some(period) => state.usage.current_period(agent, period),
+                None => state.usage.current(agent),
+            };
             tracing::warn!(%req_id, %agent, tokens = used.total_tokens(), cost = used.cost_usd, "Egress denied: budget exhausted");
             state.metrics.denied(Surface::Egress);
             state.log(
@@ -201,6 +216,33 @@ pub(super) async fn handle_egress(
             return deny(StatusCode::INTERNAL_SERVER_ERROR, "usage store unavailable");
         }
     };
+    // Rate limits take the same estimate, for requests the budget counts.
+    let rate_tokens = if admit_budget.is_some() && estimate.generation {
+        estimate.tokens()
+    } else {
+        0
+    };
+    if let Some(b) = budget
+        && let Err(limited) = state.rates.admit(agent, b, rate_tokens)
+    {
+        if let Some(id) = reservation {
+            state.usage.release_egress(agent, id);
+        }
+        let mut response = refuse(
+            agent,
+            Outcome::DeniedBudget,
+            "rate_limited",
+            StatusCode::TOO_MANY_REQUESTS,
+            &format!(
+                "rate limited: this agent's budget.{} is used up; retry in {}s",
+                limited.what, limited.retry_after_secs
+            ),
+        );
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, limited.retry_after_secs.into());
+        return response;
+    }
     if over_budget {
         tracing::warn!(%req_id, %agent, %host, "Budget exceeded (on_exceed=warn): allowing request");
     }
@@ -257,14 +299,18 @@ pub(super) async fn handle_egress(
     url.set_path(&path);
     url.set_query(relay_headers::upstream_query(uri.query(), credential).as_deref());
     let bytes_out = body.len() as u64;
+    let mut upstream_headers = relay_headers::upstream_request(
+        &headers,
+        authenticated.authorization_is_broker_token,
+        credential,
+    );
+    if let Some(credential) = credential {
+        credential.sign(method.as_str(), &url, &mut upstream_headers, &body);
+    }
     let request = state
         .client
         .request(method.clone(), url.clone())
-        .headers(relay_headers::upstream_request(
-            &headers,
-            authenticated.authorization_is_broker_token,
-            credential,
-        ))
+        .headers(upstream_headers)
         .body(body);
 
     let response = match request.send().await {
@@ -275,6 +321,7 @@ pub(super) async fn handle_egress(
             tracing::error!(%req_id, %agent, url = %target, error = %e.without_url(), "Upstream request failed");
             state.metrics.upstream_error(Surface::Egress);
             release(reservation);
+            state.rates.refund_tokens(agent, rate_tokens);
             return deny(StatusCode::BAD_GATEWAY, "upstream request failed");
         }
     };
@@ -305,6 +352,8 @@ pub(super) async fn handle_egress(
         credential: credential.cloned(),
         record: policy.policy.record,
         request_record,
+        period: budget.and_then(|b| b.period),
+        rate_tokens,
         _slot: slot,
         _refresher: refresher,
     };
@@ -339,6 +388,10 @@ struct Meter {
     record: RecordMode,
     /// The request's query and body fields of its event.
     request_record: serde_json::Value,
+    /// The calendar period the budget's spend limits apply to, if any.
+    period: Option<crate::spec::BudgetPeriod>,
+    /// Tokens taken from the agent's per-minute bucket on the estimate.
+    rate_tokens: u64,
     /// The agent's concurrency slot, held until the response is metered.
     _slot: Option<Slot>,
     /// Keeps the reservation alive while the response is relayed.
@@ -380,7 +433,11 @@ impl Meter {
 
         // Charge before the agent sees the end of the body, so usage read
         // right after a response already includes it.
-        let charge = tap.charge(&self.estimate, self.status.is_success() || stream_failed);
+        let charge = tap.charge(
+            &self.estimate,
+            self.status.is_success() || stream_failed,
+            &self.state.prices,
+        );
         let usage = &charge.usage;
         let state = &self.state;
         if let Err(e) = state.usage.record(
@@ -393,6 +450,19 @@ impl Meter {
         ) {
             tracing::error!(req_id = %self.req_id, agent = %self.agent, error = %e, "Failed to record usage");
         }
+        if let Some(period) = self.period {
+            state.usage.record_period(
+                &self.agent,
+                period,
+                usage.prompt_tokens,
+                usage.completion_tokens,
+                usage.cost_usd,
+            );
+        }
+        state.rates.refund_tokens(
+            &self.agent,
+            self.rate_tokens.saturating_sub(usage.total_tokens()),
+        );
         state
             .metrics
             .add_usage(usage.prompt_tokens, usage.completion_tokens, usage.cost_usd);
@@ -425,6 +495,7 @@ impl Meter {
                 "cache_read_tokens": usage.cache_read_tokens,
                 "cost_usd": usage.cost_usd,
                 "metering": charge.metering.as_str(),
+                "price_source": charge.price_source.map(|s| s.as_str()),
                 "provider": self.provider,
                 "credential_injected": self.credential.is_some(),
                 "bytes_out": self.bytes_out,
