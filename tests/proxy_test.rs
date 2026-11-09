@@ -482,3 +482,36 @@ async fn plain_http_proxy_requests_are_handled_as_egress() {
     assert_eq!(denied.kind, EventKind::EgressDenied);
     assert_eq!(denied.detail["reason"], "not_in_allowlist");
 }
+
+#[tokio::test]
+async fn proxy_form_requests_to_the_broker_itself_are_served_by_the_broker() {
+    // busybox wget honours HTTP_PROXY but not NO_PROXY, so it asks the
+    // broker for the broker's own address in proxy form.
+    let b = start(Setup::default()).await;
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::http(format!("http://{}", b.addr)).unwrap())
+        .build()
+        .unwrap();
+    for host in [b.addr.to_string(), format!("localhost:{}", b.addr.port())] {
+        let r = client
+            .get(format!("http://{host}/healthz"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "{host}");
+        let r = client
+            .get(format!("http://{host}/egress/example.com/x"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            403,
+            "{host}: an unlisted host, as without the proxy"
+        );
+        assert!(
+            r.text().await.unwrap().contains("allowlist"),
+            "{host}: refused by the allowlist, not as a private address"
+        );
+    }
+}
