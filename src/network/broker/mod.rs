@@ -15,7 +15,7 @@ mod auth;
 mod channels;
 mod control;
 mod credentials;
-mod destination;
+pub mod destination;
 mod egress;
 mod headers;
 mod host;

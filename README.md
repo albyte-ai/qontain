@@ -65,6 +65,7 @@ typed wire.
 ```bash
 git clone https://github.com/albyte-ai/qontain && cd qontain
 ./install.sh
+qontain doctor                                                 # what this host can run, and what to fix
 sudo examples/governance-demo/run.sh "$(command -v qontain)"   # no sudo on macOS
 ```
 
