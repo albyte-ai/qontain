@@ -98,7 +98,7 @@ on Linux, or the docker backend on macOS.
   of their own. Without `/dev/kvm`, `isolation: microvm` agents are refused
   (see the FAQ).
 - **macOS** (Apple Silicon, macOS 14+): installs libkrun from the
-  [`slp/krun`](https://github.com/slp/homebrew-krun) Homebrew tap and signs
+  [`libkrun/krun`](https://github.com/libkrun/homebrew-krun) Homebrew tap and signs
   qontain with the hypervisor entitlement. No root is needed. See
   [docs/macos.md](docs/macos.md).
 

@@ -5,7 +5,7 @@
 #   scripts/macos-e2e.sh               install deps, build, sign, run checks
 #   scripts/macos-e2e.sh --skip-setup  run checks against an existing build
 #
-# Setup installs libkrun and libkrunfw from the slp/krun Homebrew tap and the
+# Setup installs libkrun and libkrunfw from the libkrun/krun Homebrew tap and the
 # aarch64-unknown-linux-musl Rust target. On Linux the same checks run against
 # vsock-only VMs, given QONTAIN and QONTAIN_GUEST, which is how this script is
 # tested without a Mac; there the VMM runs in the native sandbox, so the
@@ -23,9 +23,11 @@ if [ "$os" = Darwin ]; then
   if [ "$setup" = 1 ]; then
     command -v brew > /dev/null || { echo "needs Homebrew: https://brew.sh" >&2; exit 2; }
     command -v rustup > /dev/null || { echo "needs rustup: https://rustup.rs" >&2; exit 2; }
-    echo "--- installing libkrun and libkrunfw (brew tap slp/krun)"
-    brew tap slp/krun
-    brew install libkrun
+    tap=libkrun/krun
+    brew tap | grep -qx slp/krun && tap=slp/krun
+    echo "--- installing libkrun and libkrunfw (brew tap $tap)"
+    brew tap "$tap"
+    brew install "$tap/libkrun"
     rustup target add aarch64-unknown-linux-musl
     echo "--- building"
     cargo build --release --features krun

@@ -200,6 +200,11 @@ first commit.
 
 ### Changed
 
+- macOS installs use the `libkrun/krun` Homebrew tap, which `slp/krun`
+  now redirects to (an existing `slp/krun` tap is kept), with fully
+  qualified formula names, and expect libkrun 1.19.8, the version the tap
+  ships and the macOS suite passes with. Linux still builds libkrun
+  1.19.7 from source.
 - **Breaking:** an image no longer grants itself broker access. `qontain
   run IMAGE` whose spec asks for outbound hosts or tools prints them, with
   its budget, and refuses unless `--accept-image-policy` is given; a
