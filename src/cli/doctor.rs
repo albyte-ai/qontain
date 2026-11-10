@@ -98,7 +98,7 @@ fn build_features() -> Check {
     if features.is_empty() {
         fail(
             "this build has no backend that can run agents",
-            "build with ./install.sh (microVMs), or `cargo install --features docker`",
+            "install with install.sh --microvm (see INSTALL.md), or build from source with --features docker",
         )
     } else {
         ok(format!("build: {}", features.join(", ")))
@@ -156,7 +156,7 @@ fn platform_checks() -> Vec<Check> {
     #[cfg(not(krun_any))]
     checks.push(warn(
         "microVMs: not in this build",
-        "isolation: microvm agents are refused; build with ./install.sh for microVM support",
+        "isolation: microvm agents are refused; reinstall with install.sh --microvm (see INSTALL.md)",
     ));
     checks
 }
@@ -174,7 +174,7 @@ fn kvm() -> Check {
     if !cfg!(krun_any) {
         return warn(
             "microVMs: not in this build",
-            "isolation: microvm agents are refused; build with ./install.sh for microVM support",
+            "isolation: microvm agents are refused; reinstall with install.sh --microvm (see INSTALL.md)",
         );
     }
     match std::fs::OpenOptions::new()
@@ -299,7 +299,7 @@ fn guest_helper() -> Check {
     match qontain::runtime::microvm::guest_helper() {
         Ok(path) => ok(format!("guest helper {}", path.display())),
         Err(e) => {
-            let fix = "install it next to qontain (./install.sh does), or set QONTAIN_GUEST";
+            let fix = "install it next to qontain (install.sh does), or set QONTAIN_GUEST";
             if qontain::runtime::microvm::uses_vsock_network() {
                 fail(format!("guest helper: {e}"), fix)
             } else {
