@@ -103,41 +103,50 @@ pub(super) enum Admission {
     Denied,
     /// Refuse it: the shared budget cannot be reached.
     StoreUnavailable,
+    /// Refuse it and trip the circuit breaker: the aggregate cost ceiling
+    /// would be exceeded.
+    CeilingReached,
 }
 
+/// Admit a request against the agent's `budget` and, when `billed` (not a
+/// known-free endpoint), the aggregate cost ceiling the store may have.
 pub(super) async fn admit(
     budgets: &dyn BudgetStore,
     agent: &str,
     budget: Option<&Budget>,
     estimate: &Estimate,
+    billed: bool,
 ) -> anyhow::Result<Admission> {
-    let Some(budget) = budget else {
+    let budget = budget.filter(|_| billed);
+    if budget.is_none() && !(billed && budgets.has_ceiling()) {
         return Ok(Admission::Admitted {
             reservation: None,
             over_budget: false,
         });
-    };
+    }
     let reserved = reserve_waiting(budgets, agent, || {
         budgets.try_reserve_egress(agent, budget, estimate.tokens(), estimate.cost)
     })
     .await?;
-    Ok(match (reserved, &budget.on_exceed) {
-        (Reserve::Admitted(id), _) => Admission::Admitted {
+    let warn = budget.is_some_and(|b| b.on_exceed == BudgetAction::Warn);
+    Ok(match reserved {
+        Reserve::Admitted(id) => Admission::Admitted {
             reservation: Some(id),
             over_budget: false,
         },
-        (_, BudgetAction::Warn) => Admission::Admitted {
-            reservation: Some(budgets.force_reserve_egress(
-                agent,
-                estimate.tokens(),
-                estimate.cost,
-            )),
-            over_budget: true,
-        },
-        (Reserve::Exhausted, BudgetAction::Stop | BudgetAction::Pause) => Admission::Denied,
-        (Reserve::Unavailable, BudgetAction::Stop | BudgetAction::Pause) => {
-            Admission::StoreUnavailable
+        Reserve::CeilingReached => Admission::CeilingReached,
+        Reserve::Exhausted | Reserve::Unavailable if warn => {
+            match budgets.force_reserve_egress(agent, estimate.tokens(), estimate.cost)? {
+                Reserve::Admitted(id) => Admission::Admitted {
+                    reservation: Some(id),
+                    over_budget: true,
+                },
+                Reserve::CeilingReached => Admission::CeilingReached,
+                Reserve::Exhausted | Reserve::Unavailable => Admission::StoreUnavailable,
+            }
         }
+        Reserve::Exhausted => Admission::Denied,
+        Reserve::Unavailable => Admission::StoreUnavailable,
     })
 }
 

@@ -55,6 +55,9 @@ impl BrokerSession {
             .with_prices(crate::network::provider::prices::Prices::load_default(
                 &compose.prices,
             )?);
+        if let Some(ceiling) = compose.max_total_cost_usd {
+            broker = broker.with_cost_ceiling(compose.agents.keys().cloned(), ceiling);
+        }
         if let Some(cache) = replay {
             broker = broker.with_replay(cache);
             println!("  REPLAY MODE: serving recorded responses, no live egress");
@@ -317,7 +320,9 @@ pub fn check_bind(ip: std::net::IpAddr, auth_on: bool) -> Result<()> {
     )
 }
 
-/// How often the aggregate spend is summed.
+/// How often the aggregate spend is summed. Admission enforces the ceiling
+/// on estimates; this catches metered usage beyond them, and spend other
+/// processes recorded.
 pub const BREAKER_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Sum metered cost across `agents` and trip `breaker` if it is at or over

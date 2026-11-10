@@ -53,11 +53,30 @@ By default there is **no shared/replicated store and no cross-node
 coordination.** Two qontain processes on different hosts do not see each
 other's agents, usage, or budgets. Budgets, metering, and the aggregate
 circuit breaker are enforced **per broker process**, so run one broker per
-trust/accounting boundary and scope budgets to it. A compose file's
-top-level `max_total_cost_usd` (like the broker config's) trips that run's
-breaker, halting all egress, once its agents' recorded costs add up to it.
-Standalone brokers that serve the same agents can share their budgets and
-breaker through Redis instead: see [Shared budgets](#shared-budgets-several-brokers).
+trust/accounting boundary and scope budgets to it. Standalone brokers that
+serve the same agents can share their budgets and breaker through Redis
+instead: see [Shared budgets](#shared-budgets-several-brokers).
+
+**Aggregate cost ceiling.** A compose file's top-level `max_total_cost_usd`
+(like the broker config's) is enforced at admission, as a budget is: an
+egress request is sent only if the run's recorded cost across all its
+agents, the estimates of every request still in flight, and its own
+estimate stay within the ceiling. The request that would pass it trips the
+breaker (logged once), is refused with `503` ("broker circuit breaker
+tripped") and recorded as `egress_denied` with reason `cost_ceiling`; from
+then on all egress, channels and tools get `503` until an operator resets
+the breaker with `POST /control/breaker` (`QONTAIN_CONTROL_TOKEN`). The
+ceiling covers agents with and without a budget, so under it every agent
+has at most `budget.max_concurrent_requests` (default 16) egress requests
+in flight, and `on_exceed: warn` lets a request past its agent's budget
+but not past the ceiling. Known-free endpoints and tool calls cost nothing
+and are only refused once the breaker is tripped. **Bound:** recorded cost
+exceeds the ceiling only by what in-flight requests are metered beyond
+their estimates: at most, summed over the agents, `max_concurrent_requests`
+× the largest overrun of one request. Every 2 s the broker also sums the
+agents' recorded cost and trips at the ceiling, which catches that overrun
+and usage other processes recorded for the same agents; a reset while
+spend is over the ceiling trips again.
 
 **Failure semantics (by design):**
 - **Broker/supervisor crash** drops in-flight egress *reservations* (those
@@ -433,10 +452,11 @@ fail-closed:
   `[api.anthropic.com/v1/messages/batches]`. The prefix matches whole path
   segments. **Its spend is not counted against the budget**: the budget no
   longer bounds what the agent can spend there. Images cannot grant it.
-- Each budgeted agent may have at most `budget.max_concurrent_requests`
-  egress requests in flight (default 16); more are refused with `429`
-  (reason `concurrency_limit`). Requests are admitted on their estimates, so
-  this bounds how far a burst can overshoot when actual usage exceeds them.
+- Each budgeted agent (every agent, under a `max_total_cost_usd`) may have
+  at most `budget.max_concurrent_requests` egress requests in flight
+  (default 16); more are refused with `429` (reason `concurrency_limit`).
+  Requests are admitted on their estimates, so this bounds how far a burst
+  can overshoot when actual usage exceeds them.
 - `budget.requests_per_minute` and `budget.tokens_per_minute` rate-limit a
   budgeted agent's egress with token buckets that hold one minute's worth
   and refill continuously. Every request takes one from the request bucket;
@@ -512,8 +532,9 @@ agents:
   password: the password comes from `password_file` (whitespace trimmed) or
   the variable `password_env` names, is never logged or recorded, and a URL
   holding one is refused. Use `rediss://` across hosts. Keys are
-  `qontain/<group>/<agent>` (counters), `qontain/<group>/<agent>/leases`
-  and `qontain/<group>` (breaker), so give each tenant its own group and
+  `qontain/<group>/<agent>` (counters), `qontain/<group>/<agent>/leases`,
+  the same two for `__fleet__` (the cost ceiling's budget) and
+  `qontain/<group>` (breaker), so give each tenant its own group and
   its own Redis user scoped to `qontain/<group>*` (`~qontain/<group>*` in an
   ACL). The store must not be reachable from agents. A single Redis (or a
   primary) is required; Redis Cluster is not supported. `budget.period` is
@@ -561,20 +582,34 @@ agents:
   minus what the group had committed at the last report, which **gives up
   the shared bound**: N brokers cut off from the store may each spend what
   was left. `on_exceed: warn` lets requests through either way, as it does
-  over budget.
+  over budget, except past the ceiling lease of a `max_total_cost_usd`.
 - **Fleet circuit breaker.** With a store, `max_total_cost_usd` is the
-  group's: the update that commits spend at or over it trips the shared
-  flag, and every broker reads the flag with its next report (about one
-  second) and halts egress, channels and tools with `503`. Spend reported
-  in that second can pass the ceiling. `POST /control/breaker` on any
-  broker (with `QONTAIN_CONTROL_TOKEN`) trips or resets every broker the
-  same way; a reset while the group's spend is still over the ceiling
-  trips again on the next report. Only changes are shared: a broker applies
-  each trip or reset once. A trip set while the store is down is written
-  when it is back.
+  group's, and it is leased like an agent's cost budget (the budget
+  `qontain/<group>/__fleet__`): every broker holds a lease on it, and an
+  egress request of any agent is admitted only if its estimate fits both
+  the agent's lease and the broker's ceiling lease, with the same grants,
+  reports, top-ups, 30 s expiry and fail-closed `503` when the store is
+  gone. A request that does not fit the ceiling lease waits up to 250 ms
+  for a top-up; when none covers it, because the ceiling is spent or held
+  in other brokers' leases, the broker trips its breaker and the shared
+  flag, refusing that request with `503` (reason `cost_ceiling`). Every
+  broker reads the flag with its next report (about one second) and halts
+  egress, channels and tools with `503`. The bound is the agents' one: the
+  group's committed spend exceeds the ceiling by at most N brokers ×
+  (every agent's `max_concurrent_requests`, 16 for agents without a
+  budget) × the largest overrun of one request, plus a dead broker's
+  unreported usage as above. Since other brokers' unspent ceiling leases
+  count as spent, the breaker can trip somewhat before the committed spend
+  reaches the ceiling. The update that commits spend at or over the
+  ceiling also trips the flag, as a backstop. `POST /control/breaker` on
+  any broker (with `QONTAIN_CONTROL_TOKEN`) trips or resets every broker
+  the same way; after a reset, the next request that does not fit trips it
+  again. Only changes are shared: a broker applies each trip or reset
+  once. A trip set while the store is down is written when it is back.
 - **Visibility.** Each broker's `~/.qontain/usage.json`, `qontain top` and
   the dashboard show what that broker metered; the group's totals are the
-  `committed_*` fields of `qontain/<group>/<agent>` in Redis.
+  `committed_*` fields of `qontain/<group>/<agent>` in Redis, and the
+  group's spend is `committed_cost` of `qontain/<group>`.
 
 ## Flight recorder
 

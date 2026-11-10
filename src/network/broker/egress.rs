@@ -12,6 +12,7 @@ use super::{
 use crate::network::metrics::Surface;
 use crate::network::provider::endpoints::{self, Endpoint};
 use crate::spec::RecordMode;
+use crate::spec::budget::DEFAULT_MAX_CONCURRENT_REQUESTS;
 use crate::state::events::{EventKind, Outcome};
 use crate::state::usage::ReservationId;
 use axum::body::{Body, Bytes};
@@ -20,6 +21,7 @@ use axum::http::{HeaderMap, Method, Response, StatusCode, header};
 use futures_util::StreamExt;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 /// `/egress/{host}` and `/egress/{host}/`: the host's root path, which the
 /// wildcard route cannot match because `{*path}` needs at least one segment.
@@ -163,9 +165,15 @@ pub(super) async fn handle_egress(
             ),
         );
     }
-    // Bound how many estimates a burst can be admitted on at once.
-    let slot: Option<Slot> = match budget {
-        Some(b) => match state.in_flight.acquire(agent, b.concurrency_limit()) {
+    // Bound how many estimates a burst can be admitted on at once. Under a
+    // cost ceiling that applies to every agent.
+    let cap = match budget {
+        Some(b) => Some(b.concurrency_limit()),
+        None if state.budgets().has_ceiling() => Some(DEFAULT_MAX_CONCURRENT_REQUESTS),
+        None => None,
+    };
+    let slot: Option<Slot> = match cap {
+        Some(cap) => match state.in_flight.acquire(agent, cap) {
             Some(slot) => Some(slot),
             None => {
                 return refuse(
@@ -174,9 +182,8 @@ pub(super) async fn handle_egress(
                     "concurrency_limit",
                     StatusCode::TOO_MANY_REQUESTS,
                     &format!(
-                        "too many concurrent requests: this agent's budget allows {} in flight \
-                         (budget.max_concurrent_requests); retry when one completes",
-                        b.concurrency_limit()
+                        "too many concurrent requests: this agent may have {cap} in flight \
+                         (budget.max_concurrent_requests); retry when one completes"
                     ),
                 );
             }
@@ -186,15 +193,14 @@ pub(super) async fn handle_egress(
 
     let estimate = admission::estimate(&body, &endpoint, &state.prices);
     // Known-free endpoints (model listings, token counting) reserve nothing.
-    let admit_budget = match endpoint {
-        Endpoint::Safe { .. } => None,
-        _ => budget,
-    };
+    let billed = !matches!(endpoint, Endpoint::Safe { .. });
+    let admit_budget = budget.filter(|_| billed);
     let (reservation, over_budget) = match admission::admit(
         state.budgets(),
         agent,
-        admit_budget,
+        budget,
         &estimate,
+        billed,
     )
     .await
     {
@@ -231,6 +237,22 @@ pub(super) async fn handle_egress(
                 "budget_store_unavailable",
                 StatusCode::SERVICE_UNAVAILABLE,
                 "budget store unavailable: this broker's lease on the shared budget has expired",
+            );
+        }
+        Ok(Admission::CeilingReached) => {
+            if !state.tripped.swap(true, Ordering::SeqCst) {
+                tracing::error!(
+                    %agent, estimated_cost_usd = estimate.cost,
+                    "Aggregate cost ceiling reached at admission — circuit breaker TRIPPED, all egress halted"
+                );
+                state.budgets().breaker_set(true);
+            }
+            return refuse(
+                agent,
+                Outcome::DeniedBudget,
+                "cost_ceiling",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "broker circuit breaker tripped: egress halted",
             );
         }
         Err(e) => {
