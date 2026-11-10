@@ -127,7 +127,13 @@ pub async fn build_broker(
             broker = broker.with_budget_store(leased.clone());
             Some(leased)
         }
-        None => None,
+        None => {
+            if let Some(ceiling) = config.max_total_cost_usd {
+                let agents = config.agents.iter().map(|a| a.name.clone());
+                broker = broker.with_cost_ceiling(agents, ceiling);
+            }
+            None
+        }
     };
     let log = Arc::new(qontain::state::events::EventLog::create(&run_id)?);
     broker.attach_event_log(log).await;

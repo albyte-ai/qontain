@@ -131,8 +131,10 @@ impl LeaseBackend for MemoryBackend {
         unspent.sub(&report.used);
         let fleet = {
             let fleet = fleets.entry(group.to_string()).or_default();
-            fleet.fleet.committed_cost =
-                super::finite_sum(fleet.fleet.committed_cost, report.used.cost);
+            if report.fleet_spend {
+                fleet.fleet.committed_cost =
+                    super::finite_sum(fleet.fleet.committed_cost, report.used.cost);
+            }
             if report
                 .fleet_ceiling
                 .is_some_and(|ceiling| fleet.fleet.committed_cost >= ceiling)

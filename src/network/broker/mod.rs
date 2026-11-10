@@ -421,6 +421,21 @@ impl EgressBroker {
         self
     }
 
+    /// Admit egress against an aggregate cost ceiling over `agents` as well
+    /// as their budgets: a request whose estimate, with the agents'
+    /// recorded cost and live reservations, would pass `ceiling` trips the
+    /// circuit breaker and is refused. For admission against this broker's
+    /// ledger; shared budgets lease the ceiling instead (see
+    /// [`crate::state::budget_store::LeasedBudgets::connect`]).
+    pub fn with_cost_ceiling<S: Into<String>>(
+        mut self,
+        agents: impl IntoIterator<Item = S>,
+        ceiling: f64,
+    ) -> Self {
+        self.configure().usage.set_cost_ceiling(agents, ceiling);
+        self
+    }
+
     /// Answer egress from a recording instead of the live upstream.
     pub fn with_replay(mut self, cache: ReplayCache) -> Self {
         let _ = self.configure().replay.set(cache);

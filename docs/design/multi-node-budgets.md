@@ -278,11 +278,26 @@ What was built, and where it departs from the proposal above.
   that broker refuses the agent with `503`.
 - **Fleet breaker.** As proposed, with a generation counter next to the
   flag so each broker applies every trip or reset exactly once and
-  otherwise keeps its own state; the flag is read once a second. The fleet
-  ceiling is checked in the reporting update, so spend reported within one
-  interval of the ceiling can pass it (the single-broker watcher polls
-  every two seconds and behaves the same way). Without a store the
-  existing per-broker watcher is unchanged.
+  otherwise keeps its own state; the flag is read once a second. Checking
+  the ceiling only in the reporting update, as first built, let a burst
+  pass it by whatever was spent within one interval ($3.64 against $2.50
+  in the end-to-end script). So the ceiling is also a budget of its own,
+  `qontain/<group>/__fleet__` (cost only), leased exactly as agents'
+  budgets are: each broker admits a request against the agent's lease and
+  its ceiling lease together, under one lock, and every agent registered
+  is reserved against it, budgeted or not (agents without a budget get the
+  default concurrency cap). A request the ceiling lease cannot cover after
+  the top-up wait trips the broker's breaker, and with it the shared flag.
+  The ceiling's committed spend therefore has the agents' bound (N ×
+  the sum of the agents' concurrency caps × the largest overrun). Its
+  reports do not add to the group's `committed_cost`, which the agents'
+  reports keep, and which still trips the flag in the reporting update as
+  a backstop. Other brokers' unspent ceiling leases count as spent, so a
+  broker can trip before the committed spend reaches the ceiling. Without
+  a store the broker's ledger keeps running totals of the ceiling's agents'
+  recorded cost and reservations, and admission checks them the same way;
+  the two-second watcher stays as a backstop for metered overruns and for
+  usage recorded by other processes.
 - **Scope.** Only `qontain broker` takes a `budget_store`; compose does not
   (open question 1: a compose run is one broker, and its reset on every
   `up` would reset the group). `budget.period` with a store is refused for
@@ -297,8 +312,10 @@ What was built, and where it departs from the proposal above.
   runs 2-4 in-process brokers on one store with random request sizes,
   metering overruns, a broker crash and a store outage (a TCP relay to Redis
   that is cut), and checks the bound above and that nothing is admitted
-  once the store has been gone for longer than the lease TTL.
-  `scripts/multi-broker-e2e.sh` runs three `qontain broker` processes on a
-  TLS, password-protected Redis and a fake provider, drives them past the
-  budget, and checks the bound, fleet-wide trips and resets, and that
-  leases are returned on shutdown.
+  once the store has been gone for longer than the lease TTL; a second one
+  drives 2-4 brokers past a cost ceiling and checks its bound and that
+  every broker trips. `scripts/multi-broker-e2e.sh` runs three `qontain
+  broker` processes on a TLS, password-protected Redis and a fake
+  provider, drives them past the budget and the ceiling, and checks both
+  bounds, fleet-wide trips and resets, and that leases are returned on
+  shutdown.

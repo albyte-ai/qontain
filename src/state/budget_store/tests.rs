@@ -120,7 +120,7 @@ async fn leased(
 
 async fn reserve(store: &dyn BudgetStore, budget: &Budget, tokens: u64, cost: f64) -> Reserve {
     reserve_waiting(store, "a", || {
-        store.try_reserve_egress("a", budget, tokens, cost)
+        store.try_reserve_egress("a", Some(budget), tokens, cost)
     })
     .await
     .unwrap()
@@ -203,6 +203,178 @@ async fn admission_contract_holds_for_the_ledger_and_for_leases() {
     }
 }
 
+async fn egress(
+    store: &dyn BudgetStore,
+    agent: &str,
+    budget: Option<&Budget>,
+    cost: f64,
+) -> Reserve {
+    reserve_waiting(store, agent, || {
+        store.try_reserve_egress(agent, budget, 1, cost)
+    })
+    .await
+    .unwrap()
+}
+
+/// The aggregate cost ceiling ($1) over agents `a` (budgeted) and `b`
+/// (not): every agent's estimates and spend count, and the request that
+/// would pass it is refused as `CeilingReached`, even over budget.
+async fn ceiling_contract(name: &str, store: &dyn BudgetStore, local: &UsageStore) {
+    let generous = &budget(Some(1_000_000), Some(100.0), None);
+    let egress = |agent, budget, cost| egress(store, agent, budget, cost);
+    assert!(store.has_ceiling(), "{name}");
+    let Reserve::Admitted(first) = egress("a", Some(generous), 0.6).await else {
+        panic!("{name}: first request refused")
+    };
+    assert_eq!(
+        egress("b", None, 0.6).await,
+        Reserve::CeilingReached,
+        "{name}: another agent's estimate counts"
+    );
+    store.release_egress("a", first);
+    let Reserve::Admitted(second) = egress("b", None, 0.6).await else {
+        panic!("{name}: a release frees the estimate")
+    };
+    local.record("b", 0, 0, 0.5, 0, 0).unwrap();
+    store.charge_egress("b", 0, 0.5);
+    store.release_egress("b", second);
+    assert_eq!(
+        egress("a", Some(generous), 0.6).await,
+        Reserve::CeilingReached,
+        "{name}: spend counts"
+    );
+    assert_eq!(
+        store.force_reserve_egress("a", 1, 0.6).unwrap(),
+        Reserve::CeilingReached,
+        "{name}: over budget is not over the ceiling"
+    );
+    assert!(
+        matches!(egress("a", Some(generous), 0.4).await, Reserve::Admitted(_)),
+        "{name}: what is left can still be spent"
+    );
+    assert!(
+        matches!(
+            store.try_reserve_tool_call("b", None).unwrap(),
+            Reserve::Admitted(_)
+        ),
+        "{name}: tool calls cost nothing"
+    );
+}
+
+#[tokio::test]
+async fn the_cost_ceiling_is_enforced_at_admission_by_the_ledger_and_by_leases() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = UsageStore::with_path(dir.path().join("ledger.json"))
+        .unwrap()
+        .with_cost_ceiling(["a", "b"], 1.0);
+    ceiling_contract("ledger", &ledger, &ledger).await;
+
+    for (name, backend) in backends() {
+        let local = UsageStore::with_path(dir.path().join(format!("{name}.json"))).unwrap();
+        let store = LeasedBudgets::connect(
+            backend,
+            UsageStore::with_path(dir.path().join(format!("{name}.json"))).unwrap(),
+            &group(),
+            "b1",
+            "",
+            fast(),
+            Some(1.0),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+        store
+            .register("a", Some(&budget(Some(1_000_000), Some(100.0), None)))
+            .await
+            .unwrap();
+        store.register("b", None).await.unwrap();
+        store.start();
+        ceiling_contract(name, &store, &local).await;
+        store.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn the_ledger_ceiling_follows_resets_and_expired_reservations() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("u.json");
+    let writer = UsageStore::with_path(path.clone()).unwrap();
+    writer.record("a", 0, 0, 0.9, 0, 0).unwrap();
+    let ledger = UsageStore::with_path(path)
+        .unwrap()
+        .with_reservation_ttl(Duration::from_millis(100))
+        .with_cost_ceiling(["a"], 1.0);
+    assert_eq!(
+        ledger.reserve_egress("a", None, 1, 0.2).unwrap(),
+        Reserve::CeilingReached,
+        "spend recorded before the ceiling counts"
+    );
+    ledger.reset("a").unwrap();
+    let Reserve::Admitted(_leaked) = ledger.reserve_egress("a", None, 1, 0.9).unwrap() else {
+        panic!("a reset frees the ceiling")
+    };
+    assert_eq!(
+        ledger.reserve_egress("a", None, 1, 0.2).unwrap(),
+        Reserve::CeilingReached
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        matches!(
+            ledger.reserve_egress("a", None, 1, 0.2).unwrap(),
+            Reserve::Admitted(_)
+        ),
+        "an expired reservation stops counting"
+    );
+    assert!(
+        matches!(
+            ledger.reserve_egress("other", None, 1, 5.0).unwrap(),
+            Reserve::Admitted(_)
+        ),
+        "agents outside the ceiling are not counted"
+    );
+}
+
+#[tokio::test]
+async fn without_the_store_the_ceiling_lease_is_used_until_it_expires_then_refused() {
+    let memory = Arc::new(MemoryBackend::default());
+    let dir = tempfile::tempdir().unwrap();
+    let store = LeasedBudgets::connect(
+        memory.clone(),
+        UsageStore::with_path(dir.path().join("b1.json")).unwrap(),
+        &group(),
+        "b1",
+        "",
+        fast(),
+        Some(10.0),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await
+    .unwrap();
+    store.register("b", None).await.unwrap();
+    store.start();
+    assert_eq!(store.lease(FLEET_BUDGET).unwrap().0.cost, 1.0);
+    let egress = |cost| egress(&store, "b", None, cost);
+    memory.set_unreachable(true);
+    let cut = std::time::Instant::now();
+    assert!(matches!(egress(0.1).await, Reserve::Admitted(_)));
+    assert_eq!(
+        egress(5.0).await,
+        Reserve::Unavailable,
+        "no top-up while the store is down"
+    );
+    let refused = loop {
+        let at = cut.elapsed();
+        if egress(0.01).await == Reserve::Unavailable {
+            break at;
+        }
+        assert!(at <= fast().ttl, "admitted {at:?} after the store went");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(refused >= fast().ttl / 2, "refused too soon: {refused:?}");
+    memory.set_unreachable(false);
+    store.shutdown().await;
+}
+
 #[tokio::test]
 async fn registration_creates_joins_refuses_other_limits_and_resets_on_a_new_run() {
     for (name, store) in backends() {
@@ -237,6 +409,7 @@ async fn registration_creates_joins_refuses_other_limits_and_resets_on_a_new_run
             slice: 0.1,
             release: false,
             fleet_ceiling: None,
+            fleet_spend: true,
         };
         let state = store
             .report(&g, "a", &report("r1", 0))
@@ -283,6 +456,7 @@ async fn leases_are_carved_from_what_is_left_and_expire_or_return() {
             slice: 0.5,
             release,
             fleet_ceiling: None,
+            fleet_spend: true,
         };
         let none = Amounts::default();
         let s1 = store
@@ -396,6 +570,7 @@ async fn the_fleet_breaker_trips_at_the_ceiling_and_is_shared() {
             slice: 0.1,
             release: false,
             fleet_ceiling: Some(1.0),
+            fleet_spend: true,
         };
         let s = store.report(&g, "a", &report(0.6)).await.unwrap().unwrap();
         assert!(!s.fleet.tripped, "{name}");
@@ -538,7 +713,7 @@ async fn without_the_store_a_lease_is_used_until_it_expires_then_refused() {
     memory.set_unreachable(false);
     wait_until("lease renewed", || {
         store
-            .try_reserve_egress("a", &b, 1, 0.0)
+            .try_reserve_egress("a", Some(&b), 1, 0.0)
             .is_ok_and(|r| matches!(r, Reserve::Admitted(_)))
     })
     .await;
@@ -585,7 +760,7 @@ async fn a_report_from_a_superseded_run_refuses_the_agent() {
         .unwrap();
     wait_until("refused", || {
         store
-            .try_reserve_egress("a", &b, 1, 0.0)
+            .try_reserve_egress("a", Some(&b), 1, 0.0)
             .is_ok_and(|r| r == Reserve::Unavailable)
     })
     .await;
@@ -607,7 +782,9 @@ async fn a_report_from_a_superseded_run_refuses_the_agent() {
         .unwrap_err();
     assert!(format!("{err:#}").contains("max_tokens=10000"), "{err:#}");
     assert_eq!(
-        other.try_reserve_egress("nobody", &b, 1, 0.0).unwrap(),
+        other
+            .try_reserve_egress("nobody", Some(&b), 1, 0.0)
+            .unwrap(),
         Reserve::Unavailable,
         "an agent never registered"
     );

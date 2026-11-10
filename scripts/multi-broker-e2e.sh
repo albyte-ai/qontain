@@ -3,8 +3,9 @@
 # password), in front of one fake provider (TLS), driven past the budget.
 # Checks that the billed total stays within the budget plus the documented
 # bound, that a breaker trip and reset on one broker reach the others, that
-# the group's cost ceiling trips every broker, and that leases are returned
-# on shutdown. Everything listens on 127.0.0.1 only.
+# the group's cost ceiling trips every broker with committed spend within
+# the ceiling plus the documented bound, and that leases are returned on
+# shutdown. Everything listens on 127.0.0.1 only.
 # Needs docker, python3, curl, and qontain built with --features budget-redis.
 # Usage: scripts/multi-broker-e2e.sh [path/to/qontain]
 set -euo pipefail
@@ -200,8 +201,7 @@ check "a reset on broker 2 reaches every broker within 3 s" all_breakers false 3
 
 # The spender has no budget: only the group's cost ceiling stops it.
 spender_statuses=$(python3 "$work/drive.py" "$ports_csv" "$provider_port" 127.0.0.2 4)
-fleet_cost=$(rcli HGET "qontain/$group" committed_cost)
-echo "spender statuses: $spender_statuses; group committed \$$fleet_cost, ceiling \$$ceiling"
+echo "spender statuses: $spender_statuses"
 check "the cost ceiling tripped every broker" all_breakers true 3
 check "every broker refused the spender with 503" python3 -c "import json,sys; d=json.loads(sys.argv[1]); sys.exit(0 if d.get('503',0)>=3 else 1)" "$spender_statuses"
 for port in "${broker_ports[@]}"; do
@@ -215,6 +215,19 @@ for pid in "${pids[@]:1}"; do kill -TERM "$pid" 2>/dev/null || true; done
 for pid in "${pids[@]:1}"; do wait "$pid" 2>/dev/null || true; done
 pids=("${pids[0]}")
 check "leases returned on shutdown" test "$(rcli HLEN "qontain/$group/worker/leases")" = 0
+check "ceiling leases returned on shutdown" test "$(rcli HLEN "qontain/$group/__fleet__/leases")" = 0
+# Every request is billed at most 120 input tokens over its estimate, at
+# Sonnet's $3/M (its estimate is priced at the highest known rate). Bound:
+# brokers x (the worker's cap + the default 16 for the spender) x that.
+fleet_cost=$(rcli HGET "qontain/$group" committed_cost)
+cost_bound=$(python3 -c "print(3 * ($cap + 16) * 120 * 3 / 1e6)")
+echo "group committed \$$fleet_cost, ceiling \$$ceiling, bound \$$cost_bound"
+check "committed spend within the ceiling + bound" python3 -c \
+  "import sys; c, l, b = map(float, sys.argv[1:]); sys.exit(0 if c <= l + b else 1)" \
+  "$fleet_cost" "$ceiling" "$cost_bound"
+check "the ceiling's lease budget committed the same" python3 -c \
+  "import sys; a, b = map(float, sys.argv[1:]); sys.exit(0 if abs(a - b) < 1e-6 else 1)" \
+  "$fleet_cost" "$(rcli HGET "qontain/$group/__fleet__" committed_c)"
 for i in 0 1 2; do
   check "broker $i said so" grep -q "budget leases returned" "$work/broker$i.log"
 done

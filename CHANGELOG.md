@@ -290,6 +290,19 @@ first commit.
 - Budgets: `on_exceed` is honoured by the broker, `pause` resumes, bursts
   cannot overshoot a budget, and leaked reservations are swept after 10
   minutes.
+- Circuit breaker: `max_total_cost_usd` is enforced at admission instead of
+  only by a poll (every 2 s on one broker, every report with a
+  `budget_store`), which let a burst overshoot it badly ($3.64 committed
+  against $2.50 in the three-broker test). A request is sent only if the
+  run's recorded cost, every in-flight request's estimate and its own
+  estimate stay within the ceiling; the one that would pass it trips the
+  breaker and gets `503` (reason `cost_ceiling`). Brokers sharing a
+  `budget_store` lease the ceiling like an agent's cost budget
+  (`qontain/<group>/__fleet__`), and a broker that cannot top up its
+  ceiling lease trips the whole group. Overshoot is bounded by the
+  agents' concurrency caps times the largest overrun of one request's
+  estimate, per broker; under a ceiling, agents without a budget are also
+  capped at 16 concurrent egress requests. The poll stays as a backstop.
 - Lifecycle: stop signals reach the workload, zombies and recycled pids are
   never mistaken for live agents, failed or interrupted starts roll back
   what they started, `kill-all` stops docker containers and their

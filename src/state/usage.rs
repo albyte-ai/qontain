@@ -12,11 +12,12 @@
 //! Reservations are process-local: an in-flight request belongs to the
 //! broker serving it, and dies with it.
 
+use super::budget_store::Reserve;
 use super::store::JsonFileStore;
 use crate::spec::BudgetPeriod;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -143,6 +144,18 @@ pub(crate) const RESERVATION_TTL_MS: u64 = 10 * 60 * 1000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReservationId(pub(crate) u64);
 
+/// An aggregate cost ceiling over some agents, checked at admission against
+/// their recorded cost plus their live reservations. Both are running
+/// totals: the recorded one is summed again after the ledger's base may
+/// have changed under it, and both are before a request is refused.
+struct Ceiling {
+    agents: HashSet<String>,
+    limit: f64,
+    committed: f64,
+    reserved: f64,
+    stale: bool,
+}
+
 #[derive(Default)]
 struct LedgerState {
     loaded: bool,
@@ -154,6 +167,7 @@ struct LedgerState {
     pending: HashMap<String, Delta>,
     egress: HashMap<String, HashMap<u64, Reservation>>,
     tools: HashMap<String, HashMap<u64, u64>>,
+    ceilings: HashMap<u64, Ceiling>,
 }
 
 impl LedgerState {
@@ -172,12 +186,133 @@ impl LedgerState {
         self.pending.entry(agent.to_string()).or_default()
     }
 
+    /// Add `cost` (negative: subtract) to the recorded or the reserved
+    /// total of every ceiling over `agent`.
+    fn adjust_ceilings(&mut self, agent: &str, cost: f64, reserved: bool) {
+        for c in self.ceilings.values_mut() {
+            if !c.agents.contains(agent) {
+                continue;
+            }
+            let total = if reserved {
+                &mut c.reserved
+            } else {
+                &mut c.committed
+            };
+            *total = if cost < 0.0 {
+                (*total + cost).max(0.0)
+            } else {
+                add_cost(*total, cost)
+            };
+        }
+    }
+
+    fn mark_ceilings_stale(&mut self) {
+        for c in self.ceilings.values_mut() {
+            c.stale = true;
+        }
+    }
+
+    fn insert_reservation(&mut self, agent: &str, tokens: u64, cost: f64, now: u64) -> u64 {
+        let id = next_reservation_id();
+        let reservation = Reservation {
+            tokens,
+            cost,
+            created_ms: now,
+        };
+        self.egress
+            .entry(agent.to_string())
+            .or_default()
+            .insert(id, reservation);
+        self.adjust_ceilings(agent, cost, true);
+        id
+    }
+
+    fn remove_reservation(&mut self, agent: &str, id: u64) {
+        let Some(bucket) = self.egress.get_mut(agent) else {
+            return;
+        };
+        let removed = bucket.remove(&id);
+        if bucket.is_empty() {
+            self.egress.remove(agent);
+        }
+        if let Some(r) = removed {
+            self.adjust_ceilings(agent, -r.cost, true);
+        }
+    }
+
+    fn sweep_egress(&mut self, agent: &str, now: u64, ttl_ms: u64) {
+        let Some(bucket) = self.egress.get_mut(agent) else {
+            return;
+        };
+        let mut expired = 0.0;
+        bucket.retain(|_, r| {
+            let live = now.saturating_sub(r.created_ms) < ttl_ms;
+            if !live {
+                expired = add_cost(expired, r.cost);
+            }
+            live
+        });
+        if expired > 0.0 {
+            self.adjust_ceilings(agent, -expired, true);
+        }
+    }
+
+    fn recorded_cost(&self, agents: &HashSet<String>) -> f64 {
+        agents
+            .iter()
+            .fold(0.0, |sum, a| add_cost(sum, self.view(a).cost_usd))
+    }
+
+    fn reserved_cost(&self, agents: &HashSet<String>) -> f64 {
+        agents
+            .iter()
+            .filter_map(|a| self.egress.get(a))
+            .flat_map(|bucket| bucket.values())
+            .fold(0.0, |sum, r| add_cost(sum, r.cost))
+    }
+
+    /// Whether ceiling `id` has room for `agent` to spend `est_cost` more.
+    /// Exact (every agent summed, expired reservations swept) whenever the
+    /// running totals say no.
+    fn ceiling_admits(
+        &mut self,
+        id: u64,
+        agent: &str,
+        est_cost: f64,
+        now: u64,
+        ttl_ms: u64,
+    ) -> bool {
+        let fits = |c: &Ceiling| add_cost(add_cost(c.committed, c.reserved), est_cost) <= c.limit;
+        match self.ceilings.get(&id) {
+            Some(c) if c.agents.contains(agent) => {
+                if !c.stale && fits(c) {
+                    return true;
+                }
+            }
+            _ => return true,
+        }
+        let Some(mut c) = self.ceilings.remove(&id) else {
+            return true;
+        };
+        c.committed = self.recorded_cost(&c.agents);
+        c.stale = false;
+        if !fits(&c) {
+            for agent in &c.agents {
+                self.sweep_egress(agent, now, ttl_ms);
+            }
+            c.reserved = self.reserved_cost(&c.agents);
+        }
+        let admitted = fits(&c);
+        self.ceilings.insert(id, c);
+        admitted
+    }
+
     /// Usage recorded under `key` (the agent's, or one of its periods) plus
     /// the agent's live reservations, after sweeping expired ones.
     fn projected(&mut self, key: &str, agent: &str, now: u64, ttl_ms: u64) -> (u64, f64) {
         let recorded = self.view(key);
+        self.sweep_egress(agent, now, ttl_ms);
         let bucket = self.egress.entry(agent.to_string()).or_default();
-        bucket.retain(|_, r| now.saturating_sub(r.created_ms) < ttl_ms);
         let held_tokens = bucket
             .values()
             .fold(0u64, |sum, r| sum.saturating_add(r.tokens));
@@ -219,6 +354,7 @@ impl Ledger {
         let mut state = self.state();
         state.loaded = true;
         state.base = loaded?.ledger_view();
+        state.mark_ceilings_stale();
         Ok(())
     }
 
@@ -263,6 +399,7 @@ impl Ledger {
             Ok(agents) => {
                 state.loaded = true;
                 state.base = agents;
+                state.mark_ceilings_stale();
                 Ok(())
             }
             Err(e) => {
@@ -333,6 +470,8 @@ pub(crate) fn next_reservation_id() -> u64 {
 pub struct UsageStore {
     ledger: Arc<Ledger>,
     reservation_ttl_ms: u64,
+    /// This store's aggregate cost ceiling in the ledger, if it has one.
+    ceiling: Option<u64>,
 }
 
 impl UsageStore {
@@ -349,7 +488,48 @@ impl UsageStore {
         Ok(Self {
             ledger: ledger_for(&path)?,
             reservation_ttl_ms: RESERVATION_TTL_MS,
+            ceiling: None,
         })
+    }
+
+    /// Admit every egress request reserved through this store against an
+    /// aggregate cost ceiling over `agents` as well: their recorded cost,
+    /// their live reservations and the request's estimate must stay within
+    /// `limit`.
+    pub fn with_cost_ceiling<S: Into<String>>(
+        mut self,
+        agents: impl IntoIterator<Item = S>,
+        limit: f64,
+    ) -> Self {
+        self.set_cost_ceiling(agents, limit);
+        self
+    }
+
+    /// See [`Self::with_cost_ceiling`]; replaces any earlier ceiling.
+    pub fn set_cost_ceiling<S: Into<String>>(
+        &mut self,
+        agents: impl IntoIterator<Item = S>,
+        limit: f64,
+    ) {
+        let id = next_reservation_id();
+        let agents: HashSet<String> = agents.into_iter().map(Into::into).collect();
+        let mut state = self.ledger.state();
+        let reserved = state.reserved_cost(&agents);
+        let ceiling = Ceiling {
+            agents,
+            limit,
+            committed: 0.0,
+            reserved,
+            stale: true,
+        };
+        if let Some(old) = self.ceiling.replace(id) {
+            state.ceilings.remove(&old);
+        }
+        state.ceilings.insert(id, ceiling);
+    }
+
+    pub fn has_cost_ceiling(&self) -> bool {
+        self.ceiling.is_some()
     }
 
     /// How long an unrefreshed reservation lives (default 10 minutes).
@@ -381,7 +561,8 @@ impl UsageStore {
         bytes_in: u64,
         bytes_out: u64,
     ) -> Result<()> {
-        self.ledger.state().pending_mut(agent).add.add(&AgentUsage {
+        let mut state = self.ledger.state();
+        state.pending_mut(agent).add.add(&AgentUsage {
             prompt_tokens,
             completion_tokens,
             cost_usd,
@@ -390,6 +571,8 @@ impl UsageStore {
             bytes_out,
             tool_calls: 0,
         });
+        state.adjust_ceilings(agent, cost_usd.max(0.0), false);
+        drop(state);
         self.ledger.schedule_flush();
         Ok(())
     }
@@ -522,19 +705,52 @@ impl UsageStore {
         est_tokens: u64,
         est_cost: f64,
     ) -> Result<Option<ReservationId>> {
+        let budget = EgressLimits {
+            period,
+            max_tokens,
+            max_cost,
+        };
+        Ok(
+            match self.reserve_egress(agent, Some(budget), est_tokens, est_cost)? {
+                Reserve::Admitted(id) => Some(id),
+                _ => None,
+            },
+        )
+    }
+
+    /// Reserve an egress estimate against the agent's `budget` (none: no
+    /// check) and this store's cost ceiling, under one lock.
+    pub(crate) fn reserve_egress(
+        &self,
+        agent: &str,
+        budget: Option<EgressLimits>,
+        est_tokens: u64,
+        est_cost: f64,
+    ) -> Result<Reserve> {
         self.ledger.ensure_loaded()?;
         let est_tokens = est_tokens.max(1);
         let now = now_ms();
-        let key = period.map_or_else(|| agent.to_string(), |p| period_key(agent, p));
+        let ttl = self.reservation_ttl_ms;
         let mut state = self.ledger.state();
-        let (tokens, cost) = state.projected(&key, agent, now, self.reservation_ttl_ms);
-        if max_tokens.is_some_and(|max| tokens.saturating_add(est_tokens) > max)
-            || max_cost.is_some_and(|max| add_cost(cost, est_cost) > max)
-        {
-            return Ok(None);
+        if let Some(b) = budget {
+            let key = b
+                .period
+                .map_or_else(|| agent.to_string(), |p| period_key(agent, p));
+            let (tokens, cost) = state.projected(&key, agent, now, ttl);
+            if b.max_tokens
+                .is_some_and(|max| tokens.saturating_add(est_tokens) > max)
+                || b.max_cost.is_some_and(|max| add_cost(cost, est_cost) > max)
+            {
+                return Ok(Reserve::Exhausted);
+            }
         }
-        Ok(Some(insert_reservation(
-            &mut state, agent, est_tokens, est_cost, now,
+        if let Some(ceiling) = self.ceiling
+            && !state.ceiling_admits(ceiling, agent, est_cost, now, ttl)
+        {
+            return Ok(Reserve::CeilingReached);
+        }
+        Ok(Reserve::Admitted(ReservationId(
+            state.insert_reservation(agent, est_tokens, est_cost, now),
         )))
     }
 
@@ -547,19 +763,13 @@ impl UsageStore {
         est_cost: f64,
     ) -> ReservationId {
         let mut state = self.ledger.state();
-        insert_reservation(&mut state, agent, est_tokens.max(1), est_cost, now_ms())
+        ReservationId(state.insert_reservation(agent, est_tokens.max(1), est_cost, now_ms()))
     }
 
     /// Release a specific reservation. Releasing twice, or releasing one that
     /// expired, does nothing.
     pub fn release_egress(&self, agent: &str, id: ReservationId) {
-        let mut state = self.ledger.state();
-        if let Some(bucket) = state.egress.get_mut(agent) {
-            bucket.remove(&id.0);
-            if bucket.is_empty() {
-                state.egress.remove(agent);
-            }
-        }
+        self.ledger.state().remove_reservation(agent, id.0);
     }
 
     /// Keep a reservation alive: its request is still in progress. Returns
@@ -611,35 +821,30 @@ impl UsageStore {
     /// start from the previous run's spend. Its usage per calendar period
     /// is kept: a period budget spans runs.
     pub fn reset(&self, agent: &str) -> Result<()> {
-        *self.ledger.state().pending_mut(agent) = Delta {
+        let mut state = self.ledger.state();
+        *state.pending_mut(agent) = Delta {
             reset: true,
             add: AgentUsage::default(),
         };
+        state.mark_ceilings_stale();
+        drop(state);
         self.ledger.flush()
     }
 }
 
-fn insert_reservation(
-    state: &mut LedgerState,
-    agent: &str,
-    tokens: u64,
-    cost: f64,
-    created_ms: u64,
-) -> ReservationId {
-    let id = next_reservation_id();
-    state.egress.entry(agent.to_string()).or_default().insert(
-        id,
-        Reservation {
-            tokens,
-            cost,
-            created_ms,
-        },
-    );
-    ReservationId(id)
+/// An agent's spend limits, for [`UsageStore::reserve_egress`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EgressLimits {
+    pub period: Option<BudgetPeriod>,
+    pub max_tokens: Option<u64>,
+    pub max_cost: Option<f64>,
 }
 
 impl Drop for UsageStore {
     fn drop(&mut self) {
+        if let Some(ceiling) = self.ceiling {
+            self.ledger.state().ceilings.remove(&ceiling);
+        }
         let pending = !self.ledger.state().pending.is_empty();
         if pending && let Err(e) = self.ledger.flush() {
             tracing::error!(path = %self.ledger.file.path().display(), error = %e, "Failed to persist usage");
