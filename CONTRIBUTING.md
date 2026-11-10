@@ -7,7 +7,7 @@ large, open an issue first so we can agree on the approach.
 
 ```bash
 cargo build                       # native sandbox (Linux), the default
-cargo build --features krun       # plus microVMs; needs libkrun (see ./install.sh)
+cargo build --features krun       # plus microVMs; needs libkrun (scripts/build-from-source.sh installs it)
 cargo build --no-default-features --features docker   # docker backend only
 
 cargo test

@@ -182,7 +182,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install libkrun and build qontain with microVM support
         if: steps.kvm.outputs.usable == 'true'
-        run: ./install.sh
+        run: scripts/build-from-source.sh
       - name: microVM unit tests (links libkrun)
         if: steps.kvm.outputs.usable == 'true'
         env:
