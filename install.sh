@@ -7,7 +7,7 @@
 # Installs qontain and its qontain-guest helper to $PREFIX/bin
 # (default ~/.local/bin). Linux: Amazon Linux 2023, Fedora, Debian and Ubuntu
 # on x86_64 or arm64; libkrun is built from a pinned release, so this asks for
-# sudo. macOS: Apple Silicon with Homebrew; libkrun comes from the libkrun/krun tap.
+# sudo. macOS: Apple Silicon with Homebrew; libkrun comes from Homebrew core.
 set -euo pipefail
 
 # Pinned upstream artifacts. Bumping a version means updating its pin too:
@@ -18,9 +18,8 @@ LIBKRUNFW_SHA256_x86_64=016c32ddb2a28aa300382cab33352d63a41a901eb36ee8d1ca24b389
 LIBKRUNFW_SHA256_aarch64=dea7905a167eee17d482200ea2fe15871aceb293b0674ac825ed7ae69759399f
 LIBKRUN_VERSION=v1.19.7
 LIBKRUN_COMMIT=43b2f5aadeebb90f42053c9df2ec8b16583e554f
-# macOS takes libkrun and libkrunfw from the libkrun/krun Homebrew tap (once
-# slp/krun, which now redirects to it), which moves on its own; the install
-# stops unless it gives the versions below and above
+# macOS takes libkrun and libkrunfw from Homebrew core, which moves on its
+# own; the install stops unless it gives the versions below and above
 # (QONTAIN_ALLOW_LIBKRUN_VERSION=<version> accepts another libkrun).
 MACOS_LIBKRUN_VERSION=v1.19.8
 PREFIX=${PREFIX:-$HOME/.local}
@@ -95,7 +94,7 @@ check_brew_version() { # formula tested-version also-accepted
       if [ -n "$3" ] && [ "${got%%_*}" = "$3" ]; then
         say "note: using $1 $got, not the tested $2 (QONTAIN_ALLOW_LIBKRUN_VERSION)"
       else
-        die "Homebrew installed $1 $got, but qontain is tested with $2. Install $1 $2 (for example from a libkrun/krun tap checkout at that version)$([ "$1" = libkrun ] && echo ", or accept $got with QONTAIN_ALLOW_LIBKRUN_VERSION=${got%%_*}")"
+        die "Homebrew installed $1 $got, but qontain is tested with $2. Install $1 $2 (for example with brew extract into a local tap)$([ "$1" = libkrun ] && echo ", or accept $got with QONTAIN_ALLOW_LIBKRUN_VERSION=${got%%_*}")"
       fi
       ;;
   esac
@@ -125,13 +124,9 @@ case "$os" in
     if [ "$microvm" = 1 ]; then
       [ "$arch" = arm64 ] || die "microVMs on macOS need Apple Silicon; use --no-microvm for the docker backend"
       command -v brew > /dev/null || die "needs Homebrew: https://brew.sh"
-      # An existing slp/krun tap is the same repository; tapping libkrun/krun
-      # beside it would make every formula name ambiguous.
-      tap=libkrun/krun
-      brew tap | grep -qx slp/krun && tap=slp/krun
-      say "installing libkrun from the $tap Homebrew tap"
-      brew tap "$tap"
-      brew install "$tap/libkrun" || die "brew install failed; if Homebrew refused an untrusted tap, run: brew trust $tap"
+      say "installing libkrun from Homebrew"
+      brew install homebrew/core/libkrun \
+        || die "brew install libkrun failed; if libkrun is installed from another tap (such as slp/krun), run: brew uninstall libkrun libkrunfw, then rerun"
       check_brew_version libkrun "${MACOS_LIBKRUN_VERSION#v}" "${QONTAIN_ALLOW_LIBKRUN_VERSION:-}"
       check_brew_version libkrunfw "${LIBKRUNFW_VERSION#v}" ""
       say "building qontain"

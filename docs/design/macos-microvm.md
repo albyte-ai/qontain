@@ -1,8 +1,8 @@
 # macOS microVM backend
 
 Status: implemented and verified. `scripts/macos-e2e.sh` passes on an
-Apple Silicon Mac with libkrun 1.19.8 and libkrunfw 5.6.2 from the
-`libkrun/krun` Homebrew tap (formerly `slp/krun`). The same checks, plus `scripts/microvm-e2e.sh`
+Apple Silicon Mac with libkrun 1.19.8 and libkrunfw 5.6.2 from Homebrew
+core (formerly the `slp/krun` tap). The same checks, plus `scripts/microvm-e2e.sh`
 and `scripts/broker-e2e.sh`, pass against vsock-only VMs on Linux KVM
 (`QONTAIN_MICROVM_NETWORK=vsock`).
 
