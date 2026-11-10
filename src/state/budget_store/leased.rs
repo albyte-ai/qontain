@@ -7,8 +7,14 @@
 //! request waits for more), which commits it, renews the lease and tops it
 //! up in one atomic update. The same task keeps the broker's circuit
 //! breaker in step with the group's.
+//!
+//! The group's aggregate cost ceiling is leased the same way, as the cost
+//! budget [`FLEET_BUDGET`]: every egress estimate must fit the agent's lease
+//! and the ceiling's.
 
-use super::{Amounts, BudgetStore, Fleet, LeaseBackend, Limits, Registration, Report, Reserve};
+use super::{
+    Amounts, BudgetStore, FLEET_BUDGET, Fleet, LeaseBackend, Limits, Registration, Report, Reserve,
+};
 use crate::spec::Budget;
 use crate::state::usage::{
     RESERVATION_TTL_MS, ReservationId, UsageStore, next_reservation_id, now_ms,
@@ -216,6 +222,13 @@ impl LeasedBudgets {
             rounds: tokio::sync::watch::Sender::new(0),
         });
         shared.apply_fleet(&fleet);
+        if let Some(ceiling) = fleet_ceiling {
+            let limits = Limits {
+                cost: Some(ceiling),
+                ..Limits::default()
+            };
+            shared.join(FLEET_BUDGET, limits).await?;
+        }
         Ok(Self {
             shared,
             task: Mutex::new(None),
@@ -226,39 +239,8 @@ impl LeasedBudgets {
     /// Every agent is registered, budgeted or not, so the group's committed
     /// spend counts all of them.
     pub async fn register(&self, agent: &str, budget: Option<&Budget>) -> Result<()> {
-        let shared = &self.shared;
         let limits = budget.map(Limits::of).unwrap_or_default();
-        let registered = shared
-            .call(
-                shared
-                    .backend
-                    .register(&shared.group, agent, &limits, &shared.run),
-            )
-            .await
-            .with_context(|| format!("budget store: registering agent {agent}"))?;
-        match registered {
-            Registration::Mismatch(stored) => anyhow::bail!(
-                "agent {agent}: group {} has budget {stored}, this broker {limits}; brokers \
-                 sharing a group need the same budget (or a new budget_store.run)",
-                shared.group
-            ),
-            Registration::Reset => tracing::warn!(
-                %agent, group = %shared.group,
-                "Budget belonged to another run; its counters were reset"
-            ),
-            Registration::Created | Registration::Joined => {}
-        }
-        shared.lock().agents.insert(
-            agent.to_string(),
-            AgentLease {
-                limits,
-                ..AgentLease::default()
-            },
-        );
-        if !shared.report(agent, false).await {
-            anyhow::bail!("budget store: no lease for agent {agent}");
-        }
-        Ok(())
+        self.shared.join(agent, limits).await
     }
 
     /// Start reporting. Call once, inside a tokio runtime.
@@ -318,6 +300,41 @@ impl Shared {
             .map_err(|_| anyhow::anyhow!("budget store timed out"))?
     }
 
+    /// Register budget `name` with the group and take its first lease.
+    async fn join(&self, name: &str, limits: Limits) -> Result<()> {
+        let what = match name {
+            FLEET_BUDGET => "max_total_cost_usd".to_string(),
+            agent => format!("agent {agent}"),
+        };
+        let registered = self
+            .call(self.backend.register(&self.group, name, &limits, &self.run))
+            .await
+            .with_context(|| format!("budget store: registering {what}"))?;
+        match registered {
+            Registration::Mismatch(stored) => anyhow::bail!(
+                "{what}: group {} has budget {stored}, this broker {limits}; brokers sharing a \
+                 group need the same budget (or a new budget_store.run)",
+                self.group
+            ),
+            Registration::Reset => tracing::warn!(
+                budget = %name, group = %self.group,
+                "Budget belonged to another run; its counters were reset"
+            ),
+            Registration::Created | Registration::Joined => {}
+        }
+        self.lock().agents.insert(
+            name.to_string(),
+            AgentLease {
+                limits,
+                ..AgentLease::default()
+            },
+        );
+        if !self.report(name, false).await {
+            anyhow::bail!("budget store: no lease for {what}");
+        }
+        Ok(())
+    }
+
     async fn run(self: Arc<Self>) {
         let mut tick = tokio::time::interval(self.options.report_every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -373,6 +390,7 @@ impl Shared {
             slice: self.options.slice,
             release,
             fleet_ceiling: self.fleet_ceiling,
+            fleet_spend: agent != FLEET_BUDGET,
         };
         let answer = self
             .call(self.backend.report(&self.group, agent, &report))
@@ -453,34 +471,84 @@ impl Shared {
         }
     }
 
-    fn reserve(&self, agent: &str, need: Amounts, tool: bool) -> Reserve {
+    /// Reserve `need` against the agent's lease (unless `forced`, for
+    /// `on_exceed: warn`) and, for egress, its cost against the lease of
+    /// the group's cost ceiling.
+    fn reserve(&self, agent: &str, need: Amounts, tool: bool, forced: bool) -> Reserve {
+        let now = Instant::now();
+        let loss = self.options.on_store_loss;
         let mut state = self.lock();
-        let Some(a) = state.agents.get_mut(agent) else {
-            return Reserve::Unavailable;
-        };
-        let Some((free, whole)) = a.free(Instant::now(), self.options.on_store_loss) else {
-            return Reserve::Unavailable;
-        };
-        if !a.fits(&free, &need) {
-            a.waiting.max(&need);
-            return if a.failing && !whole {
-                Reserve::Unavailable
-            } else {
-                Reserve::Exhausted
+        if !forced {
+            let Some(a) = state.agents.get_mut(agent) else {
+                return Reserve::Unavailable;
             };
+            let Some((free, whole)) = a.free(now, loss) else {
+                return Reserve::Unavailable;
+            };
+            if !a.fits(&free, &need) {
+                a.waiting.max(&need);
+                return if a.failing && !whole {
+                    Reserve::Unavailable
+                } else {
+                    Reserve::Exhausted
+                };
+            }
+        }
+        let cost = Amounts {
+            cost: need.cost,
+            ..Amounts::default()
+        };
+        let ceiling = !tool && self.fleet_ceiling.is_some();
+        if ceiling {
+            let Some(f) = state.agents.get_mut(FLEET_BUDGET) else {
+                return Reserve::Unavailable;
+            };
+            let Some((free, whole)) = f.free(now, loss) else {
+                return Reserve::Unavailable;
+            };
+            if !f.fits(&free, &cost) {
+                f.waiting.max(&cost);
+                return if f.failing && !whole {
+                    Reserve::Unavailable
+                } else {
+                    Reserve::CeilingReached
+                };
+            }
         }
         let id = next_reservation_id();
-        if tool {
-            a.tools.insert(id, now_ms());
-        } else {
-            a.egress.insert(id, (need, now_ms()));
+        let mut low = Vec::new();
+        if let Some(a) = state.agents.get_mut(agent) {
+            if tool {
+                a.tools.insert(id, now_ms());
+            } else {
+                a.egress.insert(id, (need, now_ms()));
+            }
+            if a.running_low() {
+                low.push(agent);
+            }
         }
-        let low = a.running_low();
+        if ceiling && let Some(f) = state.agents.get_mut(FLEET_BUDGET) {
+            f.egress.insert(id, (cost, now_ms()));
+            if f.running_low() {
+                low.push(FLEET_BUDGET);
+            }
+        }
         drop(state);
-        if low {
-            self.urge(agent);
+        for name in low {
+            self.urge(name);
         }
         Reserve::Admitted(ReservationId(id))
+    }
+
+    /// Apply `change` to the agent's lease and the ceiling's, if there is
+    /// one (`true` for the ceiling's).
+    fn each_lease(&self, agent: &str, mut change: impl FnMut(&str, &mut AgentLease, bool)) {
+        let mut state = self.lock();
+        for (name, fleet) in [(agent, false), (FLEET_BUDGET, true)] {
+            if let Some(lease) = state.agents.get_mut(name) {
+                change(name, lease, fleet);
+            }
+        }
     }
 
     fn urge(&self, agent: &str) {
@@ -491,72 +559,72 @@ impl Shared {
     }
 }
 
+fn egress_need(est_tokens: u64, est_cost: f64) -> Amounts {
+    Amounts {
+        tokens: est_tokens.max(1),
+        cost: est_cost.max(0.0),
+        tool_calls: 0,
+    }
+}
+
 #[async_trait::async_trait]
 impl BudgetStore for LeasedBudgets {
     fn try_reserve_egress(
         &self,
         agent: &str,
-        _budget: &Budget,
+        _budget: Option<&Budget>,
         est_tokens: u64,
         est_cost: f64,
     ) -> Result<Reserve> {
-        let need = Amounts {
-            tokens: est_tokens.max(1),
-            cost: est_cost.max(0.0),
-            tool_calls: 0,
-        };
-        Ok(self.shared.reserve(agent, need, false))
+        Ok(self
+            .shared
+            .reserve(agent, egress_need(est_tokens, est_cost), false, false))
     }
 
-    fn force_reserve_egress(&self, agent: &str, est_tokens: u64, est_cost: f64) -> ReservationId {
-        let id = next_reservation_id();
-        if let Some(a) = self.shared.lock().agents.get_mut(agent) {
-            let need = Amounts {
-                tokens: est_tokens.max(1),
-                cost: est_cost.max(0.0),
-                tool_calls: 0,
-            };
-            a.egress.insert(id, (need, now_ms()));
-        }
-        ReservationId(id)
+    fn force_reserve_egress(&self, agent: &str, est_tokens: u64, est_cost: f64) -> Result<Reserve> {
+        Ok(self
+            .shared
+            .reserve(agent, egress_need(est_tokens, est_cost), false, true))
+    }
+
+    fn has_ceiling(&self) -> bool {
+        self.shared.fleet_ceiling.is_some()
     }
 
     fn refresh_egress(&self, agent: &str, id: ReservationId) -> bool {
         let now = now_ms();
-        let mut state = self.shared.lock();
-        match state
-            .agents
-            .get_mut(agent)
-            .and_then(|a| a.egress.get_mut(&id.0))
-        {
-            Some((_, created)) if now.saturating_sub(*created) < RESERVATION_TTL_MS => {
+        let mut held = false;
+        self.shared.each_lease(agent, |_, lease, fleet| {
+            if let Some((_, created)) = lease.egress.get_mut(&id.0)
+                && now.saturating_sub(*created) < RESERVATION_TTL_MS
+            {
                 *created = now;
-                true
+                held |= !fleet;
             }
-            _ => false,
-        }
+        });
+        held
     }
 
     fn release_egress(&self, agent: &str, id: ReservationId) {
-        if let Some(a) = self.shared.lock().agents.get_mut(agent) {
-            a.egress.remove(&id.0);
-        }
+        self.shared.each_lease(agent, |_, lease, _| {
+            lease.egress.remove(&id.0);
+        });
     }
 
     fn charge_egress(&self, agent: &str, tokens: u64, cost: f64) {
-        let low = match self.shared.lock().agents.get_mut(agent) {
-            Some(a) => {
-                a.unreported.add(&Amounts {
-                    tokens,
-                    cost,
-                    tool_calls: 0,
-                });
-                a.running_low()
+        let mut low = Vec::new();
+        self.shared.each_lease(agent, |name, lease, fleet| {
+            lease.unreported.add(&Amounts {
+                tokens: if fleet { 0 } else { tokens },
+                cost,
+                tool_calls: 0,
+            });
+            if lease.running_low() {
+                low.push(name.to_string());
             }
-            None => false,
-        };
-        if low {
-            self.shared.urge(agent);
+        });
+        for name in low {
+            self.shared.urge(&name);
         }
     }
 
@@ -565,7 +633,7 @@ impl BudgetStore for LeasedBudgets {
             tool_calls: 1,
             ..Amounts::default()
         };
-        Ok(self.shared.reserve(agent, need, true))
+        Ok(self.shared.reserve(agent, need, true, false))
     }
 
     fn commit_tool_call(&self, agent: &str, id: ReservationId) {
@@ -599,6 +667,15 @@ impl BudgetStore for LeasedBudgets {
         let mut rounds = self.shared.rounds.subscribe();
         rounds.borrow_and_update();
         self.shared.urge(agent);
+        let fleet_waiting = self
+            .shared
+            .lock()
+            .agents
+            .get(FLEET_BUDGET)
+            .is_some_and(|f| f.waiting != Amounts::default());
+        if fleet_waiting {
+            self.shared.urge(FLEET_BUDGET);
+        }
         tokio::time::timeout(timeout, rounds.changed())
             .await
             .is_ok_and(|r| r.is_ok())
