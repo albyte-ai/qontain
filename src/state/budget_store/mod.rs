@@ -14,7 +14,7 @@ pub use memory::MemoryBackend;
 #[cfg(feature = "budget-redis")]
 pub use redis::RedisBackend;
 
-use super::usage::{ReservationId, UsageStore};
+use super::usage::{EgressLimits, ReservationId, UsageStore};
 use crate::spec::Budget;
 use anyhow::Result;
 use std::time::Duration;
@@ -29,6 +29,9 @@ pub enum Reserve {
     /// The shared budget cannot be reached, and this broker's lease has
     /// expired: nothing may be admitted.
     Unavailable,
+    /// The aggregate cost ceiling (or this broker's lease of it) does not
+    /// cover the request: the circuit breaker trips.
+    CeilingReached,
 }
 
 impl From<Option<ReservationId>> for Reserve {
@@ -41,18 +44,26 @@ impl From<Option<ReservationId>> for Reserve {
 #[async_trait::async_trait]
 pub trait BudgetStore: Send + Sync {
     /// Reserve a request's estimate against the agent's token and cost
-    /// ceilings, until [`Self::release_egress`].
+    /// ceilings (if it has a budget) and the aggregate cost ceiling (if
+    /// any), until [`Self::release_egress`].
     fn try_reserve_egress(
         &self,
         agent: &str,
-        budget: &Budget,
+        budget: Option<&Budget>,
         est_tokens: u64,
         est_cost: f64,
     ) -> Result<Reserve>;
 
-    /// Hold an estimate without a check, for a request let through over
-    /// budget (`on_exceed: warn`).
-    fn force_reserve_egress(&self, agent: &str, est_tokens: u64, est_cost: f64) -> ReservationId;
+    /// Hold an estimate without the agent's budget check, for a request let
+    /// through over budget (`on_exceed: warn`). The aggregate cost ceiling
+    /// still applies.
+    fn force_reserve_egress(&self, agent: &str, est_tokens: u64, est_cost: f64) -> Result<Reserve>;
+
+    /// Whether egress is admitted against an aggregate cost ceiling, so
+    /// every agent's requests are reserved, budgeted or not.
+    fn has_ceiling(&self) -> bool {
+        false
+    }
 
     fn refresh_egress(&self, agent: &str, id: ReservationId) -> bool;
 
@@ -89,24 +100,24 @@ impl BudgetStore for UsageStore {
     fn try_reserve_egress(
         &self,
         agent: &str,
-        budget: &Budget,
+        budget: Option<&Budget>,
         est_tokens: u64,
         est_cost: f64,
     ) -> Result<Reserve> {
-        Ok(self
-            .try_reserve_egress_in(
-                agent,
-                budget.period,
-                budget.max_tokens,
-                budget.max_cost_usd,
-                est_tokens,
-                est_cost,
-            )?
-            .into())
+        let limits = budget.map(|b| EgressLimits {
+            period: b.period,
+            max_tokens: b.max_tokens,
+            max_cost: b.max_cost_usd,
+        });
+        self.reserve_egress(agent, limits, est_tokens, est_cost)
     }
 
-    fn force_reserve_egress(&self, agent: &str, est_tokens: u64, est_cost: f64) -> ReservationId {
-        UsageStore::force_reserve_egress(self, agent, est_tokens, est_cost)
+    fn force_reserve_egress(&self, agent: &str, est_tokens: u64, est_cost: f64) -> Result<Reserve> {
+        self.reserve_egress(agent, None, est_tokens, est_cost)
+    }
+
+    fn has_ceiling(&self) -> bool {
+        self.has_cost_ceiling()
     }
 
     fn refresh_egress(&self, agent: &str, id: ReservationId) -> bool {
@@ -134,8 +145,9 @@ impl BudgetStore for UsageStore {
     }
 }
 
-/// Reserve with `attempt`; while it finds the budget exhausted, wait for
-/// top-ups and retry, for up to the store's [`BudgetStore::top_up_wait`].
+/// Reserve with `attempt`; while it finds the budget or the ceiling
+/// exhausted, wait for top-ups and retry, for up to the store's
+/// [`BudgetStore::top_up_wait`].
 pub async fn reserve_waiting(
     store: &dyn BudgetStore,
     agent: &str,
@@ -145,7 +157,7 @@ pub async fn reserve_waiting(
     loop {
         let reserved = attempt()?;
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if reserved != Reserve::Exhausted
+        if !matches!(reserved, Reserve::Exhausted | Reserve::CeilingReached)
             || left.is_zero()
             || !store.wait_for_budget(agent, left).await
         {
@@ -272,6 +284,10 @@ pub struct Report<'a> {
     pub release: bool,
     /// The group's aggregate cost ceiling, for the fleet breaker.
     pub fleet_ceiling: Option<f64>,
+    /// Add `used.cost` to the group's committed spend. False for the
+    /// ceiling's own budget ([`FLEET_BUDGET`]), whose usage the agents'
+    /// reports count already.
+    pub fleet_spend: bool,
 }
 
 /// The store's answer to a report.
@@ -326,6 +342,11 @@ pub trait LeaseBackend: Send + Sync {
     /// Read the group's breaker, setting it first if `set` is given.
     async fn fleet(&self, group: &str, set: Option<bool>) -> Result<Fleet>;
 }
+
+/// The budget name of a group's aggregate cost ceiling, leased like an
+/// agent's cost budget. Agent names start with a letter or digit, so it
+/// never names an agent.
+pub const FLEET_BUDGET: &str = "__fleet__";
 
 /// The store key of one agent's budget in a group.
 pub fn budget_key(group: &str, agent: &str) -> String {

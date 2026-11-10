@@ -5,7 +5,8 @@
 //! Keys, for agent `a` in group `g`: `qontain/g/a` (a hash: run, limits,
 //! committed usage), `qontain/g/a/leases` (a hash: broker id -> "tokens
 //! cost calls expiry_ms") and `qontain/g` (the group's breaker and
-//! committed spend). Leased totals are summed from the live leases on each
+//! committed spend). The group's cost ceiling is the budget of agent
+//! `__fleet__`. Leased totals are summed from the live leases on each
 //! update, so a broker that dies leaves nothing to drift.
 
 use super::memory::show_ceiling;
@@ -77,8 +78,11 @@ else
   redis.call('HSET', leases, ARGV[1],
     fmt(lease[1]) .. ' ' .. fmt(lease[2]) .. ' ' .. fmt(lease[3]) .. ' ' .. fmt(now + num(ARGV[3])))
 end
-local spent = num(redis.call('HGET', fleet, 'committed_cost')) + used[2]
-redis.call('HSET', fleet, 'committed_cost', fmt(spent))
+local spent = num(redis.call('HGET', fleet, 'committed_cost'))
+if ARGV[13] == '1' then
+  spent = spent + used[2]
+  redis.call('HSET', fleet, 'committed_cost', fmt(spent))
+end
 local ceiling = tonumber(ARGV[12])
 if ceiling and spent >= ceiling and redis.call('HGET', fleet, 'tripped') ~= '1' then
   redis.call('HSET', fleet, 'tripped', '1')
@@ -247,6 +251,7 @@ impl LeaseBackend for RedisBackend {
             .arg(report.want.tool_calls)
             .arg(if report.release { "1" } else { "0" })
             .arg(report.fleet_ceiling.map(f).unwrap_or_default())
+            .arg(if report.fleet_spend { "1" } else { "0" })
             .invoke_async(&mut self.conn.clone())
             .await?;
         match reply.first().map(String::as_str) {

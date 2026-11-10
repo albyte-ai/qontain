@@ -9,7 +9,7 @@ use proptest::prelude::*;
 use qontain::network::broker::{AgentPolicy, EgressBroker};
 use qontain::spec::{Budget, BudgetAction};
 use qontain::state::budget_store::{
-    Amounts, LeaseBackend, LeaseOptions, LeasedBudgets, MemoryBackend, Report,
+    Amounts, FLEET_BUDGET, LeaseBackend, LeaseOptions, LeasedBudgets, MemoryBackend, Report,
 };
 use qontain::state::usage::UsageStore;
 use std::net::SocketAddr;
@@ -41,10 +41,21 @@ impl Rng {
     }
 }
 
+/// claude-sonnet-4-5, nano-dollars per token.
+const INPUT_NANO_USD: u64 = 3000;
+const OUTPUT_NANO_USD: u64 = 15_000;
+
+/// What the provider billed: tokens, and their cost in nano-dollars.
+#[derive(Clone, Default)]
+struct Billed {
+    tokens: Arc<AtomicU64>,
+    nano_usd: Arc<AtomicU64>,
+}
+
 /// A provider that bills more input than the broker estimates (up to
 /// `overrun_pct` of the estimate) and counts every token it bills.
-async fn upstream(overrun_pct: u64, seed: u64) -> (SocketAddr, Arc<AtomicU64>) {
-    let billed = Arc::new(AtomicU64::new(0));
+async fn upstream(overrun_pct: u64, seed: u64) -> (SocketAddr, Billed) {
+    let billed = Billed::default();
     let rng = Arc::new(Mutex::new(Rng(seed | 1)));
     let counter = billed.clone();
     let app = axum::Router::new().route(
@@ -65,7 +76,11 @@ async fn upstream(overrun_pct: u64, seed: u64) -> (SocketAddr, Arc<AtomicU64>) {
                     )
                 };
                 let input = estimated_input + over;
-                billed.fetch_add(input + output, Ordering::SeqCst);
+                billed.tokens.fetch_add(input + output, Ordering::SeqCst);
+                billed.nano_usd.fetch_add(
+                    input * INPUT_NANO_USD + output * OUTPUT_NANO_USD,
+                    Ordering::SeqCst,
+                );
                 (
                     [("content-type", "application/json")],
                     format!(
@@ -141,6 +156,7 @@ struct Broker {
     leased: Arc<LeasedBudgets>,
     serve: tokio::task::JoinHandle<()>,
     stop: Arc<AtomicBool>,
+    breaker: Arc<AtomicBool>,
 }
 
 async fn broker(
@@ -148,11 +164,13 @@ async fn broker(
     backend: Arc<dyn LeaseBackend>,
     group: &str,
     budget: &Budget,
+    ceiling: Option<f64>,
     upstream: SocketAddr,
     dir: &std::path::Path,
 ) -> Broker {
     let path = dir.join(format!("broker-{i}.json"));
     let broker = EgressBroker::new_insecure_for_tests(UsageStore::with_path(path.clone()).unwrap());
+    let breaker = broker.breaker();
     let leased = Arc::new(
         LeasedBudgets::connect(
             backend,
@@ -161,8 +179,8 @@ async fn broker(
             &format!("broker-{i}"),
             "",
             options(),
-            None,
-            broker.breaker(),
+            ceiling,
+            breaker.clone(),
         )
         .await
         .unwrap(),
@@ -191,12 +209,16 @@ async fn broker(
             let _ = bound.serve().await;
         }),
         stop: Arc::new(AtomicBool::new(false)),
+        breaker,
     }
 }
 
 /// Responses by send time: (seconds since `start`, status).
 type Log = Arc<Mutex<Vec<(Duration, u16)>>>;
 
+/// Send requests through `broker` from `workers` tasks until it stops.
+/// Requests name a model when `priced`, so their estimates use its price
+/// and overruns cost money; otherwise they are priced at the highest rate.
 fn drive(
     broker: &Broker,
     upstream: SocketAddr,
@@ -204,6 +226,7 @@ fn drive(
     seed: u64,
     start: Instant,
     log: &Log,
+    priced: bool,
 ) {
     let url = format!(
         "http://{}/egress/127.0.0.1:{}/v1/messages",
@@ -217,8 +240,14 @@ fn drive(
             let client = reqwest::Client::new();
             while !stop.load(Ordering::SeqCst) {
                 let max_tokens = 50 + rng.below(450);
-                let pad = "x".repeat(100 + rng.below(MAX_BODY as u64 - 140) as usize);
-                let body = format!(r#"{{"max_tokens":{max_tokens},"pad":"{pad}"}}"#);
+                let model = if priced {
+                    r#""model":"claude-sonnet-4-5","#
+                } else {
+                    ""
+                };
+                let room = MAX_BODY - 140 - model.len();
+                let pad = "x".repeat(100 + rng.below(room as u64) as usize);
+                let body = format!(r#"{{{model}"max_tokens":{max_tokens},"pad":"{pad}"}}"#);
                 assert!(body.len() <= MAX_BODY);
                 let sent = start.elapsed();
                 let status = match client.post(&url).body(body).send().await {
@@ -238,8 +267,13 @@ fn drive(
     }
 }
 
-/// Usage the group has committed, read without taking a lease.
 async fn committed(backend: &dyn LeaseBackend, group: &str) -> Amounts {
+    committed_of(backend, group, AGENT).await
+}
+
+/// Usage the group has committed on budget `name`, read without taking a
+/// lease.
+async fn committed_of(backend: &dyn LeaseBackend, group: &str, name: &str) -> Amounts {
     let observe = Report {
         broker: "observer",
         run: "",
@@ -249,9 +283,10 @@ async fn committed(backend: &dyn LeaseBackend, group: &str) -> Amounts {
         slice: 0.0,
         release: true,
         fleet_ceiling: None,
+        fleet_spend: true,
     };
     backend
-        .report(group, AGENT, &observe)
+        .report(group, name, &observe)
         .await
         .unwrap()
         .unwrap()
@@ -286,9 +321,10 @@ async fn run_case(case: Case, backend: Arc<dyn LeaseBackend>, outage: &dyn Outag
         ..Budget::default()
     };
     let (up, billed) = upstream(case.overrun_pct, case.seed).await;
+    let billed = billed.tokens;
     let mut brokers = Vec::new();
     for i in 0..case.brokers {
-        brokers.push(broker(i, backend.clone(), &group, &budget, up, dir.path()).await);
+        brokers.push(broker(i, backend.clone(), &group, &budget, None, up, dir.path()).await);
     }
     let start = Instant::now();
     let log: Log = Arc::default();
@@ -300,6 +336,7 @@ async fn run_case(case: Case, backend: Arc<dyn LeaseBackend>, outage: &dyn Outag
             case.seed ^ i as u64,
             start,
             &log,
+            false,
         );
     }
     let spent = |share: f64| {
@@ -421,6 +458,117 @@ async fn run_case(case: Case, backend: Arc<dyn LeaseBackend>, outage: &dyn Outag
     );
 }
 
+#[derive(Debug, Clone)]
+struct CeilingCase {
+    brokers: usize,
+    cap: u32,
+    /// Dollars.
+    ceiling: f64,
+    overrun_pct: u64,
+    seed: u64,
+}
+
+/// N brokers drive an agent with no spend limit past the group's cost
+/// ceiling: committed spend stays within the ceiling plus the bound, the
+/// ceiling is reached, and every broker ends up tripped.
+async fn run_ceiling_case(case: CeilingCase, backend: Arc<dyn LeaseBackend>) {
+    let dir = tempfile::tempdir().unwrap();
+    let group = format!("prop-{}", uuid::Uuid::new_v4().simple());
+    let budget = Budget {
+        max_concurrent_requests: Some(case.cap),
+        ..Budget::default()
+    };
+    let (up, billed) = upstream(case.overrun_pct, case.seed).await;
+    let mut brokers = Vec::new();
+    for i in 0..case.brokers {
+        let b = broker(
+            i,
+            backend.clone(),
+            &group,
+            &budget,
+            Some(case.ceiling),
+            up,
+            dir.path(),
+        )
+        .await;
+        brokers.push(b);
+    }
+    let start = Instant::now();
+    let log: Log = Arc::default();
+    for (i, b) in brokers.iter().enumerate() {
+        let workers = case.cap as usize + 1;
+        drive(b, up, workers, case.seed ^ i as u64, start, &log, true);
+    }
+    wait_for(
+        "every broker tripped",
+        Duration::from_secs(60),
+        async || brokers.iter().all(|b| b.breaker.load(Ordering::SeqCst)),
+    )
+    .await;
+    for b in &brokers {
+        b.stop.store(true, Ordering::SeqCst);
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let client = reqwest::Client::new();
+    for b in &brokers {
+        let url = format!(
+            "http://{}/egress/127.0.0.1:{}/v1/messages",
+            b.addr,
+            up.port()
+        );
+        let r = client.post(&url).body(r#"{"max_tokens":1}"#).send().await;
+        assert_eq!(r.unwrap().status().as_u16(), 503, "{case:?}: tripped");
+        b.leased.shutdown().await;
+        b.serve.abort();
+    }
+
+    let committed = backend.fleet(&group, None).await.unwrap().committed_cost;
+    let leased = committed_of(&*backend, &group, FLEET_BUDGET).await.cost;
+    let billed = billed.nano_usd.load(Ordering::SeqCst) as f64 / 1e9;
+    let max_overrun = (MAX_BODY as u64 / 4 * case.overrun_pct / 100 * INPUT_NANO_USD) as f64 / 1e9;
+    // docs/operations.md: N brokers x every agent's max_concurrent_requests
+    // x the largest overrun of one request's estimate.
+    let bound = case.brokers as f64 * f64::from(case.cap) * max_overrun;
+    let statuses = log.lock().unwrap().iter().fold(
+        std::collections::BTreeMap::<u16, usize>::new(),
+        |mut m, (_, s)| {
+            *m.entry(*s).or_default() += 1;
+            m
+        },
+    );
+    eprintln!(
+        "{case:?}: ceiling {} committed {committed} (lease budget {leased}) billed {billed} \
+         bound {bound} statuses {statuses:?}",
+        case.ceiling
+    );
+    assert!(
+        committed <= case.ceiling + bound,
+        "{case:?}: committed {committed} > ceiling {} + bound {bound}",
+        case.ceiling
+    );
+    assert!(
+        (billed - committed).abs() < 1e-6 && (leased - committed).abs() < 1e-6,
+        "{case:?}: billed {billed}, committed {committed}, lease budget {leased}"
+    );
+    assert!(
+        billed >= case.ceiling * 0.5,
+        "{case:?}: only {billed} of {} spent",
+        case.ceiling
+    );
+}
+
+fn ceiling_case() -> impl Strategy<Value = CeilingCase> {
+    (2usize..=4, 1u32..=4, 0.5f64..1.5, 0u64..=100, any::<u64>()).prop_map(
+        |(brokers, cap, ceiling, overrun_pct, seed)| CeilingCase {
+            brokers,
+            cap,
+            ceiling,
+            overrun_pct,
+            seed,
+        },
+    )
+}
+
 fn case() -> impl Strategy<Value = Case> {
     (
         2usize..=4,
@@ -458,6 +606,11 @@ proptest! {
             run_case(case, memory.clone(), &*memory).await;
         });
     }
+
+    #[test]
+    fn brokers_sharing_an_in_process_store_stay_within_the_cost_ceiling_bound(case in ceiling_case()) {
+        runtime().block_on(run_ceiling_case(case, Arc::new(MemoryBackend::default())));
+    }
 }
 
 #[cfg(feature = "budget-redis")]
@@ -486,6 +639,18 @@ proptest! {
             )
             .unwrap();
             run_case(case, Arc::new(backend), &relay).await;
+        });
+    }
+
+    #[test]
+    fn brokers_sharing_redis_stay_within_the_cost_ceiling_bound(case in ceiling_case()) {
+        let Ok(url) = std::env::var("QONTAIN_TEST_REDIS_URL") else {
+            eprintln!("QONTAIN_TEST_REDIS_URL unset; skipping");
+            return Ok(());
+        };
+        runtime().block_on(async {
+            let backend = qontain::state::budget_store::RedisBackend::new(&url, None, None).unwrap();
+            run_ceiling_case(case, Arc::new(backend)).await;
         });
     }
 }

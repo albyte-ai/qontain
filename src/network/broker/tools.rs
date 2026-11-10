@@ -135,7 +135,8 @@ pub(super) async fn handle_tool(
                 "budget store unavailable: this broker cannot account for the call",
             );
         }
-        Ok(Reserve::Exhausted) => {
+        // Tool calls cost nothing, so no store reports the ceiling for one.
+        Ok(Reserve::Exhausted | Reserve::CeilingReached) => {
             tracing::warn!(%agent, %tool, "Tool denied: max_tool_calls reached");
             log(Outcome::DeniedBudget, serde_json::json!({"tool": tool}));
             return denied(
