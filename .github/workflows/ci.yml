@@ -61,6 +61,24 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all -- --check
 
+  # install.sh against a fake release on 127.0.0.1, under each shell it
+  # must run in (macOS ships /bin/dash too).
+  install:
+    name: Installer (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Lint the install scripts
+        if: runner.os == 'Linux'
+        run: shellcheck install.sh scripts/test-install.sh scripts/build-from-source.sh
+      - run: scripts/test-install.sh sh
+      - run: scripts/test-install.sh bash
+      - run: scripts/test-install.sh dash
+
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
