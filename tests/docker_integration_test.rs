@@ -55,7 +55,8 @@ async fn create_is_idempotent_over_stale_container() {
 /// instead of force-removing it.
 #[tokio::test]
 async fn an_unrelated_container_with_the_same_name_is_never_removed() {
-    use bollard::container::{Config, CreateContainerOptions};
+    use bollard::models::ContainerCreateBody;
+    use bollard::query_parameters::CreateContainerOptionsBuilder;
 
     let Some(docker) = backend().await else {
         eprintln!("SKIP: no docker daemon");
@@ -67,13 +68,10 @@ async fn an_unrelated_container_with_the_same_name_is_never_removed() {
     docker.ensure_image("busybox:latest").await.unwrap();
     client
         .create_container(
-            Some(CreateContainerOptions {
-                name,
-                platform: None,
-            }),
-            Config {
-                image: Some("busybox:latest"),
-                cmd: Some(vec!["sleep", "300"]),
+            Some(CreateContainerOptionsBuilder::new().name(name).build()),
+            ContainerCreateBody {
+                image: Some("busybox:latest".to_string()),
+                cmd: Some(vec!["sleep".to_string(), "300".to_string()]),
                 ..Default::default()
             },
         )
