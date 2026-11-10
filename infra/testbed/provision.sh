@@ -5,10 +5,21 @@
 set -euo pipefail
 
 LIBKRUNFW_VERSION=v5.6.2
+
+# A fresh instance runs dnf itself at boot (cloud-init, agent updates), and
+# a second dnf fails at once on the rpm lock instead of waiting for it.
+dnf_install() {
+  for _ in $(seq 30); do
+    dnf install -y -q "$@" > /tmp/dnf.log 2>&1 && return 0
+    grep -q "transaction lock" /tmp/dnf.log || { cat /tmp/dnf.log >&2; return 1; }
+    sleep 10
+  done
+  cat /tmp/dnf.log >&2; return 1
+}
 LIBKRUN_VERSION=v1.19.7
 
 # glibc-static: libkrun links its guest init statically.
-dnf install -y -q git gcc gcc-c++ make clang clang-devel llvm-devel glibc-devel glibc-static \
+dnf_install git gcc gcc-c++ make clang clang-devel llvm-devel glibc-devel glibc-static \
   libcap-ng-devel patchelf tar gzip python3 iptables-nft iproute strace >/dev/null
 
 sudo -u ec2-user bash -lc 'command -v cargo >/dev/null || curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal'
