@@ -28,6 +28,14 @@ cd sdk/python && PYTHONPATH=src python -m unittest discover -s tests
 cd sdk/typescript && npm install && npm run typecheck && npm test
 ```
 
+`scripts/build-from-source.sh` (or `./install.sh --from-source`) installs
+libkrun, builds qontain with microVM support and the `qontain-guest`
+helper, and installs both. `install.sh` itself is the release installer;
+`scripts/test-install.sh [shell]` tests it against a fake release served on
+127.0.0.1 (CI runs it under sh, bash and dash). Keep `install.sh` POSIX sh
+and shellcheck-clean, and its libkrun pins equal to
+`scripts/build-from-source.sh`'s (the test checks).
+
 The minimum supported Rust version is `rust-version` in Cargo.toml (1.89);
 the MSRV CI job builds with it.
 

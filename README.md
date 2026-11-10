@@ -63,9 +63,9 @@ tests each boundary around it, and `writer` receives its findings over a
 typed wire.
 
 ```bash
-git clone https://github.com/albyte-ai/qontain && cd qontain
-./install.sh
+curl -fsSL https://raw.githubusercontent.com/albyte-ai/qontain/main/install.sh | sh -s -- --microvm
 qontain doctor                                                 # what this host can run, and what to fix
+git clone https://github.com/albyte-ai/qontain && cd qontain
 sudo examples/governance-demo/run.sh "$(command -v qontain)"   # no sudo on macOS
 ```
 
@@ -85,28 +85,22 @@ and two short Python scripts.
 
 ### Installing
 
-`install.sh` builds qontain and its `qontain-guest` helper and installs both to
-`~/.local/bin` (`PREFIX=/usr/local` for system-wide). It needs a Rust toolchain
-([rustup](https://rustup.rs)). `--no-microvm` builds only the namespace sandbox
-on Linux, or the docker backend on macOS.
+```bash
+curl -fsSL https://raw.githubusercontent.com/albyte-ai/qontain/main/install.sh | sh
+```
 
-- **Linux** (Amazon Linux 2023, Fedora, Debian, Ubuntu; x86_64 or arm64):
-  builds libkrun 1.19.7 with libkrunfw 5.6.2, which needs sudo. microVMs need
-  `/dev/kvm`: bare metal, or nested virtualization such as EC2 C8i, M8i and
-  R8i. `qontain run` and `qontain compose up` run as root, for cgroups,
-  namespaces and iptables; the agents themselves run as an unprivileged uid
-  of their own. Without `/dev/kvm`, `isolation: microvm` agents are refused
-  (see the FAQ).
-- **macOS** (Apple Silicon, macOS 14+): installs libkrun from the
-  Homebrew (`brew install libkrun`) and signs
-  qontain with the hypervisor entitlement. No root is needed. See
-  [docs/macos.md](docs/macos.md).
+The installer downloads the release for your platform, checks it against the
+release's `SHA256SUMS`, and installs `qontain` and its `qontain-guest` helper
+to `~/.local/bin` without sudo. On Linux (x86_64, arm64) the default build has
+the namespace sandbox; `--microvm` adds microVMs and builds libkrun, which
+needs sudo and `/dev/kvm`. On macOS (Apple Silicon, macOS 14+) it installs
+libkrun from Homebrew and signs qontain for the hypervisor. `qontain run` and
+`qontain compose up` run as root on Linux; the agents run as an unprivileged
+uid of their own.
 
-Tagged releases also attach prebuilt Linux binaries for x86_64 and arm64
-(glibc 2.17+): `qontain` with the namespace sandbox, a `qontain-docker`
-build that adds the docker backend, and `qontain-guest`, with
-`SHA256SUMS`. They have no microVM support, which links against libkrun:
-use `./install.sh` for that.
+[INSTALL.md](INSTALL.md) covers requirements, options, verifying downloads,
+upgrading, uninstalling, building from source (`./install.sh --from-source`)
+and troubleshooting.
 
 ## Usage
 
@@ -455,7 +449,7 @@ does not fall back on a missing tag or an invalid image.
 
 ## Documentation
 
-[Features](docs/features.md) · [Operations](docs/operations.md) ·
+[Install](INSTALL.md) · [Features](docs/features.md) · [Operations](docs/operations.md) ·
 [macOS](docs/macos.md) · [macOS design](docs/design/macos-microvm.md) ·
 [Multi-broker budgets (proposal)](docs/design/multi-node-budgets.md) ·
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)

@@ -6,7 +6,8 @@
 #   scripts/macos-e2e.sh --skip-setup  run checks against an existing build
 #
 # Setup installs libkrun and libkrunfw from Homebrew core and the
-# aarch64-unknown-linux-musl Rust target. On Linux the same checks run against
+# aarch64-unknown-linux-musl Rust target, and builds and signs in place as
+# scripts/build-from-source.sh does, without installing anything. On Linux the same checks run against
 # vsock-only VMs, given QONTAIN and QONTAIN_GUEST, which is how this script is
 # tested without a Mac; there the VMM runs in the native sandbox, so the
 # script needs root, and it also checks that confinement.

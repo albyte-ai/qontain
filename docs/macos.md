@@ -41,8 +41,11 @@ codesign --force --sign - --entitlements packaging/macos/qontain.entitlements ta
 On Linux, `QONTAIN_MICROVM_NETWORK=vsock` runs microVMs the same way. It is
 for testing the macOS model on a Linux host, not a hardened Linux mode.
 
-`./install.sh` does all of this; it expects libkrun 1.19.8 and libkrunfw
-5.6.2, the versions qontain is tested with on macOS. libkrun used to come
+`./install.sh --from-source` does the same from a clone. The release
+installer ([INSTALL.md](../INSTALL.md)) installs libkrun the same way and
+signs the prebuilt binary with the entitlements shipped in its archive.
+Both expect libkrun 1.19.8 and libkrunfw 5.6.2, the versions qontain is
+tested with on macOS. libkrun used to come
 from the `slp/krun` tap; if it is still installed from there, Homebrew
 refuses the core formula: run `brew uninstall libkrun libkrunfw` (and
 `brew untap slp/krun`) first. To remove everything afterwards:

@@ -29,6 +29,11 @@ uv venv .venv && uv pip install --python .venv/bin/python aws-cdk-lib constructs
 CDK CLI (npm) is not required. Tear down with
 `aws cloudformation delete-stack --stack-name QontainKvmTestbed`.
 
+`provision.sh` installs libkrun and Rust on a fresh instance; build qontain
+there from a clone with `scripts/build-from-source.sh` (what
+`./install.sh --from-source` runs), not the release installer, so the
+checks run against the code under test.
+
 On the instance, libkrun needs `glibc-static` to build its guest init, and
 libkrunfw installs to `/usr/local/lib/x86_64-linux-gnu`, which must be on the
 loader path.

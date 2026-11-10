@@ -134,8 +134,8 @@ first commit.
 - Python, TypeScript and Rust SDKs with typed refusal errors.
 - `install.sh`, the governance demo, arm64 Linux and macOS support.
 - `QONTAIN_HOME` to name the state directory explicitly.
-- A tag-triggered release workflow publishing Linux binaries (native
-  sandbox and docker variants, plus `qontain-guest`) with `SHA256SUMS`.
+- A tag-triggered release workflow publishing release archives,
+  `install.sh`, `SHA256SUMS` and build provenance attestations.
 - Broker-held credentials (`permissions.network.credentials`): the broker
   drops the credentials an agent sends to a host and sets the operator's,
   read from qontain's environment or a file. A `from_file` key is re-read
@@ -200,6 +200,19 @@ first commit.
 
 ### Changed
 
+- **Breaking:** `install.sh` installs a GitHub release instead of building
+  the checkout: it downloads the archive for the host, checks it against
+  `SHA256SUMS` (and with `--verify-provenance`, its build attestation), and
+  installs `qontain` and `qontain-guest` to `~/.local/bin`
+  (`QONTAIN_INSTALL_DIR`) without sudo. `--microvm` (the default on macOS)
+  installs libkrun. The source build moved to `scripts/build-from-source.sh`
+  (`./install.sh --from-source`), which honours `QONTAIN_INSTALL_DIR`.
+  See [INSTALL.md](INSTALL.md).
+- Release archives are `qontain-<version>-<target>.tar.gz` for x86_64 and
+  aarch64 Linux and Apple Silicon macOS, each with `qontain-guest`, plus
+  `qontain-microvm-<version>-<target>.tar.gz` Linux builds with microVM
+  support (glibc 2.34+, libkrun on the host). The docker variant is no
+  longer published; build it from source with `--features docker`.
 - macOS installs take libkrun and libkrunfw from Homebrew core, where they
   now live, instead of the `slp/krun` tap, and expect libkrun 1.19.8, the
   version core ships and the macOS suite passes with. Linux still builds
