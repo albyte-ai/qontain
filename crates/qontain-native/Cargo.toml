@@ -12,7 +12,7 @@ homepage.workspace = true
 [dependencies]
 anyhow = "1"
 libc = "0.2"
-nix = { version = "0.29", features = ["sched", "mount", "signal", "user", "fs", "hostname"] }
+nix = { version = "0.31", features = ["sched", "mount", "signal", "user", "fs", "hostname"] }
 qontain-firewall = { version = "0.1.0", path = "../qontain-firewall" }
 seccompiler = "0.4"
 tracing = "0.1"
