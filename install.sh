@@ -45,13 +45,17 @@ install_libkrun_linux() {
     return
   fi
   say "installing build dependencies"
+  # Any curl will do; asking for the full one where curl-minimal is
+  # installed (Amazon Linux 2023) is a package conflict that stops dnf.
+  local curl=()
+  command -v curl > /dev/null || curl=(curl)
   if command -v dnf > /dev/null; then
     sudo dnf install -y -q git gcc make clang clang-devel llvm-devel glibc-static \
-      libcap-ng-devel patchelf tar gzip curl pkgconf-pkg-config
+      libcap-ng-devel patchelf tar gzip pkgconf-pkg-config ${curl[@]+"${curl[@]}"}
   elif command -v apt-get > /dev/null; then
     sudo apt-get update -qq
     sudo apt-get install -y -qq git gcc make clang libclang-dev llvm-dev libc6-dev \
-      libcap-ng-dev patchelf tar gzip curl pkg-config
+      libcap-ng-dev patchelf tar gzip pkg-config ${curl[@]+"${curl[@]}"}
   else
     die "no dnf or apt-get; install libkrun $LIBKRUN_VERSION yourself, or use --no-microvm"
   fi
