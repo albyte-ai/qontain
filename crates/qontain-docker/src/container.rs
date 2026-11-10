@@ -1,14 +1,15 @@
 use anyhow::Result;
 use bollard::Docker;
-use bollard::container::{
-    Config, CreateContainerOptions, ListContainersOptions, LogsOptions, RemoveContainerOptions,
-    StartContainerOptions, StopContainerOptions,
-};
+use bollard::container::LogOutput;
 use bollard::models::{
-    HostConfig, Mount, MountBindOptions, MountBindOptionsPropagationEnum, MountTypeEnum,
-    PortBinding, PortMap,
+    ContainerCreateBody, HostConfig, Mount, MountBindOptions, MountBindOptionsPropagationEnum,
+    MountType, NetworkCreateRequest, PortBinding, PortMap,
 };
-use bollard::network::CreateNetworkOptions;
+use bollard::query_parameters::{
+    CreateContainerOptionsBuilder, CreateImageOptionsBuilder, InspectNetworkOptions,
+    KillContainerOptions, ListContainersOptionsBuilder, LogsOptionsBuilder,
+    RemoveContainerOptionsBuilder, StartContainerOptions, StopContainerOptionsBuilder,
+};
 use std::collections::HashMap;
 use tokio_stream::StreamExt;
 
@@ -107,10 +108,7 @@ impl DockerBackend {
             return Ok(());
         }
         tracing::info!(image, "Pulling image");
-        let options = bollard::image::CreateImageOptions {
-            from_image: image,
-            ..Default::default()
-        };
+        let options = CreateImageOptionsBuilder::new().from_image(image).build();
         let mut progress = self.client.create_image(Some(options), None, None);
         while let Some(step) = progress.next().await {
             step.map_err(|e| anyhow::anyhow!("Failed to pull {}: {}", image, e))?;
@@ -134,10 +132,9 @@ impl DockerBackend {
     ) -> Result<RunningContainer> {
         self.ensure_image(&config.image).await?;
         let container_config = container_config(config, hardening);
-        let options = CreateContainerOptions {
-            name: &config.name,
-            platform: None,
-        };
+        let options = CreateContainerOptionsBuilder::new()
+            .name(&config.name)
+            .build();
 
         // Reap a stale container of ours with this name first: crashed or
         // SIGKILL'd runs skip teardown, and every restart would then fail
@@ -163,7 +160,7 @@ impl DockerBackend {
             .map_err(|e| anyhow::anyhow!("Failed to create container '{}': {}", config.name, e))?;
 
         self.client
-            .start_container(&response.id, None::<StartContainerOptions<String>>)
+            .start_container(&response.id, None::<StartContainerOptions>)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to start container '{}': {}", config.name, e))?;
 
@@ -181,7 +178,8 @@ impl DockerBackend {
     }
 
     pub async fn stop(&self, container_id: &str, timeout_secs: i64) -> Result<()> {
-        let options = StopContainerOptions { t: timeout_secs };
+        let t = timeout_secs.clamp(i32::MIN.into(), i32::MAX.into()) as i32;
+        let options = StopContainerOptionsBuilder::new().t(t).build();
 
         self.client
             .stop_container(container_id, Some(options))
@@ -193,10 +191,7 @@ impl DockerBackend {
     }
 
     pub async fn remove(&self, container_id: &str, force: bool) -> Result<()> {
-        let options = RemoveContainerOptions {
-            force,
-            ..Default::default()
-        };
+        let options = RemoveContainerOptionsBuilder::new().force(force).build();
 
         self.client
             .remove_container(container_id, Some(options))
@@ -216,18 +211,24 @@ impl DockerBackend {
 
         // Reuse if it already exists with the same isolation (idempotent
         // across restarts); replace a leftover with different isolation.
-        if let Ok(existing) = self.client.inspect_network::<String>(&name, None).await {
+        if let Ok(existing) = self
+            .client
+            .inspect_network(&name, None::<InspectNetworkOptions>)
+            .await
+        {
             if existing.internal.unwrap_or(false) == internal {
                 return Ok(name);
             }
             let _ = self.client.remove_network(&name).await;
         }
 
-        let options = CreateNetworkOptions {
+        let options = NetworkCreateRequest {
             name: name.clone(),
-            driver: "bridge".to_string(),
-            internal,
-            check_duplicate: true,
+            driver: Some("bridge".to_string()),
+            internal: Some(internal),
+            attachable: Some(false),
+            ingress: Some(false),
+            enable_ipv6: Some(false),
             ..Default::default()
         };
         self.client
@@ -243,7 +244,7 @@ impl DockerBackend {
     pub async fn network_gateway(&self, name: &str) -> Result<Option<String>> {
         let network = self
             .client
-            .inspect_network::<String>(name, None)
+            .inspect_network(name, None::<InspectNetworkOptions>)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to inspect network '{}': {}", name, e))?;
         Ok(network
@@ -258,7 +259,7 @@ impl DockerBackend {
     pub async fn network_bridge(&self, name: &str) -> Result<String> {
         let network = self
             .client
-            .inspect_network::<String>(name, None)
+            .inspect_network(name, None::<InspectNetworkOptions>)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to inspect network '{}': {}", name, e))?;
         if let Some(bridge) = network
@@ -284,10 +285,7 @@ impl DockerBackend {
 
     pub async fn kill(&self, container_id: &str) -> Result<()> {
         self.client
-            .kill_container(
-                container_id,
-                None::<bollard::container::KillContainerOptions<String>>,
-            )
+            .kill_container(container_id, None::<KillContainerOptions>)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to kill container: {}", e))?;
 
@@ -295,12 +293,11 @@ impl DockerBackend {
     }
 
     pub async fn logs(&self, container_id: &str, tail: u64) -> Result<Vec<String>> {
-        let options = LogsOptions::<String> {
-            stdout: true,
-            stderr: true,
-            tail: tail.to_string(),
-            ..Default::default()
-        };
+        let options = LogsOptionsBuilder::new()
+            .stdout(true)
+            .stderr(true)
+            .tail(&tail.to_string())
+            .build();
 
         let mut stream = self.client.logs(container_id, Some(options));
         let mut lines = Vec::new();
@@ -316,16 +313,15 @@ impl DockerBackend {
     /// the container exits.
     pub async fn stream_logs(&self, container_id: &str) -> Result<()> {
         use std::io::Write;
-        let options = LogsOptions::<String> {
-            follow: true,
-            stdout: true,
-            stderr: true,
-            ..Default::default()
-        };
+        let options = LogsOptionsBuilder::new()
+            .follow(true)
+            .stdout(true)
+            .stderr(true)
+            .build();
         let mut stream = self.client.logs(container_id, Some(options));
         while let Some(Ok(output)) = stream.next().await {
             match output {
-                bollard::container::LogOutput::StdErr { message } => {
+                LogOutput::StdErr { message } => {
                     let _ = std::io::stderr().write_all(&message);
                 }
                 other => {
@@ -345,10 +341,9 @@ impl DockerBackend {
             filters.insert("label", vec![label_filter]);
         }
 
-        let options = ListContainersOptions {
-            filters,
-            ..Default::default()
-        };
+        let options = ListContainersOptionsBuilder::new()
+            .filters(&filters)
+            .build();
 
         let containers = self
             .client
@@ -368,7 +363,7 @@ impl DockerBackend {
                     .to_string(),
                 image: c.image.unwrap_or_default(),
                 status: c.status.unwrap_or_default(),
-                state: c.state.unwrap_or_default(),
+                state: c.state.map(|s| s.to_string()).unwrap_or_default(),
             });
         }
 
@@ -421,8 +416,11 @@ fn non_empty(items: &[String]) -> Option<Vec<String>> {
 }
 
 /// The create request for `config`, hardened.
-fn container_config(config: &DockerContainerConfig, hardening: &DockerHardening) -> Config<String> {
-    Config {
+fn container_config(
+    config: &DockerContainerConfig,
+    hardening: &DockerHardening,
+) -> ContainerCreateBody {
+    ContainerCreateBody {
         image: Some(config.image.clone()),
         cmd: non_empty(&config.command),
         env: non_empty(&config.env),
@@ -462,16 +460,11 @@ fn host_config(config: &DockerContainerConfig, hardening: &DockerHardening) -> H
     }
 }
 
-fn exposed_ports(config: &DockerContainerConfig) -> HashMap<String, HashMap<(), ()>> {
+fn exposed_ports(config: &DockerContainerConfig) -> Vec<String> {
     config
         .ports
         .iter()
-        .map(|port| {
-            (
-                format!("{}/{}", port.container_port, port.protocol),
-                HashMap::new(),
-            )
-        })
+        .map(|port| format!("{}/{}", port.container_port, port.protocol))
         .collect()
 }
 
@@ -498,7 +491,7 @@ fn mounts(config: &DockerContainerConfig) -> Vec<Mount> {
         .volumes
         .iter()
         .map(|v| Mount {
-            typ: Some(MountTypeEnum::BIND),
+            typ: Some(MountType::BIND),
             source: Some(v.host_path.clone()),
             target: Some(v.container_path.clone()),
             read_only: Some(v.read_only),
@@ -621,7 +614,7 @@ mod tests {
         assert_eq!(mounts[0].read_only, Some(true));
         assert_eq!(mounts[1].read_only, Some(false));
         for mount in &mounts {
-            assert_eq!(mount.typ, Some(MountTypeEnum::BIND));
+            assert_eq!(mount.typ, Some(MountType::BIND));
             let options = mount.bind_options.as_ref().unwrap();
             assert_eq!(
                 options.propagation,
@@ -636,7 +629,7 @@ mod tests {
         let binding = &bindings["80/tcp"].as_ref().unwrap()[0];
         assert_eq!(binding.host_ip.as_deref(), Some("127.0.0.1"));
         assert_eq!(binding.host_port.as_deref(), Some("8080"));
-        assert!(exposed_ports(&config()).contains_key("80/tcp"));
+        assert!(exposed_ports(&config()).contains(&"80/tcp".to_string()));
     }
 
     #[test]
