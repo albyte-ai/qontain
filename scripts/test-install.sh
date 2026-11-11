@@ -124,10 +124,13 @@ base_path=$PATH
 out=$work/out
 # Run a command in the work dir as on Linux x86_64, with HOME in the work
 # dir; with_args runs the installer, given VAR=value words, --, its args.
+# One PATH only: BSD env (macOS) keeps the first of two PATH= words, GNU
+# env the last.
+inst_path=
 inst() {
   set +e
   cd "$work"
-  env HOME="$work/home" PATH="$work/fake/base:$base_path" \
+  env HOME="$work/home" PATH="${inst_path:-$work/fake/base:$base_path}" \
     QONTAIN_DOWNLOAD_BASE="$url/rel" QONTAIN_TEST_UNAME_S=Linux QONTAIN_TEST_UNAME_M=x86_64 \
     "$@" > "$out" 2>&1
   status=$?
@@ -136,14 +139,19 @@ inst() {
 with_args() { # VAR=value... -- installer args...
   set +e
   vars=
+  inst_path=
   while [ $# -gt 0 ] && [ "$1" != -- ]; do
-    vars="$vars $1"
+    case $1 in
+      PATH=*) inst_path=${1#PATH=} ;;
+      *) vars="$vars $1" ;;
+    esac
     shift
   done
   [ $# -gt 0 ] && shift
   set -e
   # shellcheck disable=SC2086 # vars is a list of VAR=value words
   inst $vars "$shell" "$installer" "$@"
+  inst_path=
 }
 has() { grep -qF -- "$1" "$out"; }
 explain() { sed 's/^/     | /' "$out"; }
