@@ -6,7 +6,7 @@
 #   scripts/build-from-source.sh --no-microvm   native sandbox only (Linux) or docker backend (macOS)
 #
 # Installs qontain and its qontain-guest helper to $QONTAIN_INSTALL_DIR, else
-# $bindir (default ~/.local/bin). Linux: Amazon Linux 2023, Fedora, Debian and Ubuntu
+# $bindir (default ~/.local/bin). Linux: Fedora, RHEL-compatible distributions, Debian and Ubuntu
 # on x86_64 or arm64; libkrun is built from a pinned release, so this asks for
 # sudo. macOS: Apple Silicon with Homebrew; libkrun comes from Homebrew core.
 set -euo pipefail
@@ -49,7 +49,7 @@ install_libkrun_linux() {
   fi
   say "installing build dependencies"
   # Any curl will do; asking for the full one where curl-minimal is
-  # installed (Amazon Linux 2023) is a package conflict that stops dnf.
+  # installed (some dnf-based distributions) is a package conflict that stops dnf.
   local curl=()
   command -v curl > /dev/null || curl=(curl)
   if command -v dnf > /dev/null; then

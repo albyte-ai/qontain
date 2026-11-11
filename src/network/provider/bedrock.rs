@@ -1,4 +1,4 @@
-//! Amazon Bedrock Converse: `usage` has `inputTokens`, `outputTokens` and
+//! Bedrock Converse: `usage` has `inputTokens`, `outputTokens` and
 //! the prompt-cache counters. InvokeModel returns the model vendor's own
 //! shape (Anthropic's for Claude), read by that vendor's provider.
 
@@ -36,7 +36,7 @@ impl Provider for BedrockConverse {
         })
     }
 
-    /// Amazon's own models. Other vendors' models on Bedrock are priced
+    /// Bedrock's own Nova models. Other vendors' models on Bedrock are priced
     /// under their own ids.
     fn prices(&self) -> &'static [ModelPrice] {
         PRICES
