@@ -370,11 +370,13 @@ pub(crate) fn read_byte(fd: RawFd) -> Result<(), i32> {
 /// (listeners of other agents' port forwards) and other sandboxes' setup
 /// pipes for its whole life; close-on-exec does not help it.
 /// Async-signal-safe.
-pub(crate) fn close_fds_except<const N: usize>(mut keep: [RawFd; N]) {
+pub(crate) fn close_fds_except<const N: usize>(keep: [RawFd; N]) {
+    // A negative entry keeps nothing; cast, it would have wrapped to the
+    // top of the range and the next bound past it to 0.
+    let mut keep = keep.map(|fd| u32::try_from(fd).unwrap_or(0));
     keep.sort_unstable();
     let mut low: u32 = 3;
     for fd in keep {
-        let fd = fd as u32;
         if fd >= low {
             close_range(low, fd - 1);
             low = fd + 1;
@@ -532,7 +534,7 @@ mod tests {
         );
         match unsafe { libc::fork() } {
             0 => {
-                close_fds_except([keep, 1]);
+                close_fds_except([keep, -1, 1, keep]);
                 let open = |fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0;
                 let ok = open(keep) && open(1) && open(2) && gone.iter().all(|&fd| !open(fd));
                 unsafe { libc::_exit(if ok { 0 } else { 1 }) }

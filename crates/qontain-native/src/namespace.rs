@@ -156,17 +156,8 @@ pub(crate) fn become_namespace_root() -> Result<(), Fail> {
 /// the bounding or ambient sets, then the gid and uid. Async-signal-safe.
 /// Changing uid from 0 clears the permitted and effective sets.
 pub(crate) fn become_workload_user(uid: u32, gid: u32) -> Result<(), Fail> {
+    drop_bounding_and_ambient_capabilities()?;
     unsafe {
-        for cap in 0..=63 {
-            libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0);
-        }
-        libc::prctl(
-            libc::PR_CAP_AMBIENT,
-            libc::PR_CAP_AMBIENT_CLEAR_ALL,
-            0,
-            0,
-            0,
-        );
         child::check(libc::setgroups(0, std::ptr::null()), Stage::SetGroups)?;
         child::check(libc::setresgid(gid, gid, gid), Stage::SetGid)?;
         child::check(libc::setresuid(uid, uid, uid), Stage::SetUid)?;
@@ -176,6 +167,42 @@ pub(crate) fn become_workload_user(uid: u32, gid: u32) -> Result<(), Fail> {
         if libc::getgroups(0, std::ptr::null_mut()) != 0 {
             return Err(Fail(Stage::SetGroups, libc::EPERM));
         }
+    }
+    Ok(())
+}
+
+/// The highest capability number a 64-bit capability set can hold; the
+/// kernel answers EINVAL for those above its own last one.
+const LAST_CAPABILITY: libc::c_int = 63;
+
+/// Empty the bounding set, so no exec can gain a capability from a file,
+/// and the ambient set. A kernel without ambient capabilities (before 4.3)
+/// has none to clear.
+fn drop_bounding_and_ambient_capabilities() -> Result<(), Fail> {
+    let stage = Stage::DropCapabilities;
+    for cap in 0..=LAST_CAPABILITY {
+        // SAFETY: PR_CAPBSET_DROP takes integer arguments only.
+        if unsafe { libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) } == 0 {
+            continue;
+        }
+        match child::errno() {
+            // Past the kernel's last capability.
+            libc::EINVAL => break,
+            errno => return Err(Fail(stage, errno)),
+        }
+    }
+    // SAFETY: as above.
+    let cleared = unsafe {
+        libc::prctl(
+            libc::PR_CAP_AMBIENT,
+            libc::PR_CAP_AMBIENT_CLEAR_ALL,
+            0,
+            0,
+            0,
+        )
+    };
+    if cleared != 0 && child::errno() != libc::EINVAL {
+        return Err(Fail::last(stage));
     }
     Ok(())
 }
@@ -210,6 +237,32 @@ mod tests {
         assert!(lowest_lease > highest_slot);
         let top = IdMap::for_lease(u8::MAX);
         assert!(top.host_id(ID_MAP_SIZE - 1).unwrap() < u32::MAX - 1);
+    }
+
+    #[test]
+    fn without_capabilities_the_bounding_set_cannot_be_emptied_and_that_is_an_error() {
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("SKIP: as host root the drop succeeds");
+            return;
+        }
+        match unsafe { libc::fork() } {
+            0 => {
+                let code = match become_workload_user(1000, 1000) {
+                    Err(Fail(Stage::DropCapabilities, libc::EPERM)) => 0,
+                    _ => 1,
+                };
+                unsafe { libc::_exit(code) }
+            }
+            pid => {
+                let mut status = 0;
+                unsafe { libc::waitpid(pid, &mut status, 0) };
+                assert_eq!(
+                    child::exit_code(status),
+                    0,
+                    "the failed drop went unnoticed"
+                );
+            }
+        }
     }
 
     #[test]

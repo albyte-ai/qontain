@@ -134,8 +134,12 @@ pub(crate) fn supervise(reporter: Reporter, spawn: impl FnOnce()) -> ! {
     if pid < 0 {
         reporter.fail(Fail::last(Stage::Fork));
     }
+    // A supervisor left with every capability of the namespace is not
+    // confined as designed: stop rather than run on.
+    if let Err(errno) = drop_capabilities_but_kill() {
+        reporter.fail(Fail(Stage::DropCapabilities, errno));
+    }
     reporter.close();
-    let _ = drop_capabilities_but_kill();
 
     FORWARD_TO.store(pid, Ordering::Relaxed);
     for signal in STOP_SIGNALS {
@@ -299,6 +303,11 @@ mod tests {
             // processes holding the test harness's output pipe.
             let die_with_parent = || unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
             die_with_parent();
+            // A user namespace of their own, where the supervisors hold the
+            // capabilities they drop, as in the sandbox.
+            if unsafe { libc::unshare(libc::CLONE_NEWUSER) } != 0 {
+                unsafe { libc::_exit(1) };
+            }
             supervise(reporter, move || {
                 die_with_parent();
                 unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
@@ -342,12 +351,31 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
         assert_eq!(code, 42);
-        // The supervisor and the workload both closed the report pipe.
-        assert!(
-            child::collect_reports(&report.read, child::SETUP_TIMEOUT)
-                .unwrap()
-                .fatal
-                .is_none()
+        // The supervisors and the workload closed the report pipe without
+        // reporting a failure.
+        let reports = child::collect_reports(&report.read, child::SETUP_TIMEOUT).unwrap();
+        assert!(reports.fatal.is_none() && reports.warnings.is_empty());
+    }
+
+    #[test]
+    fn a_supervisor_that_cannot_drop_its_capabilities_stops() {
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("SKIP: as host root the drop succeeds");
+            return;
+        }
+        let report = Pipe::new().unwrap();
+        let reporter = Reporter::new(&report.write);
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            supervise(reporter, || unsafe { libc::_exit(0) });
+        }
+        drop(report.write);
+        let mut process = Process::new(pid);
+        assert_eq!(process.wait().unwrap(), child::EXIT_SETUP_FAILED);
+        let reports = child::collect_reports(&report.read, child::SETUP_TIMEOUT).unwrap();
+        assert_eq!(
+            reports.fatal,
+            Some(Fail(Stage::DropCapabilities, libc::EPERM))
         );
     }
 }
