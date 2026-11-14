@@ -710,7 +710,15 @@ mod tests {
         assert!(err.contains("already running"), "{err}");
         NameLock::acquire_in(&dir, "other").unwrap();
         drop(held);
-        NameLock::acquire_in(&dir, "agent").unwrap();
+        // A process another test forks shares the lock until it execs.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while NameLock::acquire_in(&dir, "agent").is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a released name is never free again"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
