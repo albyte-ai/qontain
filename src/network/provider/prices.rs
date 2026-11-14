@@ -3,7 +3,7 @@
 //! dollars per million tokens. An override wins over the compiled-in
 //! prices; the config's map wins over the file's.
 
-use super::{TokenCounts, known_prices, normalize_model};
+use super::{TOKENS_PER_PRICE_UNIT, TokenCounts, known_prices, normalize_model};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
@@ -43,6 +43,7 @@ pub enum PriceSource {
 }
 
 impl PriceSource {
+    /// The name the flight recorder records.
     pub fn as_str(self) -> &'static str {
         match self {
             PriceSource::Builtin => "builtin",
@@ -174,6 +175,7 @@ impl Prices {
         )
     }
 
+    /// Whether there are no overrides.
     pub fn is_empty(&self) -> bool {
         self.exact.is_empty() && self.prefixes.is_empty()
     }
@@ -224,7 +226,7 @@ impl Prices {
     /// Dollar cost of `counts` on `model`, and where its price came from.
     pub fn cost(&self, counts: &TokenCounts, model: Option<&str>) -> (f64, PriceSource) {
         let r = self.rates(model, counts.prompt_tokens());
-        let per_token = |n: u64, rate: f64| n as f64 * rate / 1_000_000.0;
+        let per_token = |n: u64, rate: f64| n as f64 * rate / TOKENS_PER_PRICE_UNIT;
         let cache_1h = counts.cache_creation_1h.min(counts.cache_creation);
         let cost = per_token(counts.input, r.input)
             + per_token(counts.cache_creation - cache_1h, r.cache_write)

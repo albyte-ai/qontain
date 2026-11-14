@@ -5,6 +5,7 @@
 use super::{ModelPrice, Provider, TokenCounts, u64_field};
 use serde_json::Value;
 
+/// Bedrock's Converse API.
 pub struct BedrockConverse;
 
 /// $/1M tokens, on-demand list prices (us-east-1).

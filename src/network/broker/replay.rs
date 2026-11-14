@@ -15,6 +15,14 @@ use axum::http::{Response, StatusCode, header};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
+/// Set on every replayed response.
+const REPLAY_HEADER: &str = "x-qontain-replay";
+/// Recordings made before the method was recorded were all POSTs.
+const RECORDED_METHOD_DEFAULT: &str = "POST";
+/// The status and content type of a recording that names none.
+const RECORDED_STATUS_DEFAULT: StatusCode = StatusCode::OK;
+const RECORDED_CONTENT_TYPE_DEFAULT: &str = "application/json";
+
 /// How replayed requests are matched to the recording.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ReplayMode {
@@ -80,7 +88,11 @@ fn recorded(event: &Event, body: &str) -> Recorded {
     let d = &event.detail;
     let text = |k: &str| d.get(k).and_then(|v| v.as_str()).map(String::from);
     Recorded {
-        status: d.get("status").and_then(|v| v.as_u64()).unwrap_or(200) as u16,
+        status: d
+            .get("status")
+            .and_then(|v| v.as_u64())
+            .and_then(|s| u16::try_from(s).ok())
+            .unwrap_or(RECORDED_STATUS_DEFAULT.as_u16()),
         body: body.to_string(),
         content_type: text("content_type"),
         truncated: d
@@ -110,7 +122,7 @@ impl ReplayCache {
                 EventKind::Egress => {
                     let key = egress_key(
                         &event.agent,
-                        text("method").unwrap_or("POST"),
+                        text("method").unwrap_or(RECORDED_METHOD_DEFAULT),
                         text("host").unwrap_or_default(),
                         text("path").unwrap_or_default(),
                     );
@@ -136,6 +148,7 @@ impl ReplayCache {
         }
     }
 
+    /// How it matches requests to the recording.
     pub fn mode(&self) -> ReplayMode {
         self.mode
     }
@@ -272,15 +285,15 @@ pub(super) fn respond(found: Result<Recorded, Divergence>) -> Response<Body> {
         .content_type
         .as_deref()
         .and_then(|ct| axum::http::HeaderValue::from_str(ct).ok())
-        .unwrap_or(axum::http::HeaderValue::from_static("application/json"));
+        .unwrap_or(axum::http::HeaderValue::from_static(
+            RECORDED_CONTENT_TYPE_DEFAULT,
+        ));
     let mut response = Response::new(Body::from(recorded.body));
-    *response.status_mut() = StatusCode::from_u16(recorded.status).unwrap_or(StatusCode::OK);
+    *response.status_mut() =
+        StatusCode::from_u16(recorded.status).unwrap_or(RECORDED_STATUS_DEFAULT);
     let h = response.headers_mut();
     h.insert(header::CONTENT_TYPE, content_type);
-    h.insert(
-        "x-qontain-replay",
-        axum::http::HeaderValue::from_static("1"),
-    );
+    h.insert(REPLAY_HEADER, axum::http::HeaderValue::from_static("1"));
     response
 }
 

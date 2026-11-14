@@ -24,6 +24,7 @@ struct SurfaceCounters {
     upstream_errors: AtomicU64,
 }
 
+/// The broker's counters since it started.
 #[derive(Default)]
 pub struct BrokerMetrics {
     egress: SurfaceCounters,
@@ -49,6 +50,7 @@ fn saturating_add(counter: &AtomicU64, n: u64) {
 }
 
 impl BrokerMetrics {
+    /// Every counter at zero.
     pub fn new() -> Self {
         Self::default()
     }
@@ -83,6 +85,7 @@ impl BrokerMetrics {
         saturating_add(&self.tunnel_bytes, up.saturating_add(down));
     }
 
+    /// A billable response whose usage could not be read.
     pub fn metering_failed(&self) {
         saturating_add(&self.metering_failures, 1);
     }
@@ -104,18 +107,27 @@ impl BrokerMetrics {
             let _ = writeln!(out, "# TYPE {name} counter");
             let _ = writeln!(out, "{name} {val}");
         };
-        for (prefix, what, s) in [
-            ("egress", "Egress requests", &self.egress),
-            ("channel", "Channel messages", &self.channel),
-            ("tool", "Tool calls", &self.tool),
-            ("tunnel", "CONNECT tunnels", &self.tunnel),
+        for (admitted, prefix, what, s) in [
+            (
+                "qontain_egress_requests_total",
+                "egress",
+                "Egress requests",
+                &self.egress,
+            ),
+            (
+                "qontain_channel_messages_total",
+                "channel",
+                "Channel messages",
+                &self.channel,
+            ),
+            ("qontain_tool_calls_total", "tool", "Tool calls", &self.tool),
+            (
+                "qontain_tunnels_total",
+                "tunnel",
+                "CONNECT tunnels",
+                &self.tunnel,
+            ),
         ] {
-            let admitted = match prefix {
-                "egress" => "qontain_egress_requests_total",
-                "channel" => "qontain_channel_messages_total",
-                "tunnel" => "qontain_tunnels_total",
-                _ => "qontain_tool_calls_total",
-            };
             counter(
                 admitted,
                 &format!("{what} admitted and sent on."),

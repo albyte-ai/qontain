@@ -7,6 +7,9 @@ use axum::http::{HeaderMap, Response, StatusCode, header};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+/// The content type of Prometheus's text exposition format.
+const PROMETHEUS_TEXT: &str = "text/plain; version=0.0.4";
+
 /// GET /metrics: Prometheus text exposition. Open unless `metrics_auth` is
 /// set, since the totals reveal fleet spend.
 pub(super) async fn handle_metrics(
@@ -21,7 +24,7 @@ pub(super) async fn handle_metrics(
     let mut response = Response::new(Body::from(state.metrics.render_prometheus()));
     response.headers_mut().insert(
         header::CONTENT_TYPE,
-        axum::http::HeaderValue::from_static("text/plain; version=0.0.4"),
+        axum::http::HeaderValue::from_static(PROMETHEUS_TEXT),
     );
     response
 }

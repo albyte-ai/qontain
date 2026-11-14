@@ -25,6 +25,7 @@ pub struct MeteredUsage {
 }
 
 impl MeteredUsage {
+    /// Prompt and completion tokens together.
     pub fn total_tokens(&self) -> u64 {
         self.prompt_tokens.saturating_add(self.completion_tokens)
     }

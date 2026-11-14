@@ -14,6 +14,24 @@ pub mod prices;
 
 use serde_json::Value;
 
+/// Prices are in dollars per this many tokens.
+pub const TOKENS_PER_PRICE_UNIT: f64 = 1_000_000.0;
+
+/// Bedrock's cross-region inference profile prefixes, which name where a
+/// request may run, not a different model.
+const REGION_PREFIXES: [&str; 8] = [
+    "us.", "us-gov.", "eu.", "apac.", "jp.", "au.", "ca.", "global.",
+];
+/// Anthropic's model ids on Bedrock and Vertex start with this.
+const VENDOR_PREFIX: &str = "anthropic.";
+/// The alias suffix that names a model's newest snapshot.
+const LATEST_SUFFIX: &str = "-latest";
+/// `YYYYMMDD`, a snapshot date written as one number.
+const COMPACT_DATE_LEN: usize = 8;
+const YEAR_LEN: usize = 4;
+const MONTH_LEN: usize = 2;
+const DAY_LEN: usize = 2;
+
 /// Dollars per million tokens for one model id or alias.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ModelPrice {
@@ -24,6 +42,7 @@ pub struct ModelPrice {
     pub long_context: Option<LongContextPrice>,
 }
 
+/// The rates a model charges for a prompt over a size.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LongContextPrice {
     pub above_input_tokens: u64,
@@ -32,6 +51,7 @@ pub struct LongContextPrice {
 }
 
 impl ModelPrice {
+    /// A price with one rate whatever the prompt's size.
     pub const fn flat(model: &'static str, input: f64, output: f64) -> Self {
         Self {
             model,
@@ -70,6 +90,7 @@ impl TokenCounts {
             .saturating_add(self.cache_read)
     }
 
+    /// Whether no token was counted.
     pub fn is_empty(&self) -> bool {
         self.prompt_tokens() == 0 && self.output == 0
     }
@@ -87,12 +108,14 @@ impl TokenCounts {
     }
 }
 
+/// One provider's usage shape and price table.
 pub trait Provider: Sync {
     /// Token counts from a `usage` object, if it has this provider's shape.
     fn counts(&self, usage: &Value) -> Option<TokenCounts>;
     fn prices(&self) -> &'static [ModelPrice];
 }
 
+/// Every provider whose responses the broker meters.
 pub static PROVIDERS: [&dyn Provider; 4] = [
     &anthropic::Anthropic,
     &openai::OpenAi,
@@ -129,6 +152,7 @@ pub fn counts(usage: &Value) -> Option<TokenCounts> {
     PROVIDERS.iter().find_map(|p| p.counts(usage))
 }
 
+/// Every compiled-in model price.
 pub fn known_prices() -> impl Iterator<Item = &'static ModelPrice> {
     PROVIDERS.iter().flat_map(|p| p.prices().iter())
 }
@@ -163,9 +187,7 @@ pub fn normalize_model(model: &str) -> String {
     if let Some((_, rest)) = id.rsplit_once('/') {
         id = rest.to_string();
     }
-    for region in [
-        "us.", "us-gov.", "eu.", "apac.", "jp.", "au.", "ca.", "global.",
-    ] {
+    for region in REGION_PREFIXES {
         if let Some(rest) = id.strip_prefix(region)
             && rest.contains('.')
         {
@@ -173,7 +195,7 @@ pub fn normalize_model(model: &str) -> String {
             break;
         }
     }
-    if let Some(rest) = id.strip_prefix("anthropic.") {
+    if let Some(rest) = id.strip_prefix(VENDOR_PREFIX) {
         id = rest.to_string();
     }
     if let Some((name, _)) = id.split_once('@') {
@@ -185,26 +207,27 @@ pub fn normalize_model(model: &str) -> String {
     {
         id = name.to_string();
     }
-    if let Some(name) = id.strip_suffix("-latest") {
+    if let Some(name) = id.strip_suffix(LATEST_SUFFIX) {
         id = name.to_string();
     }
     let is_digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
     if let Some((name, date)) = id.rsplit_once('-')
-        && is_digits(date, 8)
+        && is_digits(date, COMPACT_DATE_LEN)
     {
         id = name.to_string();
     }
     let parts: Vec<&str> = id.rsplitn(4, '-').collect();
     if let [day, month, year, name] = parts[..]
-        && is_digits(year, 4)
-        && is_digits(month, 2)
-        && is_digits(day, 2)
+        && is_digits(year, YEAR_LEN)
+        && is_digits(month, MONTH_LEN)
+        && is_digits(day, DAY_LEN)
     {
         id = name.to_string();
     }
     id
 }
 
+/// `obj[key]` as a non-negative integer.
 pub(crate) fn u64_field(obj: &Value, key: &str) -> Option<u64> {
     obj.get(key).and_then(Value::as_u64)
 }

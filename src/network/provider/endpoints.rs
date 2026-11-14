@@ -38,6 +38,7 @@ pub enum Endpoint {
 }
 
 impl Endpoint {
+    /// The provider the host belongs to; none for other hosts.
     pub fn provider(&self) -> Option<&'static str> {
         match self {
             Endpoint::NotProvider => None,

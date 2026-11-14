@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 /// A bucket holds this long's worth of its rate, and refills over it.
 const BUCKET_PERIOD: Duration = Duration::from_secs(60);
+/// The shortest retry a refusal advises.
+const MIN_RETRY_AFTER_SECS: u64 = 1;
 
 struct Bucket {
     capacity: f64,
@@ -35,7 +37,8 @@ impl Bucket {
             self.capacity = capacity;
         }
         let elapsed = now.saturating_duration_since(self.updated).as_secs_f64();
-        self.level = (self.level + elapsed * self.capacity / 60.0).min(self.capacity);
+        let refilled = elapsed * self.capacity / BUCKET_PERIOD.as_secs_f64();
+        self.level = (self.level + refilled).min(self.capacity);
         self.updated = now;
     }
 
@@ -49,7 +52,7 @@ impl Bucket {
         if needed <= 0.0 {
             return Duration::ZERO;
         }
-        Duration::from_secs_f64(needed * 60.0 / self.capacity)
+        BUCKET_PERIOD.mul_f64(needed / self.capacity)
     }
 }
 
@@ -119,7 +122,7 @@ impl RateLimits {
         if !wait.0.is_zero() {
             return Err(Limited {
                 what: wait.1,
-                retry_after_secs: wait.0.as_secs_f64().ceil().max(1.0) as u64,
+                retry_after_secs: (wait.0.as_secs_f64().ceil() as u64).max(MIN_RETRY_AFTER_SECS),
             });
         }
         if let Some(b) = &mut buckets.requests {

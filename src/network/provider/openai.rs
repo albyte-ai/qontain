@@ -4,6 +4,7 @@
 use super::{ModelPrice, Provider, TokenCounts, u64_field};
 use serde_json::Value;
 
+/// OpenAI-shaped usage: OpenAI, Azure OpenAI, and Gemini's OpenAI endpoints.
 pub struct OpenAi;
 
 impl Provider for OpenAi {
@@ -29,6 +30,7 @@ const fn flat(model: &'static str, input: f64, output: f64) -> ModelPrice {
     ModelPrice::flat(model, input, output)
 }
 
+/// $/1M tokens, list prices.
 pub const PRICES: &[ModelPrice] = &[
     flat("gpt-5", 1.25, 10.0),
     flat("gpt-5-mini", 0.25, 2.0),

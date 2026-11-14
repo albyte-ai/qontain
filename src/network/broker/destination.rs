@@ -9,6 +9,7 @@ use super::proxy::is_public;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
+/// The variable listing private CIDRs egress may reach (comma-separated).
 pub const ALLOW_PRIVATE_ENV: &str = "QONTAIN_EGRESS_ALLOW_PRIVATE";
 
 /// Private ranges egress may reach anyway, e.g. an internal API a sidecar's
@@ -27,6 +28,8 @@ impl Destinations {
         }
     }
 
+    /// From a comma-separated list of CIDRs or addresses; link-local
+    /// ranges are refused.
     pub fn parse(list: &str) -> anyhow::Result<Self> {
         let mut allowed = Vec::new();
         for entry in list.split(',').map(str::trim).filter(|e| !e.is_empty()) {
@@ -44,6 +47,8 @@ impl Destinations {
         Ok(Self { allowed })
     }
 
+    /// Whether egress may connect to `ip`: a public address, or one in a
+    /// listed range, and never a link-local one.
     pub fn permits(&self, ip: IpAddr) -> bool {
         let ip = canonical(ip);
         if is_link_local(ip) {

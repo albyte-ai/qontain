@@ -9,8 +9,23 @@
 //! `host`, `x-amz-date` and, with temporary credentials,
 //! `x-amz-security-token`.
 
+use super::{REDACTED, hex};
+use crate::state::events::sha256_hex;
 use axum::http::{HeaderMap, HeaderValue};
-use ring::{digest, hmac};
+use ring::hmac;
+
+/// The prefix of AWS's own headers and query parameters.
+pub(super) const AMZ_PREFIX: &str = "x-amz-";
+const DATE_HEADER: &str = "x-amz-date";
+const SECURITY_TOKEN_HEADER: &str = "x-amz-security-token";
+const ALGORITHM: &str = "AWS4-HMAC-SHA256";
+const SCOPE_TERMINATOR: &str = "aws4_request";
+/// Prepended to the secret key to form the first HMAC key.
+const SECRET_KEY_PREFIX: &str = "AWS4";
+/// Characters SigV4 never percent-encodes besides ASCII letters and digits.
+const UNRESERVED_PUNCTUATION: &[u8] = b"-_.~";
+/// `YYYYMMDD`, the date part of an `x-amz-date` timestamp.
+const DATE_LEN: usize = 8;
 
 /// AWS access keys. The secret parts never appear in `Debug` output.
 #[derive(Clone)]
@@ -23,22 +38,14 @@ pub struct AwsKeys {
 impl std::fmt::Debug for AwsKeys {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AwsKeys")
-            .field("access_key_id", &"<redacted>")
-            .field("secret_access_key", &"<redacted>")
+            .field("access_key_id", &REDACTED)
+            .field("secret_access_key", &REDACTED)
             .field(
                 "session_token",
-                &self.session_token.as_ref().map(|_| "<redacted>"),
+                &self.session_token.as_ref().map(|_| REDACTED),
             )
             .finish()
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn sha256_hex(data: &[u8]) -> String {
-    hex(digest::digest(&digest::SHA256, data).as_ref())
 }
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> hmac::Tag {
@@ -50,7 +57,10 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> hmac::Tag {
 fn uri_encode(s: &str, keep_slash: bool) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) || (keep_slash && b == b'/') {
+        if b.is_ascii_alphanumeric()
+            || UNRESERVED_PUNCTUATION.contains(&b)
+            || (keep_slash && b == b'/')
+        {
             out.push(b as char);
         } else {
             out.push_str(&format!("%{b:02X}"));
@@ -125,14 +135,14 @@ pub fn sign(
     body: &[u8],
 ) {
     let amz_date = crate::state::clock::basic_timestamp(scope.time);
-    let date = &amz_date[..8];
+    let date = &amz_date[..DATE_LEN];
     let host = match url.port() {
         Some(port) => format!("{}:{port}", url.host_str().unwrap_or_default()),
         None => url.host_str().unwrap_or_default().to_string(),
     };
-    let mut signed: Vec<(&str, String)> = vec![("host", host), ("x-amz-date", amz_date.clone())];
+    let mut signed: Vec<(&str, String)> = vec![("host", host), (DATE_HEADER, amz_date.clone())];
     if let Some(token) = &keys.session_token {
-        signed.push(("x-amz-security-token", token.clone()));
+        signed.push((SECURITY_TOKEN_HEADER, token.clone()));
     }
     let canonical_headers: String = signed
         .iter()
@@ -146,27 +156,31 @@ pub fn sign(
         canonical_query(url.query()),
         sha256_hex(body),
     );
-    let credential_scope = format!("{date}/{}/{}/aws4_request", scope.region, scope.service);
+    let credential_scope = format!(
+        "{date}/{}/{}/{SCOPE_TERMINATOR}",
+        scope.region, scope.service
+    );
     let string_to_sign = format!(
-        "AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{}",
+        "{ALGORITHM}\n{amz_date}\n{credential_scope}\n{}",
         sha256_hex(canonical_request.as_bytes())
     );
     let k_date = hmac_sha256(
-        format!("AWS4{}", keys.secret_access_key).as_bytes(),
+        format!("{SECRET_KEY_PREFIX}{}", keys.secret_access_key).as_bytes(),
         date.as_bytes(),
     );
     let k_region = hmac_sha256(k_date.as_ref(), scope.region.as_bytes());
     let k_service = hmac_sha256(k_region.as_ref(), scope.service.as_bytes());
-    let k_signing = hmac_sha256(k_service.as_ref(), b"aws4_request");
+    let k_signing = hmac_sha256(k_service.as_ref(), SCOPE_TERMINATOR.as_bytes());
     let signature = hex(hmac_sha256(k_signing.as_ref(), string_to_sign.as_bytes()).as_ref());
     let authorization = format!(
-        "AWS4-HMAC-SHA256 Credential={}/{credential_scope}, SignedHeaders={signed_names}, \
+        "{ALGORITHM} Credential={}/{credential_scope}, SignedHeaders={signed_names}, \
          Signature={signature}",
         keys.access_key_id
     );
+    // `host` is set by the HTTP client from the URL.
     for (name, value) in signed.into_iter().skip(1) {
         if let Ok(mut value) = HeaderValue::from_str(&value) {
-            value.set_sensitive(name == "x-amz-security-token");
+            value.set_sensitive(name == SECURITY_TOKEN_HEADER);
             headers.insert(name, value);
         }
     }

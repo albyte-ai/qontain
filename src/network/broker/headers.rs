@@ -12,11 +12,11 @@
 //! upstream sees only the operator's credential: an agent can neither leak
 //! a key it was never given nor swap in an attacker's key to exfiltrate
 //! into another account. Allowlisted hosts without a credential get the
-//! agent's own headers, as before.
+//! agent's own headers.
 
 use super::Credential;
 use super::auth::TOKEN_HEADER;
-use super::sigv4::percent_decode;
+use super::sigv4::{AMZ_PREFIX, percent_decode};
 use axum::http::{HeaderMap, HeaderName, header};
 use std::collections::HashSet;
 
@@ -74,7 +74,7 @@ pub(super) fn upstream_request(
             || credential.is_some_and(|c| {
                 AGENT_CREDENTIAL_HEADERS.contains(&name)
                     || name == c.header().as_str()
-                    || (c.is_sigv4() && name.starts_with("x-amz-"))
+                    || (c.is_sigv4() && name.starts_with(AMZ_PREFIX))
             })
     });
     out.insert(
@@ -115,7 +115,7 @@ fn without_key_params(query: &str, sigv4: bool) -> Option<String> {
             !AGENT_CREDENTIAL_PARAMS
                 .iter()
                 .any(|p| name.eq_ignore_ascii_case(p))
-                && !(sigv4 && name.to_ascii_lowercase().starts_with("x-amz-"))
+                && !(sigv4 && name.to_ascii_lowercase().starts_with(AMZ_PREFIX))
         })
         .collect();
     (!kept.is_empty()).then(|| kept.join("&"))

@@ -11,6 +11,13 @@ use crate::state::budget_store::BudgetStore;
 use crate::state::usage::ReservationId;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Refreshes per reservation lifetime: enough that one late tick cannot
+/// let a reservation lapse.
+const REFRESHES_PER_TTL: u32 = 4;
+/// The shortest refresh period, for stores with a near-zero TTL.
+const MIN_REFRESH_INTERVAL: Duration = Duration::from_millis(1);
 
 /// In-flight egress requests per agent.
 #[derive(Default)]
@@ -67,8 +74,8 @@ impl Drop for Slot {
 pub(super) struct Refresher(tokio::task::JoinHandle<()>);
 
 impl Refresher {
-    /// Refresh `id` four times per TTL, so it never expires while the
-    /// request it belongs to is in progress.
+    /// Refresh `id` [`REFRESHES_PER_TTL`] times per TTL, so it never
+    /// expires while the request it belongs to is in progress.
     pub fn start(state: Arc<super::BrokerState>, agent: String, id: ReservationId) -> Self {
         let every = refresh_interval(state.budgets());
         Self(tokio::spawn(async move {
@@ -89,8 +96,8 @@ impl Drop for Refresher {
     }
 }
 
-fn refresh_interval(budgets: &dyn BudgetStore) -> std::time::Duration {
-    (budgets.reservation_ttl() / 4).max(std::time::Duration::from_millis(1))
+fn refresh_interval(budgets: &dyn BudgetStore) -> Duration {
+    (budgets.reservation_ttl() / REFRESHES_PER_TTL).max(MIN_REFRESH_INTERVAL)
 }
 
 #[cfg(test)]

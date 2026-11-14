@@ -5,6 +5,13 @@
 //! `:port`. A structured entry adds `methods` and whole-segment `paths`
 //! prefixes the request must match.
 
+use super::proxy::DEFAULT_TUNNEL_PORT;
+
+/// The longest DNS label (RFC 1035).
+const MAX_LABEL_LEN: usize = 63;
+/// The longest DNS name, without the trailing dot (RFC 1035).
+const MAX_NAME_LEN: usize = 253;
+
 /// The `host[:port]` of an egress request, lowercased and without a trailing
 /// dot, or None if it is anything but DNS-name or IPv4 characters. The value
 /// arrives percent-decoded from the URL path, so without this an encoded
@@ -19,14 +26,14 @@ pub fn egress_host(raw: &str) -> Option<String> {
     let labels_ok = !name.is_empty()
         && name.split('.').all(|label| {
             !label.is_empty()
-                && label.len() <= 63
+                && label.len() <= MAX_LABEL_LEN
                 && !label.starts_with('-')
                 && !label.ends_with('-')
                 && label
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         });
-    if !labels_ok || name.len() > 253 {
+    if !labels_ok || name.len() > MAX_NAME_LEN {
         return None;
     }
     match port {
@@ -102,6 +109,7 @@ impl HostPattern {
         &self.name
     }
 
+    /// Which names it covers.
     pub fn scope(&self) -> HostScope {
         self.scope
     }
@@ -234,6 +242,7 @@ impl AllowEntry {
         })
     }
 
+    /// The host part of the entry.
     pub fn host_pattern(&self) -> &HostPattern {
         &self.host
     }
@@ -262,6 +271,7 @@ impl AllowEntry {
 /// What an allowlist says about one egress request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
+    /// An entry covers the host, method and path.
     Allowed,
     /// No entry names the host.
     HostNotAllowed,
@@ -308,7 +318,9 @@ impl Allowlist {
             return false;
         };
         self.entries.iter().any(|e| {
-            !e.is_restricted() && e.host.port.unwrap_or(443) == port && e.host.covers_name(&name)
+            !e.is_restricted()
+                && e.host.port.unwrap_or(DEFAULT_TUNNEL_PORT) == port
+                && e.host.covers_name(&name)
         })
     }
 }

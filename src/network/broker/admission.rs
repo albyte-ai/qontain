@@ -1,6 +1,7 @@
 //! Budget admission for egress: estimate a request's footprint, reserve it
 //! against the agent's budget before sending, and apply `on_exceed`.
 
+use crate::network::provider::TOKENS_PER_PRICE_UNIT;
 use crate::network::provider::endpoints::Endpoint;
 use crate::network::provider::prices::{PriceSource, Prices};
 use crate::spec::{Budget, BudgetAction};
@@ -34,6 +35,7 @@ pub(super) struct Estimate {
 }
 
 impl Estimate {
+    /// Input and output tokens together.
     pub fn tokens(&self) -> u64 {
         self.input_tokens.saturating_add(self.output_tokens)
     }
@@ -82,7 +84,8 @@ pub(super) fn estimate(body: &[u8], endpoint: &Endpoint, prices: &Prices) -> Est
     Estimate {
         input_tokens,
         output_tokens,
-        cost: (input_tokens as f64 * in_price + output_tokens as f64 * out_price) / 1_000_000.0,
+        cost: (input_tokens as f64 * in_price + output_tokens as f64 * out_price)
+            / TOKENS_PER_PRICE_UNIT,
         generation: match endpoint {
             Endpoint::Metered { .. } => true,
             Endpoint::Safe { .. } => false,
@@ -93,6 +96,7 @@ pub(super) fn estimate(body: &[u8], endpoint: &Endpoint, prices: &Prices) -> Est
     }
 }
 
+/// What admission decided about one request.
 pub(super) enum Admission {
     /// Send the request; `reservation` is held until it is metered.
     Admitted {

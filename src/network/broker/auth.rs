@@ -11,6 +11,7 @@ use axum::http::{HeaderMap, Response, StatusCode, header};
 use std::hash::{BuildHasher, Hasher};
 use std::sync::OnceLock;
 
+/// The header agents send the broker token in.
 pub const TOKEN_HEADER: &str = "x-qontain-token";
 
 /// How a request authenticated.

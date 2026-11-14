@@ -12,12 +12,19 @@
 //! without restarting the agent. A file that cannot be read, or holds no
 //! usable secret, keeps the previous value in place.
 
+use super::REDACTED;
 use axum::http::{HeaderName, HeaderValue};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 /// How often a `from_file` credential's file is checked for a change.
 pub const RELOAD_INTERVAL: Duration = Duration::from_secs(1);
+/// The secret after a scheme (`Bearer <secret>`) is redacted on its own
+/// only from this length: a shorter one would match ordinary words.
+const MIN_REDACTED_SECRET_LEN: usize = 8;
+/// The stored value of a SigV4 credential, which signs instead of sending
+/// a value.
+const SIGV4_PLACEHOLDER_VALUE: &str = "unused";
 
 /// One broker-held credential for one host. Clones share the value, so a
 /// reload is seen by every clone.
@@ -113,7 +120,11 @@ impl Credential {
         interval: Duration,
     ) -> anyhow::Result<Self> {
         if let Some(aws) = &resolved.sigv4 {
-            let mut credential = Self::new(&resolved.host, "authorization", "unused")?;
+            let mut credential = Self::new(
+                &resolved.host,
+                axum::http::header::AUTHORIZATION.as_str(),
+                SIGV4_PLACEHOLDER_VALUE,
+            )?;
             credential.sigv4 = Some(Arc::new(SigV4 {
                 keys: super::sigv4::AwsKeys {
                     access_key_id: aws.access_key_id.clone(),
@@ -247,7 +258,7 @@ impl Credential {
             let mut out = std::borrow::Cow::Borrowed(text);
             for needle in needles.into_iter().flatten().filter(|n| !n.is_empty()) {
                 if out.contains(needle) {
-                    out = out.replace(needle, "<redacted>").into();
+                    out = out.replace(needle, REDACTED).into();
                 }
             }
             return out;
@@ -256,17 +267,16 @@ impl Credential {
         let Ok(value) = current.to_str() else {
             return text.into();
         };
-        // The whole value, and the secret alone after a scheme.
         let mut needles = vec![value];
         if let Some((_, secret)) = value.split_once(' ')
-            && secret.len() >= 8
+            && secret.len() >= MIN_REDACTED_SECRET_LEN
         {
             needles.push(secret);
         }
         let mut out = std::borrow::Cow::Borrowed(text);
         for needle in needles.into_iter().filter(|n| !n.is_empty()) {
             if out.contains(needle) {
-                out = out.replace(needle, "<redacted>").into();
+                out = out.replace(needle, REDACTED).into();
             }
         }
         out
@@ -284,7 +294,7 @@ impl std::fmt::Debug for Credential {
         f.debug_struct("Credential")
             .field("host", &self.host)
             .field("header", &self.header)
-            .field("value", &"<redacted>")
+            .field("value", &REDACTED)
             .field("sigv4", &self.sigv4.is_some())
             .finish()
     }
