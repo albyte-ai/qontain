@@ -89,6 +89,18 @@ impl Budget {
                 "max_concurrent_requests",
                 self.max_concurrent_requests.map(|v| v.to_string()),
             ),
+            (
+                "requests_per_minute",
+                self.requests_per_minute.map(|v| v.to_string()),
+            ),
+            (
+                "tokens_per_minute",
+                self.tokens_per_minute.map(|v| v.to_string()),
+            ),
+            (
+                "period",
+                self.period.map(|p| format!("{p:?}").to_lowercase()),
+            ),
         ]
         .into_iter()
         .filter_map(|(field, value)| Some(format!("{field}={}", value?)))
@@ -235,11 +247,7 @@ impl UsageTracker {
         if let Some(max_duration) = budget.max_duration_secs
             && let Some(started) = self.started_at
         {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            let elapsed = now.saturating_sub(started);
+            let elapsed = crate::state::clock::now_secs().saturating_sub(started);
             if elapsed >= max_duration {
                 return Some(BudgetViolation::DurationExceeded {
                     elapsed_secs: elapsed,
@@ -251,7 +259,9 @@ impl UsageTracker {
     }
 
     pub fn record_tokens(&mut self, prompt: u64, completion: u64) {
-        self.tokens_used += prompt + completion;
+        self.tokens_used = self
+            .tokens_used
+            .saturating_add(prompt.saturating_add(completion));
     }
 
     pub fn record_cost(&mut self, cost: f64) {
@@ -259,7 +269,7 @@ impl UsageTracker {
     }
 
     pub fn record_tool_call(&mut self) {
-        self.tool_calls += 1;
+        self.tool_calls = self.tool_calls.saturating_add(1);
     }
 }
 

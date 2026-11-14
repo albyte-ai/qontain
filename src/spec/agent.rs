@@ -1,5 +1,5 @@
 use super::credentials::{CredentialMap, validate_credentials, validate_unmetered};
-use super::name::{AgentName, validate_version};
+use super::name::{AgentName, is_env_var_name, validate_version};
 use super::{Budget, RecordMode};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -503,7 +503,7 @@ impl AgentSpec {
         for removed in spec.strip_host_access() {
             tracing::warn!(image, "ignoring {removed} from the image spec");
         }
-        if !spec.entrypoint.starts_with('/') {
+        if !spec.entrypoint.is_empty() && !spec.entrypoint.starts_with('/') {
             spec.entrypoint = format!("{APP_DIR}/{}", spec.entrypoint);
         }
         spec.workdir.get_or_insert_with(|| APP_DIR.to_string());
@@ -630,9 +630,12 @@ impl AgentSpec {
                  (host:container:ro for read-only)"
             );
         }
-        for key in self.env.keys() {
-            if key.is_empty() || key.contains('=') {
+        for (key, value) in &self.env {
+            if !is_env_var_name(key) {
                 anyhow::bail!("invalid env name {key:?}");
+            }
+            if value.contains('\0') {
+                anyhow::bail!("env {key} contains a NUL byte");
             }
         }
         let network = &self.permissions.network;

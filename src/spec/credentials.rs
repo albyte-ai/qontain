@@ -6,6 +6,7 @@
 //! one can be printed, stored and shared. The secret is read when the agent
 //! starts and lives only in the broker's memory: the agent never sees it.
 
+use super::name::is_env_var_name;
 use super::outbound::{OutboundEntry, covers_host};
 use crate::network::broker::egress_host;
 use serde::{Deserialize, Serialize};
@@ -127,7 +128,7 @@ impl SigV4Spec {
         }
         let (id, secret, token, _) = self.vars();
         for var in [id, secret, token] {
-            if var.is_empty() || var.contains('=') || var.contains('\0') {
+            if !is_env_var_name(var) {
                 return Err(format!("sigv4 from_env {var:?} is not a variable name"));
             }
         }
@@ -255,7 +256,7 @@ impl CredentialSpec {
                 "set one of from_env and from_file, not both".into(),
             )),
             (None, None) => Err(context("set from_env or from_file".into())),
-            (Some(var), None) if var.is_empty() || var.contains('=') || var.contains('\0') => {
+            (Some(var), None) if !is_env_var_name(var) => {
                 Err(context(format!("from_env {var:?} is not a variable name")))
             }
             (None, Some(path)) if path.trim().is_empty() => {

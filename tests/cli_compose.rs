@@ -215,6 +215,27 @@ fn up_detached_reports_a_supervisor_that_fails_to_start() {
 }
 
 #[test]
+fn a_local_image_that_cannot_be_read_is_an_error_not_a_registry_image() {
+    let s = Sandbox::new();
+    let store = qontain_oci::AgentImageStore::new(&s.qontain_dir().join("agent-images")).unwrap();
+    let digest = store.build("solo:latest", b"{}", s.dir.path()).unwrap();
+    let manifest = s
+        .qontain_dir()
+        .join("agent-images/blobs/sha256")
+        .join(digest.trim_start_matches("sha256:"));
+    std::fs::remove_file(manifest).unwrap();
+    s.write(COMPOSE_FILE, SOLO_COMPOSE);
+
+    let (out, stdout, stderr) = run(s.mock().args(["compose", "up", "-d"]));
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert!(
+        stderr.contains("Agent 'solo': local image solo:latest"),
+        "{stderr}"
+    );
+    assert!(!stdout.contains("All agents started"), "{stdout}");
+}
+
+#[test]
 fn supervisor_logs_of_same_named_compose_files_do_not_collide() {
     let s = Sandbox::new();
     let mut logs = Vec::new();

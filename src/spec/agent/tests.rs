@@ -186,3 +186,35 @@ fn a_missing_qontainfile_is_named_in_the_error() {
         "{err}"
     );
 }
+
+#[test]
+fn an_image_without_an_entrypoint_keeps_it_empty_so_validation_refuses_it() {
+    let config = serde_json::json!({
+        "name": "imaged", "version": "1", "model": "none", "entrypoint": "",
+        "runtime": {"base": "alpine:3.22"},
+    });
+    let spec = AgentSpec::from_image_config("imaged:1", config.to_string().as_bytes()).unwrap();
+    assert_eq!(spec.entrypoint, "");
+    assert!(
+        spec.validate()
+            .unwrap_err()
+            .to_string()
+            .contains("Entrypoint is required")
+    );
+}
+
+#[test]
+fn env_names_and_values_the_environment_cannot_hold_are_refused() {
+    for (env, message) in [
+        (r#"{"A=B": x}"#, "invalid env name"),
+        (r#"{"A\0B": x}"#, "invalid env name"),
+        (r#"{A: "x\0y"}"#, "env A contains a NUL byte"),
+    ] {
+        let err = AgentSpec::parse(&format!(
+            "name: a\nversion: \"1\"\nruntime:\n  base: alpine:3.22\nmodel: none\nentrypoint: run.sh\nenv: {env}\n"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains(message), "{env}: {err}");
+    }
+}

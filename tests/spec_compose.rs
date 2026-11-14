@@ -587,7 +587,7 @@ fn relative_volumes_resolve_against_the_compose_file() {
     let file = dir.path().join("qontain-compose.yaml");
     std::fs::write(
         &file,
-        "agents:\n  a:\n    image: alpine:3.22\n    volumes:\n      - ./agents:/app:ro\n      - data\n      - /abs:/abs\n",
+        "agents:\n  a:\n    image: alpine:3.22\n    volumes:\n      - ./agents:/app:ro\n      - /abs:/abs\n      - /same\n",
     )
     .unwrap();
     let spec = ComposeSpec::from_file(file.to_str().unwrap()).unwrap();
@@ -596,10 +596,40 @@ fn relative_volumes_resolve_against_the_compose_file() {
         spec.agents["a"].volumes,
         vec![
             format!("{}/agents:/app:ro", base.display()),
-            format!("{}/data", base.display()),
             "/abs:/abs".to_string(),
+            "/same".to_string(),
         ]
     );
+}
+
+#[test]
+fn a_relative_path_without_a_container_path_is_refused_not_made_absolute() {
+    let dir = tempfile::tempdir().unwrap();
+    for volume in ["data", "data:"] {
+        let file = dir.path().join("qontain-compose.yaml");
+        std::fs::write(
+            &file,
+            format!("agents:\n  a:\n    image: alpine:3.22\n    volumes: [\"{volume}\"]\n"),
+        )
+        .unwrap();
+        let err = ComposeSpec::from_file(file.to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must be absolute"), "{volume}: {err}");
+    }
+}
+
+#[test]
+fn env_names_and_values_the_environment_cannot_hold_are_refused() {
+    for (env, needle) in [
+        ("{\"\": x}", "invalid env name"),
+        ("{\"A=B\": x}", "invalid env name"),
+        ("{\"A\\0B\": x}", "invalid env name"),
+        ("{A: \"x\\0y\"}", "contains a NUL byte"),
+    ] {
+        let err = rejected(&format!("agents:\n  a:\n    image: a:1\n    env: {env}\n"));
+        assert!(err.contains(needle), "{env}: {err}");
+    }
 }
 
 #[test]

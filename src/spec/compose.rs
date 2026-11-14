@@ -3,7 +3,7 @@ use super::agent::{
     validate_ports,
 };
 use super::credentials::{CredentialMap, validate_credential_shapes, validate_unmetered};
-use super::name::{AgentName, parse_wire_source};
+use super::name::{AgentName, is_env_var_name, parse_wire_source};
 use super::{Budget, RecordMode};
 use crate::network::provider::prices::{PriceMap, validate_prices};
 use serde::{Deserialize, Serialize};
@@ -188,11 +188,7 @@ impl AgentService {
             .image
             .clone()
             .ok_or_else(|| anyhow::anyhow!("Agent '{name}' must specify 'image'"))?;
-        let local = crate::runtime::image::agent_image_store()
-            .and_then(|store| store.resolve(&image))
-            .is_ok_and(|found| found.is_some());
-
-        let mut spec = if local {
+        let mut spec = if Self::is_local_image(&name, &image)? {
             let mut spec = AgentSpec::from_image(&image)?;
             if let Some(isolation) = &self.isolation {
                 spec.runtime.isolation = isolation.clone();
@@ -283,6 +279,20 @@ impl AgentService {
         Ok(spec)
     }
 
+    /// Whether `image` names a locally stored agent image. A name that is
+    /// not an image reference is an OCI image for the runtime to reject; a
+    /// stored image that cannot be read is an error, not a reason to run a
+    /// registry image of the same name instead.
+    fn is_local_image(name: &AgentName, image: &str) -> anyhow::Result<bool> {
+        if qontain_oci::ImageReference::parse(image).is_err() {
+            return Ok(false);
+        }
+        let found = crate::runtime::image::agent_image_store()
+            .and_then(|store| store.resolve(image))
+            .map_err(|e| anyhow::anyhow!("Agent '{name}': local image {image}: {e}"))?;
+        Ok(found.is_some())
+    }
+
     /// Checks that need only this service.
     fn validate(&self, name: &str) -> anyhow::Result<()> {
         let context = |e: anyhow::Error| anyhow::anyhow!("Agent '{name}': {e}");
@@ -337,9 +347,12 @@ impl AgentService {
         if let Some(healthcheck) = &self.healthcheck {
             healthcheck.validate().map_err(context)?;
         }
-        for key in self.env.keys() {
-            if key.is_empty() || key.contains('=') {
+        for (key, value) in &self.env {
+            if !is_env_var_name(key) {
                 anyhow::bail!("Agent '{name}': invalid env name {key:?}");
+            }
+            if value.contains('\0') {
+                anyhow::bail!("Agent '{name}': env {key} contains a NUL byte");
             }
             if key == crate::network::broker::wire_auth::WIRE_KEY_ENV {
                 anyhow::bail!("Agent '{name}': {key} is set by qontain, not the compose file");
@@ -472,9 +485,13 @@ impl ComposeSpec {
     }
 }
 
-/// Resolve a volume's relative host path against `base`.
+/// Resolve a volume's relative host path against `base`. An entry without
+/// a container path is left as written: it names the container path too,
+/// which must be absolute, so validation refuses a relative one.
 fn resolve_volume(volume: &str, base: &std::path::Path) -> String {
-    let (host, rest) = volume.split_once(':').unwrap_or((volume, ""));
+    let Some((host, rest)) = volume.split_once(':') else {
+        return volume.to_string();
+    };
     if host.is_empty() || std::path::Path::new(host).is_absolute() {
         return volume.to_string();
     }
@@ -483,12 +500,7 @@ fn resolve_volume(volume: &str, base: &std::path::Path) -> String {
         .components()
         .filter(|c| !matches!(c, std::path::Component::CurDir))
         .collect();
-    let resolved = resolved.to_string_lossy();
-    if rest.is_empty() {
-        resolved.to_string()
-    } else {
-        format!("{resolved}:{rest}")
-    }
+    format!("{}:{rest}", resolved.to_string_lossy())
 }
 
 #[derive(Clone, Copy)]

@@ -107,6 +107,12 @@ pub fn parse_wire_source(from: &str) -> anyhow::Result<(AgentName, String)> {
     Ok((agent, channel.to_string()))
 }
 
+/// Whether `name` can be an environment variable's name: not empty, and
+/// without `=` or NUL, which the environment cannot hold.
+pub fn is_env_var_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['=', '\0'])
+}
+
 /// An agent version, which becomes an image tag: `[A-Za-z0-9_][A-Za-z0-9._-]{0,127}`.
 pub fn validate_version(version: &str) -> anyhow::Result<()> {
     let mut chars = version.chars();

@@ -3,7 +3,7 @@
 
 use super::compose::{WireSpec, validate_wires};
 use super::credentials::{CredentialMap, validate_credentials, validate_unmetered};
-use super::name::AgentName;
+use super::name::{AgentName, is_env_var_name};
 use super::{Budget, RecordMode};
 use crate::network::provider::prices::{PriceMap, validate_prices};
 use crate::state::budget_store::StoreLoss;
@@ -162,7 +162,7 @@ pub struct WireKeySource {
 impl WireKeySource {
     fn validate(&self) -> anyhow::Result<()> {
         match (&self.from_env, &self.from_file) {
-            (Some(var), None) if !var.is_empty() && !var.contains('=') => Ok(()),
+            (Some(var), None) if is_env_var_name(var) => Ok(()),
             (None, Some(path)) if !path.trim().is_empty() => Ok(()),
             _ => anyhow::bail!("key: set one of from_env (a variable name) and from_file"),
         }
