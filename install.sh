@@ -329,13 +329,14 @@ install_libkrun_linux() {
   [ "$got_commit" = "$LIBKRUN_COMMIT" ] \
     || die "libkrun $LIBKRUN_VERSION is commit $got_commit, not the pinned $LIBKRUN_COMMIT; not building it"
   jobs=$(nproc 2> /dev/null || getconf _NPROCESSORS_ONLN 2> /dev/null || echo 2)
-  log=${TMPDIR:-/tmp}/qontain-libkrun-build.log
+  log=$(mktemp "${TMPDIR:-/tmp}/qontain-libkrun-build.XXXXXX")
   make -C "$krun_tmp/libkrun" -j"$jobs" NET=1 > "$log" 2>&1 \
     || die "libkrun build failed; log: $log"
   $sudo make -C "$krun_tmp/libkrun" install NET=1 PREFIX=/usr/local > /dev/null
   printf '/usr/local/lib64\n/usr/local/lib\n/usr/local/lib/%s-linux-gnu\n' "$arch" \
     | $sudo tee /etc/ld.so.conf.d/qontain-libkrun.conf > /dev/null
   $sudo ldconfig
+  rm -f "$log"
 }
 
 say "installing qontain ${version:-(latest release)} for $target$([ "$microvm" = 1 ] && echo ', with microVM support') into $install_dir"
@@ -360,7 +361,12 @@ if [ "$dry_run" = 1 ]; then
 fi
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/qontain-install.XXXXXX")
-trap 'rm -rf "$tmp"' EXIT
+staging=0
+cleanup() {
+  rm -rf "$tmp"
+  [ "$staging" = 0 ] || rm -f "$install_dir/.qontain.new.$$" "$install_dir/.qontain-guest.new.$$"
+}
+trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -427,8 +433,13 @@ fi
 
 mkdir -p "$install_dir" 2> /dev/null || die "cannot create $install_dir; set QONTAIN_INSTALL_DIR to a directory you can write"
 [ -w "$install_dir" ] || die "$install_dir is not writable; set QONTAIN_INSTALL_DIR to a directory you can write (this installer does not use sudo for it)"
+for bin in qontain qontain-guest; do
+  # mv would move the new binary into the directory instead.
+  [ ! -d "$install_dir/$bin" ] || die "$install_dir/$bin is a directory; move it away and rerun. Nothing was installed."
+done
 # Stage next to the target, then rename over it: an atomic replace, and
 # macOS kills a signed binary that is rewritten in place.
+staging=1
 for bin in qontain qontain-guest; do
   cp "$src/$bin" "$install_dir/.$bin.new.$$"
   chmod 755 "$install_dir/.$bin.new.$$"
@@ -436,6 +447,7 @@ done
 for bin in qontain qontain-guest; do
   mv -f "$install_dir/.$bin.new.$$" "$install_dir/$bin"
 done
+staging=0
 
 installed=$("$install_dir/qontain" --version 2> /dev/null) || installed="qontain ${got_version#v}"
 say "installed $installed to $install_dir"

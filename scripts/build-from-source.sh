@@ -26,11 +26,29 @@ LIBKRUN_COMMIT=43b2f5aadeebb90f42053c9df2ec8b16583e554f
 MACOS_LIBKRUN_VERSION=v1.19.8
 PREFIX=${PREFIX:-$HOME/.local}
 bindir=${QONTAIN_INSTALL_DIR:-$PREFIX/bin}
-microvm=1
-[ "${1:-}" = --no-microvm ] && microvm=0
 
 say() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
+usage() {
+  echo "usage: scripts/build-from-source.sh [--no-microvm]"
+}
+
+microvm=1
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --no-microvm) microvm=0 ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    *) die "unknown option: $1 ($(usage))" ;;
+  esac
+  shift
+done
+
+tmp=
+cleanup() { [ -z "$tmp" ] || rm -rf "$tmp"; }
+trap cleanup EXIT
 
 cd "$(dirname "$0")/.."
 { [ -f Cargo.toml ] && grep -q '^name = "qontain"' Cargo.toml; } || die "run this from the qontain repository"
@@ -62,13 +80,15 @@ install_libkrun_linux() {
   else
     die "no dnf or apt-get; install libkrun $LIBKRUN_VERSION yourself, or use --no-microvm"
   fi
-  local tmp want_sum got_commit
+  local want_sum got_commit
   case "$arch" in
     x86_64) want_sum=$LIBKRUNFW_SHA256_x86_64 ;;
     aarch64) want_sum=$LIBKRUNFW_SHA256_aarch64 ;;
     *) die "no pinned libkrunfw checksum for $arch" ;;
   esac
   tmp=$(mktemp -d)
+  local log
+  log=$(mktemp "${TMPDIR:-/tmp}/qontain-libkrun-build.XXXXXX")
   say "installing libkrunfw $LIBKRUNFW_VERSION (prebuilt guest kernel)"
   curl -sSfL -o "$tmp/krunfw.tgz" \
     "https://github.com/containers/libkrunfw/releases/download/$LIBKRUNFW_VERSION/libkrunfw-$arch.tgz"
@@ -80,13 +100,13 @@ install_libkrun_linux() {
   got_commit=$(git -C "$tmp/libkrun" rev-parse HEAD)
   [ "$got_commit" = "$LIBKRUN_COMMIT" ] \
     || die "libkrun $LIBKRUN_VERSION is commit $got_commit, not the pinned $LIBKRUN_COMMIT; not building it"
-  make -C "$tmp/libkrun" -j"$(nproc)" NET=1 > "$tmp/libkrun-build.log" 2>&1 \
-    || die "libkrun build failed; log: $tmp/libkrun-build.log"
+  make -C "$tmp/libkrun" -j"$(nproc)" NET=1 > "$log" 2>&1 \
+    || die "libkrun build failed; log: $log"
   sudo make -C "$tmp/libkrun" install NET=1 PREFIX=/usr/local > /dev/null
   printf '/usr/local/lib64\n/usr/local/lib\n/usr/local/lib/%s-linux-gnu\n' "$arch" \
     | sudo tee /etc/ld.so.conf.d/qontain-libkrun.conf > /dev/null
   sudo ldconfig
-  rm -rf "$tmp"
+  rm -f "$log"
 }
 
 # Fail unless Homebrew installed the tested version of a formula (a
@@ -153,10 +173,18 @@ as_owner=()
 mkdir -p "$bindir" 2> /dev/null || true
 [ -w "$bindir" ] || as_owner=(sudo)
 ${as_owner[@]+"${as_owner[@]}"} mkdir -p "$bindir"
-# Replace rather than overwrite: macOS kills a signed binary rewritten in place.
-${as_owner[@]+"${as_owner[@]}"} rm -f "$bindir/qontain" "$bindir/qontain-guest"
-${as_owner[@]+"${as_owner[@]}"} cp target/release/qontain "$bindir/"
-if [ "$microvm" = 1 ]; then ${as_owner[@]+"${as_owner[@]}"} cp target/release/qontain-guest "$bindir/"; fi
+# Stage next to the target, then rename over it: an atomic replace, and
+# macOS kills a signed binary that is rewritten in place.
+install_bin() { # name
+  ${as_owner[@]+"${as_owner[@]}"} cp "target/release/$1" "$bindir/.$1.new.$$"
+  ${as_owner[@]+"${as_owner[@]}"} mv -f "$bindir/.$1.new.$$" "$bindir/$1"
+}
+install_bin qontain
+if [ "$microvm" = 1 ]; then
+  install_bin qontain-guest
+else
+  ${as_owner[@]+"${as_owner[@]}"} rm -f "$bindir/qontain-guest"
+fi
 say "installed $("$bindir/qontain" --version) to $bindir"
 case ":$PATH:" in
   *":$bindir:"*) ;;

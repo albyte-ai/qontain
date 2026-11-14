@@ -15,7 +15,11 @@ set -euo pipefail
 
 os=$(uname -s)
 setup=1
-[ "${1:-}" = --skip-setup ] && setup=0
+case "${1:-}" in
+  "") ;;
+  --skip-setup) setup=0 ;;
+  *) echo "usage: scripts/macos-e2e.sh [--skip-setup]" >&2; exit 2 ;;
+esac
 
 if [ "$os" = Darwin ]; then
   [ "$(uname -m)" = arm64 ] || { echo "needs Apple Silicon: libkrun supports macOS only on arm64" >&2; exit 2; }
@@ -184,7 +188,7 @@ if [ "$os" != Darwin ]; then
   if [ -n "$vmm" ] && [ -d "/proc/$vmm/root/vm/root" ] && [ -z "$homes" ] && [ ! -e "/proc/$vmm/root/etc/passwd" ]; then
     pass "the VMM sees only its minimal root"
   else
-    fail "the VMM's root: $(ls "/proc/$vmm/root/" 2> /dev/null | tr '\n' ' ') ${homes}"
+    fail "the VMM's root: $(find "/proc/$vmm/root/" -mindepth 1 -maxdepth 1 -printf '%f ' 2> /dev/null) ${homes}"
   fi
   links=$( [ -n "$vmm" ] && tail -n +3 "/proc/$vmm/net/dev" | cut -d: -f1 | tr -d ' ' | tr '\n' ' ' || true)
   if [ "$links" = "lo " ]; then pass "the VMM has no network but loopback"; else fail "the VMM's network devices: ${links:-unknown}"; fi
@@ -262,9 +266,8 @@ wait "$compose_pid" 2> /dev/null || true
 for check in "tool1 200 first tool call allowed" "tool2 200 second tool call allowed" \
   "tool3 429 tool budget enforced" "egress_denied_host 403 unlisted host denied" \
   "egress_allowed_host 401 allowlisted host reached through the broker"; do
-  set -- $check
-  key=$1 value=$2; shift 2
-  if grep -qx "$key=$value" "$work/compose.out"; then pass "$*"; else fail "$*: $(grep "^$key=" "$work/compose.out" || echo none)"; fi
+  read -r key value what <<< "$check"
+  if grep -qx "$key=$value" "$work/compose.out"; then pass "$what"; else fail "$what: $(grep "^$key=" "$work/compose.out" || echo none)"; fi
 done
 run_id=$(sed -n 's/.*Flight recorder: \(run-[0-9a-f]*\).*/\1/p' "$work/compose.out" | head -1)
 [ -n "$run_id" ] && "$qontain" events "$run_id" > "$work/events.out" 2>&1 || true

@@ -19,13 +19,17 @@ record=0
 soak=0
 compare_args=()
 harness=()
+die() { printf 'error: %s\n' "$*" >&2; exit 2; }
+needs_value() { # option remaining-arg-count
+  [ "$2" -ge 2 ] || die "$1 needs a value"
+}
 while [ $# -gt 0 ]; do
   case "$1" in
-    --baseline) baseline=$2; shift 2 ;;
-    --out) out=$2; shift 2 ;;
+    --baseline) needs_value "$1" $#; baseline=$2; shift 2 ;;
+    --out) needs_value "$1" $#; out=$2; shift 2 ;;
     --no-compare) compare=0; shift ;;
     --record-baseline) record=1; compare=0; shift ;;
-    --threshold|--latency-floor-ms|--rss-floor-kb) compare_args+=("$1" "$2"); shift 2 ;;
+    --threshold|--latency-floor-ms|--rss-floor-kb) needs_value "$1" $#; compare_args+=("$1" "$2"); shift 2 ;;
     --any-host) compare_args+=("$1"); shift ;;
     --soak) soak=1; harness+=("$1"); shift ;;
     *) harness+=("$1"); shift ;;
