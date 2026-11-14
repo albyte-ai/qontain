@@ -1,0 +1,31 @@
+---
+source: tests/cli.rs
+expression: "ok(s.cmd().args(*sub).arg(\"--help\"))"
+---
+Run AI agents like untrusted code: own kernel, no network, a broker for every request
+
+Usage: qontain <COMMAND>
+
+Commands:
+  build      Build an agent image from a Qontainfile
+  push       Push an agent image to an OCI registry
+  pull       Pull an agent image from an OCI registry
+  images     List local agent images
+  run        Run an agent in its sandbox (microVM, namespace sandbox or docker)
+  compose    Start a multi-agent topology from a compose file
+  ps         List running agents
+  logs       Show the output of a detached agent
+  inspect    Inspect an agent's ports, metered usage, budget and tool calls
+  stop       Stop a running agent
+  events     Show the flight recorder for a run (egress, tool calls, channel messages)
+  top        Live per-agent usage: tokens, cost, requests, tool calls, budget left
+  broker     Run the egress broker standalone as a sidecar (ECS/k8s/EC2), config-driven
+  kill-all   Global kill switch: stop every agent and supervisor on this host
+  dashboard  Read-only web dashboard on a loopback address
+  doctor     Check that this host and build can run agents, and say what to fix
+  init       Initialize a new Qontainfile in the current directory
+  help       Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version

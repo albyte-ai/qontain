@@ -1,0 +1,10 @@
+---
+source: tests/cli.rs
+expression: "ok(s.cmd().args(*sub).arg(\"--help\"))"
+---
+Initialize a new Qontainfile in the current directory
+
+Usage: qontain init
+
+Options:
+  -h, --help  Print help

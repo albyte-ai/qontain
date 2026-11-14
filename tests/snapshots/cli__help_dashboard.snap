@@ -1,0 +1,12 @@
+---
+source: tests/cli.rs
+expression: "ok(s.cmd().args(*sub).arg(\"--help\"))"
+---
+Read-only web dashboard on a loopback address
+
+Usage: qontain dashboard [OPTIONS]
+
+Options:
+      --bind <BIND>  Loopback address to bind; non-loopback addresses are refused [default: 127.0.0.1]
+  -p, --port <PORT>  Port to listen on [default: 7300]
+  -h, --help         Print help

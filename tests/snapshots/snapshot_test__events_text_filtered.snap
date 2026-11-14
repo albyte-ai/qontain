@@ -1,7 +1,0 @@
----
-source: tests/snapshot_test.rs
-expression: "qontain(home.path(),\n&[\"events\", \"run-fixture\", \"--agent\", \"writer\", \"--kind\", \"egress_denied\"])"
----
-Run: run-fixture (1 events)
-SEQ    T+         KIND             AGENT              DETAIL
-6      0.000s     egress_denied    writer             api.openai.com (budget_exhausted)

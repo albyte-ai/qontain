@@ -1,0 +1,22 @@
+---
+source: tests/cli.rs
+expression: "ok(s.cmd().args(*sub).arg(\"--help\"))"
+---
+Run an agent in its sandbox (microVM, namespace sandbox or docker)
+
+Usage: qontain run [OPTIONS] [IMAGE]
+
+Arguments:
+  [IMAGE]  Agent image to run (name:tag); not needed with --file
+
+Options:
+  -n, --name <NAME>                    Name for this agent instance: lowercase letters, digits, '-' and '_'
+  -p, --port <PORT>                    Port mappings host:container, published on 127.0.0.1 (default: the spec's `ports`)
+  -e, --env <ENV>                      Environment variables KEY=VALUE
+  -v, --volume <VOLUME>                Host mounts host:container[:ro|rw] (host paths must exist)
+      --budget-tokens <BUDGET_TOKENS>  Token budget limit
+      --budget-cost <BUDGET_COST>      Cost budget limit (USD)
+  -d, --detach                         Run in detached mode
+  -f, --file <FILE>                    Run from a Qontainfile instead of an image
+      --accept-image-policy            Grant an image the outbound hosts and tools its own spec asks for. Without it, an image asking for any is refused; a Qontainfile passed with --file is the operator's own and needs no flag
+  -h, --help                           Print help

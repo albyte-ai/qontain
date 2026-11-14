@@ -1,0 +1,12 @@
+---
+source: tests/cli.rs
+expression: "ok(s.cmd().args(*sub).arg(\"--help\"))"
+---
+List running agents
+
+Usage: qontain ps [OPTIONS]
+
+Options:
+  -a, --all   Show all agents (including stopped)
+      --json  Output as JSON
+  -h, --help  Print help

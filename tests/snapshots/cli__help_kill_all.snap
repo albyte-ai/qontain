@@ -1,0 +1,12 @@
+---
+source: tests/cli.rs
+expression: "ok(s.cmd().args(*sub).arg(\"--help\"))"
+---
+Global kill switch: stop every agent and supervisor on this host
+
+Usage: qontain kill-all [OPTIONS]
+
+Options:
+  -y, --yes                Skip the confirmation prompt (required when stdin is not a terminal)
+      --timeout <TIMEOUT>  Seconds to wait for supervisors to stop before SIGKILLing them [default: 30]
+  -h, --help               Print help

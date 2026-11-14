@@ -1,0 +1,17 @@
+---
+source: tests/cli.rs
+expression: "ok(s.cmd().args(*sub).arg(\"--help\"))"
+---
+Start a multi-agent topology from a compose file
+
+Usage: qontain compose <COMMAND>
+
+Commands:
+  up      Start all agents defined in the compose file
+  down    Stop all agents
+  status  Show status of all agents in the composition
+  replay  Re-run the topology against a recorded run's responses (no live egress)
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
