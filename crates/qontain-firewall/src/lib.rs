@@ -239,19 +239,37 @@ pub fn normalize(args: &[String]) -> Vec<String> {
 /// installed after it go back, the present ones taken out first, so they
 /// end up in their installed order above those still in place.
 pub fn repair_plan(items: &[Item], listings: &Listings) -> Vec<(Family, Vec<String>)> {
-    let own: HashSet<&str> = items
+    // A chain is its family, table and name: one of the same name in
+    // another table or family is another chain.
+    let own: HashSet<(Family, &str, &str)> = items
         .iter()
         .filter_map(|item| match item {
-            Item::Chain { name, .. } => Some(name.as_str()),
+            Item::Chain {
+                family,
+                table,
+                name,
+            } => Some((*family, *table, name.as_str())),
             Item::Rule { .. } => None,
         })
         .collect();
-    let damaged: HashSet<&str> = items
+    let damaged: HashSet<(Family, &str, &str)> = items
         .iter()
         .filter(|item| !item.present(listings))
         .filter_map(|item| match item {
-            Item::Chain { name, .. } => Some(name.as_str()),
-            Item::Rule { chain, .. } => own.contains(chain.as_str()).then_some(chain.as_str()),
+            Item::Chain {
+                family,
+                table,
+                name,
+            } => Some((*family, *table, name.as_str())),
+            Item::Rule {
+                family,
+                table,
+                chain,
+                ..
+            } => {
+                let id = (*family, *table, chain.as_str());
+                own.contains(&id).then_some(id)
+            }
         })
         .collect();
     let mut restack: HashSet<(Family, &str, &str)> = HashSet::new();
@@ -262,12 +280,17 @@ pub fn repair_plan(items: &[Item], listings: &Listings) -> Vec<(Family, Vec<Stri
                 family,
                 table,
                 name,
-            } if damaged.contains(name.as_str()) => {
+            } if damaged.contains(&(*family, *table, name.as_str())) => {
                 let action = if item.present(listings) { "-F" } else { "-N" };
                 plan.push((*family, strings(&["-t", table, action, name])));
             }
-            Item::Rule { chain, .. } if damaged.contains(chain.as_str()) => {
-                plan.push((item.family(), item.install_args()));
+            Item::Rule {
+                family,
+                table,
+                chain,
+                ..
+            } if damaged.contains(&(*family, *table, chain.as_str())) => {
+                plan.push((*family, item.install_args()));
             }
             Item::Rule {
                 family,
@@ -275,7 +298,7 @@ pub fn repair_plan(items: &[Item], listings: &Listings) -> Vec<(Family, Vec<Stri
                 chain,
                 at: Place::Stack,
                 ..
-            } if !own.contains(chain.as_str()) => {
+            } if !own.contains(&(*family, *table, chain.as_str())) => {
                 let stack = (*family, *table, chain.as_str());
                 if item.present(listings) {
                     if !restack.contains(&stack) {
@@ -286,10 +309,13 @@ pub fn repair_plan(items: &[Item], listings: &Listings) -> Vec<(Family, Vec<Stri
                 restack.insert(stack);
                 plan.push((*family, item.install_args()));
             }
-            Item::Rule { chain, .. }
-                if !own.contains(chain.as_str()) && !item.present(listings) =>
-            {
-                plan.push((item.family(), item.install_args()));
+            Item::Rule {
+                family,
+                table,
+                chain,
+                ..
+            } if !own.contains(&(*family, *table, chain.as_str())) && !item.present(listings) => {
+                plan.push((*family, item.install_args()));
             }
             _ => {}
         }
@@ -599,5 +625,44 @@ mod tests {
             ]
         );
         assert_eq!(plan("").len(), 3);
+    }
+
+    #[test]
+    fn a_chain_is_told_apart_from_one_of_the_same_name_elsewhere() {
+        let items = vec![
+            Item::Chain {
+                family: Family::V4,
+                table: "filter",
+                name: "QONTAIN-X".into(),
+            },
+            Item::Rule {
+                family: Family::V4,
+                table: "filter",
+                chain: "QONTAIN-X".into(),
+                at: Place::End,
+                args: strings(&["-j", "ACCEPT"]),
+            },
+            Item::Rule {
+                family: Family::V6,
+                table: "filter",
+                chain: "QONTAIN-X".into(),
+                at: Place::End,
+                args: strings(&["-j", "DROP"]),
+            },
+        ];
+        let listings = Listings::from([
+            (
+                (Family::V4, "filter"),
+                Listing::parse("-N QONTAIN-X\n-A QONTAIN-X -j ACCEPT\n"),
+            ),
+            ((Family::V6, "filter"), Listing::parse("-N QONTAIN-X\n")),
+        ]);
+        // The ip6tables chain is not ours: its rule goes back on its own,
+        // and our intact iptables chain is not flushed.
+        let plan: Vec<String> = repair_plan(&items, &listings)
+            .iter()
+            .map(|(family, args)| format!("{} {}", family.tool(), args.join(" ")))
+            .collect();
+        assert_eq!(plan, ["ip6tables -t filter -A QONTAIN-X -j DROP"]);
     }
 }
