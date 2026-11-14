@@ -2,7 +2,7 @@
   "name": "@qontain/sdk",
   "version": "0.1.0",
   "description": "SDK for agents running under the qontain runtime: broker client and agent server",
-  "license": "Apache-2.0",
+  "license": "(MIT OR Apache-2.0)",
   "author": "Albin <albin@albyte.ai>",
   "homepage": "https://github.com/albyte-ai/qontain",
   "repository": {

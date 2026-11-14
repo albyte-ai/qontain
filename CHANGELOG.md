@@ -200,6 +200,8 @@ first commit.
 
 ### Changed
 
+- qontain is dual licensed under MIT OR Apache-2.0 (LICENSE-MIT,
+  LICENSE-APACHE), instead of Apache-2.0 alone.
 - **Breaking:** `install.sh` installs a GitHub release instead of building
   the checkout: it downloads the archive for the host, checks it against
   `SHA256SUMS` (and with `--verify-provenance`, its build attestation), and

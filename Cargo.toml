@@ -98,6 +98,6 @@ exclude = ["fuzz"]
 [workspace.package]
 rust-version = "1.89"
 authors = ["Albin <albin@albyte.ai>"]
-license = "Apache-2.0"
+license = "MIT OR Apache-2.0"
 repository = "https://github.com/albyte-ai/qontain"
 homepage = "https://github.com/albyte-ai/qontain"

@@ -78,3 +78,10 @@ suitable KVM host on EC2.
 - Match the code around you, and keep diffs focused on one change.
 - Comment only what the code cannot say. Explain why in the commit message.
 - Commit messages: a short imperative subject, then what changed and why.
+
+## Licensing
+
+qontain is licensed under MIT OR Apache-2.0. Unless you explicitly state
+otherwise, any contribution intentionally submitted for inclusion by you,
+as defined in the Apache-2.0 license, shall be dual licensed under both,
+without any additional terms or conditions.

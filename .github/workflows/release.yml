@@ -5,7 +5,7 @@ name: Release
 #
 # Each archive, qontain[-microvm]-<version>-<target>.tar.gz, holds qontain,
 # qontain-guest (the static musl helper vsock-only microVMs run, for the
-# matching architecture), LICENSE, NOTICE and README.md:
+# matching architecture), LICENSE-MIT, LICENSE-APACHE, NOTICE and README.md:
 # - qontain-<version>-{x86_64,aarch64}-unknown-linux-gnu: the native
 #   namespace sandbox, glibc 2.17+. Cross-built on one runner with
 #   cargo-zigbuild, which links against an old glibc.
@@ -218,7 +218,7 @@ jobs:
             install -m 755 "$2" "$stage/$stem/qontain"
             install -m 755 "$3" "$stage/$stem/qontain-guest"
             shift 3
-            install -m 644 LICENSE NOTICE README.md "$@" "$stage/$stem/"
+            install -m 644 LICENSE-MIT LICENSE-APACHE NOTICE README.md "$@" "$stage/$stem/"
             tar -C "$stage" --owner=0 --group=0 --numeric-owner -czf "dist/$stem.tar.gz" "$stem"
           }
           for arch in x86_64 aarch64; do

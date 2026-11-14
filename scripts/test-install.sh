@@ -49,7 +49,7 @@ pack() { # dir version prefix target label
   mkdir -p "$work/stage/$stem"
   stub "$work/stage/$stem/qontain" "qontain $2$5"
   stub "$work/stage/$stem/qontain-guest" "qontain-guest $2"
-  cp "$root/LICENSE" "$root/NOTICE" "$root/README.md" "$work/stage/$stem/"
+  cp "$root/LICENSE-MIT" "$root/LICENSE-APACHE" "$root/NOTICE" "$root/README.md" "$work/stage/$stem/"
   case $4 in
     *-apple-darwin) cp "$root/packaging/macos/qontain.entitlements" "$work/stage/$stem/" ;;
   esac

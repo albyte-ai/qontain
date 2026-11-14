@@ -98,7 +98,7 @@ Each release also carries the `install.sh` it was built with, covered by
 
 Each archive holds one directory, named like the archive, with `qontain`,
 `qontain-guest` (the static Linux helper microVMs run, for the matching
-architecture), `LICENSE`, `NOTICE` and `README.md`. The microVM build links
+architecture), `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE` and `README.md`. The microVM build links
 libkrun dynamically, which is why it is a separate archive: the default
 build runs without it. None of the release builds include the docker
 backend; build it from source with `--features docker`.

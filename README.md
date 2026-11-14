@@ -9,7 +9,7 @@
 
 <p align="center">
   <a href="https://github.com/albyte-ai/qontain/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/albyte-ai/qontain/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
+  <a href="#license"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue"></a>
 </p>
 
 qontain runs each agent in its own microVM with no network: that is what a
@@ -456,5 +456,14 @@ does not fall back on a missing tag or an invalid image.
 
 ## License
 
-Copyright 2026 Albin. Licensed under [Apache-2.0](LICENSE); see
-[NOTICE](NOTICE).
+Copyright 2026 Albin. Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE)), or
+- MIT license ([LICENSE-MIT](LICENSE-MIT)),
+
+at your option; see also [NOTICE](NOTICE).
+
+Unless you explicitly state otherwise, any contribution intentionally
+submitted for inclusion in qontain by you, as defined in the Apache-2.0
+license, shall be dual licensed as above, without any additional terms or
+conditions.
