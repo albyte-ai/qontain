@@ -8,7 +8,7 @@
 //! program installed after it turns known-dangerous calls and arguments into
 //! EPERM.
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use seccompiler::{
     BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
     SeccompRule, TargetArch,
@@ -101,7 +101,6 @@ const VMM_ONLY_DENIED: &[i64] = &[
 /// Calls with dangerous arguments (clone, socket, socketpair, ioctl) are
 /// allowed here and narrowed by `container_arg_rules`.
 const CONTAINER_ALLOWED: &[i64] = &[
-    // Memory
     libc::SYS_brk,
     libc::SYS_mmap,
     libc::SYS_mprotect,
@@ -120,7 +119,6 @@ const CONTAINER_ALLOWED: &[i64] = &[
     libc::SYS_pkey_alloc,
     libc::SYS_pkey_free,
     libc::SYS_pkey_mprotect,
-    // File descriptors and I/O
     libc::SYS_read,
     libc::SYS_write,
     libc::SYS_readv,
@@ -161,7 +159,6 @@ const CONTAINER_ALLOWED: &[i64] = &[
     libc::SYS_io_submit,
     libc::SYS_io_cancel,
     libc::SYS_io_getevents,
-    // Filesystem
     libc::SYS_openat,
     libc::SYS_newfstatat,
     libc::SYS_fstat,
@@ -210,7 +207,6 @@ const CONTAINER_ALLOWED: &[i64] = &[
     libc::SYS_removexattr,
     libc::SYS_lremovexattr,
     libc::SYS_fremovexattr,
-    // Processes, threads and sessions
     libc::SYS_clone,
     libc::SYS_execve,
     libc::SYS_execveat,
@@ -270,7 +266,6 @@ const CONTAINER_ALLOWED: &[i64] = &[
     libc::SYS_setfsgid,
     libc::SYS_setgroups,
     libc::SYS_capget,
-    // Signals
     libc::SYS_rt_sigaction,
     libc::SYS_rt_sigprocmask,
     libc::SYS_rt_sigreturn,
@@ -283,7 +278,6 @@ const CONTAINER_ALLOWED: &[i64] = &[
     libc::SYS_kill,
     libc::SYS_tkill,
     libc::SYS_tgkill,
-    // Time
     libc::SYS_clock_gettime,
     libc::SYS_clock_getres,
     libc::SYS_clock_nanosleep,
@@ -297,11 +291,9 @@ const CONTAINER_ALLOWED: &[i64] = &[
     libc::SYS_timer_getoverrun,
     libc::SYS_timer_delete,
     libc::SYS_times,
-    // System information
     libc::SYS_uname,
     libc::SYS_sysinfo,
     libc::SYS_getrandom,
-    // Sockets
     libc::SYS_socket,
     libc::SYS_socketpair,
     libc::SYS_connect,
@@ -424,6 +416,9 @@ const NAMESPACE_CLONE_FLAGS: &[libc::c_int] = &[
 #[cfg(target_arch = "x86_64")]
 const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 
+/// The most instructions the kernel accepts in one program (BPF_MAXINSNS).
+const MAX_PROGRAM_LEN: usize = 4096;
+
 /// A seccomp policy: BPF programs installed in order.
 pub struct Policy {
     programs: Vec<BpfProgram>,
@@ -479,14 +474,18 @@ impl Policy {
     /// Install on the calling thread without allocating, for a forked
     /// child. Sets no_new_privs first. Returns the errno on failure.
     pub(crate) fn apply_after_fork(&self) -> Result<(), i32> {
+        // SAFETY: PR_SET_NO_NEW_PRIVS takes integer arguments only.
         if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
             return Err(crate::child::errno());
         }
         for program in &self.programs {
             let prog = libc::sock_fprog {
+                // At most MAX_PROGRAM_LEN, checked when it was compiled.
                 len: program.len() as libc::c_ushort,
                 filter: program.as_ptr() as *mut libc::sock_filter,
             };
+            // SAFETY: `prog` points at `program`, which outlives the call;
+            // the kernel copies the filter and never writes through it.
             let ret = unsafe {
                 libc::syscall(
                     libc::SYS_seccomp,
@@ -527,10 +526,23 @@ fn target_arch() -> Result<TargetArch> {
 }
 
 fn compile(rules: Rules, mismatch: SeccompAction, matched: SeccompAction) -> Result<BpfProgram> {
-    SeccompFilter::new(rules, mismatch, matched, target_arch()?)
+    let program: BpfProgram = SeccompFilter::new(rules, mismatch, matched, target_arch()?)
         .map_err(|e| anyhow!("Failed to build seccomp filter: {e:?}"))?
         .try_into()
-        .map_err(|e| anyhow!("Failed to compile seccomp BPF: {e:?}"))
+        .map_err(|e| anyhow!("Failed to compile seccomp BPF: {e:?}"))?;
+    within_kernel_limit(program)
+}
+
+/// Refuse a program the kernel would reject, or whose length would not fit
+/// the 16-bit length it is installed with.
+fn within_kernel_limit(program: BpfProgram) -> Result<BpfProgram> {
+    if program.len() > MAX_PROGRAM_LEN {
+        bail!(
+            "seccomp program has {} instructions, more than the kernel's {MAX_PROGRAM_LEN}",
+            program.len()
+        );
+    }
+    Ok(program)
 }
 
 /// Unconditional rules (an empty rule list matches any arguments).
@@ -633,33 +645,4 @@ fn x32_guard() -> Option<BpfProgram> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn both_policies_compile() {
-        let expected = if cfg!(target_arch = "x86_64") { 3 } else { 2 };
-        assert_eq!(Policy::container().unwrap().programs.len(), expected);
-        assert_eq!(Policy::vmm().unwrap().programs.len(), expected);
-    }
-
-    #[test]
-    fn nothing_is_both_allowed_and_unconditionally_denied() {
-        let allowed: std::collections::HashSet<i64> = CONTAINER_ALLOWED
-            .iter()
-            .chain(CONTAINER_ALLOWED_ARCH)
-            .copied()
-            .collect();
-        for nr in ALWAYS_DENIED {
-            assert!(!allowed.contains(nr), "syscall {nr} is allowed and denied");
-        }
-        assert_eq!(
-            allowed.len(),
-            CONTAINER_ALLOWED.len() + CONTAINER_ALLOWED_ARCH.len()
-        );
-        assert!(
-            !allowed.contains(&libc::SYS_clone3),
-            "clone3 must stay ENOSYS"
-        );
-    }
-}
+mod tests;
