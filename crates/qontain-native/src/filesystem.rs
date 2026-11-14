@@ -201,6 +201,7 @@ struct VolumePlan {
     source: CString,
     components: Vec<CString>,
     is_dir: bool,
+    bind_flags: libc::c_ulong,
     remount_flags: libc::c_ulong,
 }
 
@@ -417,6 +418,7 @@ impl MountPlan {
                     source: cstring(source)?,
                     components,
                     is_dir: meta.is_dir(),
+                    bind_flags: volume_bind_flags(bind.read_only),
                     remount_flags: libc::MS_BIND
                         | libc::MS_REMOUNT
                         | ROOT_FLAGS
@@ -463,7 +465,7 @@ impl MountPlan {
                         volume.source.as_ptr(),
                         target_path.as_ptr(),
                         std::ptr::null(),
-                        libc::MS_BIND | libc::MS_REC,
+                        volume.bind_flags,
                         std::ptr::null(),
                     )
                 },
@@ -778,6 +780,16 @@ fn mount_dev(root: &OwnedFd) -> Result<(), Fail> {
     Ok(())
 }
 
+/// A read-only volume is not recursive: a submount beneath it would keep
+/// its own, possibly writable, flags.
+fn volume_bind_flags(read_only: bool) -> libc::c_ulong {
+    if read_only {
+        libc::MS_BIND
+    } else {
+        libc::MS_BIND | libc::MS_REC
+    }
+}
+
 /// Flags of the filesystem at `path` that a remount of a bind of it keeps.
 pub(crate) fn inherited_flags(path: &Path) -> libc::c_ulong {
     use nix::sys::statvfs::{FsFlags, statvfs};
@@ -900,6 +912,22 @@ mod tests {
             read_only: false,
         }];
         assert!(MountPlan::new(&dir, None, false, &mounts, true, &[]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_volumes_do_not_bring_their_submounts() {
+        let dir = temp_root("recursive");
+        let volume = |read_only| BindMount {
+            host_path: dir.display().to_string(),
+            container_path: "/data".into(),
+            read_only,
+        };
+        let plan =
+            MountPlan::new(&dir, None, false, &[volume(true), volume(false)], true, &[]).unwrap();
+        assert_eq!(plan.volumes[0].bind_flags & libc::MS_REC, 0);
+        assert_ne!(plan.volumes[0].remount_flags & libc::MS_RDONLY, 0);
+        assert_ne!(plan.volumes[1].bind_flags & libc::MS_REC, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

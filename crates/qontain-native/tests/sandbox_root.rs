@@ -225,6 +225,38 @@ fn a_read_only_root_rejects_writes() {
     assert!(!fixture.rootfs().join("scratch/probe").exists());
 }
 
+/// A mount beneath a read-only volume's host directory is not brought into
+/// the sandbox, where it would keep its own, writable, flags.
+#[test]
+fn a_mount_inside_a_read_only_volume_is_not_writable() {
+    if !privileged() {
+        return;
+    }
+    let fixture = Fixture::new("nested");
+    let volume = fixture.base.join("volume");
+    let nested = volume.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    let mounted = Command::new("mount")
+        .args(["-t", "tmpfs", "-o", "mode=1777,size=1m", "tmpfs"])
+        .arg(&nested)
+        .status()
+        .unwrap();
+    assert!(mounted.success());
+    let mut config = fixture.config(
+        "root-nested",
+        "(echo x > /volume/nested/probe) 2> /out/err; echo $? > /out/code",
+    );
+    config
+        .volumes
+        .push((volume.display().to_string(), "/volume".into(), true));
+    let result = NativeContainer::start(&config).and_then(|mut sandbox| sandbox.wait());
+    let probe_written = nested.join("probe").exists();
+    let _ = Command::new("umount").arg(&nested).status();
+    assert_eq!(result.unwrap(), 0);
+    assert_ne!(fixture.read("code").trim(), "0", "{}", fixture.read("err"));
+    assert!(!probe_written, "wrote through a read-only volume");
+}
+
 /// As root, images live in `/root/.qontain/images`: directories the
 /// workload's uid cannot search, and namespace root cannot either.
 #[test]
