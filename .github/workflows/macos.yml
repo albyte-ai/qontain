@@ -1,8 +1,13 @@
 name: macOS
 
-# Manual: macOS runners on a private repository need paid Actions minutes.
+# Manual: hosted macOS runners are VMs without Hypervisor.framework, so
+# only the docker backend builds here; microVMs are checked on a real Mac
+# with scripts/macos-e2e.sh.
 on:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
