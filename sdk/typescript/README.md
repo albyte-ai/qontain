@@ -1,6 +1,10 @@
-# @qontain/sdk (TypeScript)
+# qontain (TypeScript SDK)
 
 For agents running under the qontain runtime. No runtime dependencies; Node 22.18+.
+
+```sh
+npm install qontain
+```
 
 - `Broker`: calls brokered tools, sends messages on declared wires, and builds
   egress URLs. Broker refusals reject with typed errors.
@@ -8,7 +12,7 @@ For agents running under the qontain runtime. No runtime dependencies; Node 22.1
   receiver for each wire channel.
 
 ```ts
-import { Agent, Broker, BudgetExceeded } from "@qontain/sdk";
+import { Agent, Broker, BudgetExceeded } from "qontain";
 
 const broker = Broker.fromEnv(); // QONTAIN_BROKER, optional QONTAIN_BROKER_TOKEN
 

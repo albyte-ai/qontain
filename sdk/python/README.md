@@ -2,6 +2,10 @@
 
 For agents running under the qontain runtime. Standard library only, Python 3.10+.
 
+```sh
+pip install qontain
+```
+
 - `Broker`: calls brokered tools, sends messages on declared wires, and builds
   egress URLs. Broker refusals raise typed errors.
 - `Agent`: HTTP server for the agent's ports, with `/health` built in and a

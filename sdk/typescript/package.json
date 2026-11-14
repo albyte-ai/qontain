@@ -1,5 +1,5 @@
 {
-  "name": "@qontain/sdk",
+  "name": "qontain",
   "version": "0.1.0",
   "description": "SDK for agents running under the qontain runtime: broker client and agent server",
   "license": "(MIT OR Apache-2.0)",
