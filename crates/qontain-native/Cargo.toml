@@ -19,3 +19,8 @@ tracing = "0.1"
 
 [dev-dependencies]
 rstest = "0.28.0"
+
+[lints.rust]
+# cargo-llvm-cov builds with --cfg coverage; forked children then write
+# their coverage before they exit.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(coverage)"] }

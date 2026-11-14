@@ -1,5 +1,8 @@
+//! An agent's cgroup v2 group and its resource limits.
+
 use anyhow::{Result, anyhow, bail};
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -8,6 +11,8 @@ use std::time::Duration;
 pub const CPU_PERIOD_US: u64 = 100_000;
 /// The kernel rejects quotas below 1ms.
 const MIN_CPU_QUOTA_US: u64 = 1_000;
+/// Millicores in one CPU.
+const MILLICORES_PER_CPU: u64 = 1000;
 /// Default per-device I/O bandwidth limits for an agent.
 pub const DEFAULT_IO_READ_BPS: u64 = 100 * 1024 * 1024;
 pub const DEFAULT_IO_WRITE_BPS: u64 = 50 * 1024 * 1024;
@@ -16,6 +21,14 @@ pub const DEFAULT_IO_WRITE_BPS: u64 = 50 * 1024 * 1024;
 const MEMORY_HIGH_PERCENT: u64 = 90;
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const QONTAIN_CGROUP: &str = "qontain";
+/// Where sysfs names block devices by `major:minor`.
+const SYS_DEV_BLOCK: &str = "/sys/dev/block";
+/// Controllers an agent's limits need, enabled for the groups below ours.
+const REQUIRED_CONTROLLERS: [&str; 3] = ["cpu", "memory", "pids"];
+/// The io controller, which not every kernel or hierarchy offers.
+const IO_CONTROLLER: &str = "io";
+/// The value of a limit that is not limited.
+const UNLIMITED: &str = "max";
 /// How long Drop waits for killed processes to leave the cgroup.
 const REMOVE_RETRIES: u32 = 100;
 const REMOVE_RETRY_DELAY: Duration = Duration::from_millis(10);
@@ -23,7 +36,7 @@ const REMOVE_RETRY_DELAY: Duration = Duration::from_millis(10);
 /// CPU quota per period for a share of CPUs given in millicores
 /// (1000 = one CPU).
 pub fn cpu_quota_us(millicores: u32, period_us: u64) -> u64 {
-    (u64::from(millicores) * period_us / 1000).max(MIN_CPU_QUOTA_US)
+    (u64::from(millicores) * period_us / MILLICORES_PER_CPU).max(MIN_CPU_QUOTA_US)
 }
 
 /// A whole block device, as io.max addresses it.
@@ -38,9 +51,14 @@ impl BlockDevice {
     /// its disk, since io.max only takes whole devices. None for
     /// filesystems without one (tmpfs, overlay, btrfs subvolumes, NFS).
     pub fn backing(path: &Path) -> Option<Self> {
+        Self::backing_in(Path::new(SYS_DEV_BLOCK), path)
+    }
+
+    /// [`Self::backing`], with sysfs's block devices at `sys_dev_block`.
+    fn backing_in(sys_dev_block: &Path, path: &Path) -> Option<Self> {
         let dev = fs::metadata(path).ok()?.dev();
         let (major, minor) = (libc::major(dev), libc::minor(dev));
-        let sys = PathBuf::from(format!("/sys/dev/block/{major}:{minor}"));
+        let sys = sys_dev_block.join(format!("{major}:{minor}"));
         if !sys.exists() {
             return None;
         }
@@ -57,7 +75,7 @@ impl BlockDevice {
     }
 
     fn io_max_line(&self, read_bps: Option<u64>, write_bps: Option<u64>) -> String {
-        let limit = |v: Option<u64>| v.map_or("max".to_string(), |v| v.to_string());
+        let limit = |v: Option<u64>| v.map_or(UNLIMITED.to_string(), |v| v.to_string());
         format!(
             "{}:{} rbps={} wbps={}",
             self.major,
@@ -81,6 +99,48 @@ pub struct CgroupLimits {
     pub io_devices: Vec<BlockDevice>,
 }
 
+impl CgroupLimits {
+    fn limits_io(&self) -> bool {
+        self.io_max_read_bps.is_some() || self.io_max_write_bps.is_some()
+    }
+}
+
+/// The interface files that apply `limits`, with their values, in writing
+/// order: swap only where the kernel accounts it, I/O only where the io
+/// controller is enabled, and io.max once per device (it takes one per
+/// write).
+fn limit_settings(
+    limits: &CgroupLimits,
+    swap_accounted: bool,
+    io_enabled: bool,
+) -> Vec<(&'static str, String)> {
+    let mut settings = vec![
+        ("memory.max", limits.memory_bytes.to_string()),
+        ("memory.high", memory_high(limits.memory_bytes).to_string()),
+    ];
+    if swap_accounted {
+        settings.push(("memory.swap.max", "0".to_string()));
+    }
+    settings.push((
+        "cpu.max",
+        format!("{} {}", limits.cpu_quota_us, limits.cpu_period_us),
+    ));
+    settings.push(("pids.max", limits.pids_max.to_string()));
+    if io_enabled && limits.limits_io() {
+        settings.extend(limits.io_devices.iter().map(|device| {
+            (
+                "io.max",
+                device.io_max_line(limits.io_max_read_bps, limits.io_max_write_bps),
+            )
+        }));
+    }
+    settings
+}
+
+fn memory_high(memory_max: u64) -> u64 {
+    memory_max / 100 * MEMORY_HIGH_PERCENT
+}
+
 /// A cgroup v2 group under /sys/fs/cgroup/qontain. Dropping it kills every
 /// process still in it and removes it.
 pub struct Cgroup {
@@ -91,12 +151,17 @@ impl Cgroup {
     /// Create `/sys/fs/cgroup/qontain/<name>` and write the limits before
     /// any process joins.
     pub fn create(name: &str, limits: &CgroupLimits) -> Result<Self> {
+        Self::create_in(Path::new(CGROUP_ROOT), name, limits)
+    }
+
+    /// [`Self::create`] in the hierarchy mounted at `root`.
+    fn create_in(root: &Path, name: &str, limits: &CgroupLimits) -> Result<Self> {
         crate::validate_name(name)?;
-        let root = Path::new(CGROUP_ROOT);
         if !root.join("cgroup.controllers").exists() {
             bail!(
-                "cgroup v2 not found at {CGROUP_ROOT}; qontain native isolation \
-                 requires the unified hierarchy (Linux 4.15+)"
+                "cgroup v2 not found at {}; qontain native isolation \
+                 requires the unified hierarchy (Linux 4.15+)",
+                root.display()
             );
         }
         let parent = root.join(QONTAIN_CGROUP);
@@ -114,35 +179,15 @@ impl Cgroup {
         // From here on an early return removes the cgroup.
         let cgroup = Self { path };
 
-        cgroup.write("memory.max", &limits.memory_bytes.to_string())?;
-        cgroup.write(
-            "memory.high",
-            &(limits.memory_bytes / 100 * MEMORY_HIGH_PERCENT).to_string(),
-        )?;
-        // Present only when the kernel accounts swap.
-        if cgroup.path.join("memory.swap.max").exists() {
-            cgroup.write("memory.swap.max", "0")?;
-        }
-        cgroup.write(
-            "cpu.max",
-            &format!("{} {}", limits.cpu_quota_us, limits.cpu_period_us),
-        )?;
-        cgroup.write("pids.max", &limits.pids_max.to_string())?;
-
-        let wants_io = limits.io_max_read_bps.is_some() || limits.io_max_write_bps.is_some();
-        if wants_io && !io_enabled {
+        if limits.limits_io() && !io_enabled {
             tracing::warn!(
                 name,
                 "io controller unavailable; agent I/O is not throttled"
             );
-        } else if wants_io {
-            // io.max takes one device per write.
-            for device in &limits.io_devices {
-                cgroup.write(
-                    "io.max",
-                    &device.io_max_line(limits.io_max_read_bps, limits.io_max_write_bps),
-                )?;
-            }
+        }
+        let swap_accounted = cgroup.path.join("memory.swap.max").exists();
+        for (file, value) in limit_settings(limits, swap_accounted, io_enabled) {
+            cgroup.write(file, &value)?;
         }
 
         tracing::info!(
@@ -174,27 +219,28 @@ impl Cgroup {
     pub fn path(&self) -> &Path {
         &self.path
     }
-
-    /// SIGKILL every process in the cgroup: cgroup.kill (Linux 5.14+), or
-    /// each pid in cgroup.procs on older kernels.
-    fn kill_all(&self) {
-        kill_all_in(&self.path);
-    }
 }
 
-/// [`Cgroup::kill_all`] for the cgroup at `path`, from a thread that does
-/// not own it.
+/// SIGKILL every process in the cgroup at `path`, from any thread:
+/// cgroup.kill (Linux 5.14+), or each pid in cgroup.procs on older kernels.
 pub(crate) fn kill_all_in(path: &Path) {
-    if fs::write(path.join("cgroup.kill"), "1").is_ok() {
+    // Interface files cannot be created: only open one the kernel has.
+    let killed = fs::OpenOptions::new()
+        .write(true)
+        .open(path.join("cgroup.kill"))
+        .and_then(|mut kill| kill.write_all(b"1"));
+    if killed.is_ok() {
         return;
     }
-    if let Ok(procs) = fs::read_to_string(path.join("cgroup.procs")) {
-        for pid in procs
-            .lines()
-            .filter_map(|l| l.trim().parse::<libc::pid_t>().ok())
-        {
-            unsafe { libc::kill(pid, libc::SIGKILL) };
-        }
+    let Ok(procs) = fs::read_to_string(path.join("cgroup.procs")) else {
+        return;
+    };
+    for pid in procs
+        .lines()
+        .filter_map(|l| l.trim().parse::<libc::pid_t>().ok())
+    {
+        // SAFETY: kill takes integers; the pids are the cgroup's members.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
     }
 }
 
@@ -203,7 +249,7 @@ impl Drop for Cgroup {
         // rmdir fails with EBUSY until the killed processes have exited, and
         // processes forked meanwhile need killing too.
         for _ in 0..REMOVE_RETRIES {
-            self.kill_all();
+            kill_all_in(&self.path);
             match fs::remove_dir(&self.path) {
                 Ok(()) => return,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
@@ -219,7 +265,7 @@ impl Drop for Cgroup {
 /// whether the optional io controller is enabled too.
 fn enable_child_controllers(parent: &Path) -> Result<bool> {
     let control = parent.join("cgroup.subtree_control");
-    for controller in ["cpu", "memory", "pids"] {
+    for controller in REQUIRED_CONTROLLERS {
         fs::write(&control, format!("+{controller}")).map_err(|e| {
             anyhow!(
                 "Failed to enable {controller} controller in {}: {e}",
@@ -227,60 +273,8 @@ fn enable_child_controllers(parent: &Path) -> Result<bool> {
             )
         })?;
     }
-    Ok(fs::write(&control, "+io").is_ok())
+    Ok(fs::write(&control, format!("+{IO_CONTROLLER}")).is_ok())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn quota_is_millicores_of_the_period() {
-        assert_eq!(cpu_quota_us(500, CPU_PERIOD_US), 50_000);
-        assert_eq!(cpu_quota_us(1000, CPU_PERIOD_US), 100_000);
-        assert_eq!(cpu_quota_us(2500, CPU_PERIOD_US), 250_000);
-        assert_eq!(cpu_quota_us(0, CPU_PERIOD_US), MIN_CPU_QUOTA_US);
-    }
-
-    #[test]
-    fn io_max_lines_name_one_device() {
-        let device = BlockDevice {
-            major: 259,
-            minor: 0,
-        };
-        assert_eq!(device.io_max_line(Some(10), None), "259:0 rbps=10 wbps=max");
-    }
-
-    #[test]
-    fn devices_without_a_disk_have_no_backing_device() {
-        assert_eq!(BlockDevice::backing(Path::new("/proc")), None);
-        assert_eq!(BlockDevice::backing(Path::new("/nonexistent/x")), None);
-    }
-
-    #[test]
-    fn a_partition_maps_to_its_whole_disk() {
-        // Whatever backs / here, it must not be a partition: io.max rejects
-        // partitions.
-        if let Some(device) = BlockDevice::backing(Path::new("/")) {
-            let sys = format!("/sys/dev/block/{}:{}", device.major, device.minor);
-            assert!(!Path::new(&sys).join("partition").exists(), "{sys}");
-        }
-    }
-
-    #[test]
-    fn cgroup_names_cannot_escape_the_qontain_group() {
-        let limits = CgroupLimits {
-            memory_bytes: 1 << 20,
-            cpu_quota_us: 1000,
-            cpu_period_us: CPU_PERIOD_US,
-            pids_max: 1,
-            io_max_read_bps: None,
-            io_max_write_bps: None,
-            io_devices: vec![],
-        };
-        for name in ["", ".", "..", "../escape", "a/b"] {
-            let err = Cgroup::create(name, &limits).err().expect(name).to_string();
-            assert!(err.contains("name"), "{name}: {err}");
-        }
-    }
-}
+mod tests;

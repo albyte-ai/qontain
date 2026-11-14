@@ -579,7 +579,7 @@ fn child1(plan: &ChildPlan, ready: RawFd, go: RawFd, reporter: Reporter) -> ! {
     unsafe {
         libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
         if libc::getppid() != plan.parent {
-            libc::_exit(child::EXIT_SETUP_FAILED);
+            child::exit_now(child::EXIT_SETUP_FAILED);
         }
     }
     child::close_fds_except([ready, go, reporter.fd()]);
@@ -616,7 +616,7 @@ fn child1(plan: &ChildPlan, ready: RawFd, go: RawFd, reporter: Reporter) -> ! {
         // sure the parent did not die before that.
         libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
         if libc::getppid() != plan.parent {
-            libc::_exit(child::EXIT_SETUP_FAILED);
+            child::exit_now(child::EXIT_SETUP_FAILED);
         }
         libc::close(ready);
         libc::close(go);
@@ -650,7 +650,7 @@ fn init(plan: &ChildPlan, reporter: Reporter, [lifeline, child1_end]: [RawFd; 2]
             revents: 0,
         };
         if libc::poll(&mut poll, 1, 0) != 0 {
-            libc::_exit(child::EXIT_SETUP_FAILED);
+            child::exit_now(child::EXIT_SETUP_FAILED);
         }
     }
     if let Some(view) = &plan.view {
