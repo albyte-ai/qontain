@@ -11,3 +11,6 @@ homepage.workspace = true
 
 [dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+rstest = "0.28.0"

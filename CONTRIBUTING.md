@@ -3,6 +3,10 @@
 Thanks for helping. Issues and pull requests are welcome; for anything
 large, open an issue first so we can agree on the approach.
 
+
+Read [docs/engineering-standards.md](docs/engineering-standards.md) before
+your first change: naming, constants, comments, test layout and coverage.
+
 ## Build and test
 
 ```bash

@@ -16,3 +16,6 @@ nix = { version = "0.31", features = ["sched", "mount", "signal", "user", "fs", 
 qontain-firewall = { version = "0.1.0", path = "../qontain-firewall" }
 seccompiler = "0.5"
 tracing = "0.1"
+
+[dev-dependencies]
+rstest = "0.28.0"
