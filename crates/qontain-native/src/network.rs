@@ -550,7 +550,7 @@ impl ContainerNetwork {
             // No IPv6 in this kernel: nothing for ip6tables to filter.
             return Ok(());
         }
-        match run_cmd(item.family().tool(), &item.install_args()) {
+        match qontain_firewall::apply(item.family(), &item.install_args()) {
             Ok(()) => {
                 self.installed.push(item);
                 Ok(())
@@ -617,7 +617,7 @@ impl Drop for ContainerNetwork {
     fn drop(&mut self) {
         for item in self.installed.iter().rev() {
             for args in item.remove_args() {
-                if let Err(e) = run_cmd(item.family().tool(), &args) {
+                if let Err(e) = qontain_firewall::apply(item.family(), &args) {
                     tracing::warn!(rule = %args.join(" "), error = %e, "Failed to remove firewall rule");
                 }
             }
@@ -810,13 +810,9 @@ fn purge_stale_rules(subnet: Option<Subnet>) {
         (Family::V4, "nat"),
         (Family::V6, "filter"),
     ] {
-        let Ok(output) = Command::new(family.tool())
-            .args(["-t", table, "-S"])
-            .output()
-        else {
+        let Ok(listing) = qontain_firewall::list(family, table) else {
             continue;
         };
-        let listing = String::from_utf8_lossy(&output.stdout);
         let subnet = if family == Family::V4 {
             subnet.as_deref()
         } else {
@@ -825,13 +821,13 @@ fn purge_stale_rules(subnet: Option<Subnet>) {
         for rule in stale_rules(&listing, subnet, &live) {
             let mut args = vec!["-t", table, "-D"];
             args.extend(rule.iter().map(String::as_str));
-            if run_cmd(family.tool(), &args).is_ok() {
+            if qontain_firewall::apply(family, &args).is_ok() {
                 tracing::warn!(table, rule = %rule.join(" "), "Removed a stale rule left by a crashed run");
             }
         }
         for chain in stale_chains(&listing, &live) {
-            let _ = run_cmd(family.tool(), &["-t", table, "-F", &chain]);
-            if run_cmd(family.tool(), &["-t", table, "-X", &chain]).is_ok() {
+            let _ = qontain_firewall::apply(family, &["-t", table, "-F", &chain]);
+            if qontain_firewall::apply(family, &["-t", table, "-X", &chain]).is_ok() {
                 tracing::warn!(table, chain = %chain, "Removed a stale chain left by a crashed run");
             }
         }
