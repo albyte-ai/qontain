@@ -10,6 +10,20 @@ export const SIGNATURE_HEADER = "x-qontain-signature";
 export const WIRE_KEY_ENV = "QONTAIN_WIRE_KEY";
 export const MAX_SKEW_SECS = 300;
 export const MAX_BODY_BYTES = 8 << 20;
+export const DEFAULT_PORT = 8080;
+/** All interfaces: the broker reaches the agent from outside its sandbox. */
+export const DEFAULT_HOST = "0.0.0.0";
+
+const SIGNED_HEADERS = [SOURCE_HEADER, CHANNEL_HEADER, TIMESTAMP_HEADER, DELIVERY_HEADER, SIGNATURE_HEADER];
+const SIGNATURE_DOMAIN = "qontain-wire-v1";
+const SIGNATURE_VERSION = "v1=";
+const SEEN_RETENTION_SECS = 2 * MAX_SKEW_SECS;
+const MIN_STATUS = 100;
+const MAX_STATUS = 999;
+const INTERNAL_ERROR = 500;
+
+/** Request headers as `node:http` gives them, or `req.headersDistinct`. */
+export type WireHeaders = IncomingHttpHeaders | NodeJS.Dict<string | string[]>;
 
 export type Handler = (body: unknown) => unknown | Promise<unknown>;
 export type ChannelHandler = (message: unknown, sourceAgent: string | undefined) => unknown | Promise<unknown>;
@@ -31,8 +45,8 @@ export function signDelivery(
   body: Uint8Array,
 ): string {
   const bodyHash = createHash("sha256").update(body).digest("hex");
-  const canonical = ["qontain-wire-v1", method, path, sender, channel, timestamp, delivery, bodyHash].join("\n");
-  return `v1=${createHmac("sha256", key).update(canonical).digest("hex")}`;
+  const canonical = [SIGNATURE_DOMAIN, method, path, sender, channel, timestamp, delivery, bodyHash].join("\n");
+  return `${SIGNATURE_VERSION}${createHmac("sha256", key).update(canonical).digest("hex")}`;
 }
 
 /**
@@ -51,18 +65,12 @@ export class WireVerifier {
   check(
     method: string,
     path: string,
-    headers: IncomingHttpHeaders,
+    headers: WireHeaders,
     body: Uint8Array,
     nowSecs = Date.now() / 1000,
   ): string | undefined {
     if (this.#key === undefined) return `${WIRE_KEY_ENV} is not set: wire deliveries cannot be verified`;
-    const [sender, channel, timestamp, delivery, signature] = [
-      SOURCE_HEADER,
-      CHANNEL_HEADER,
-      TIMESTAMP_HEADER,
-      DELIVERY_HEADER,
-      SIGNATURE_HEADER,
-    ].map((h) => single(headers[h]));
+    const [sender, channel, timestamp, delivery, signature] = SIGNED_HEADERS.map((h) => single(headers[h]));
     if (!sender || !channel || !timestamp || !delivery || !signature) return "unsigned wire delivery";
     if (!/^[0-9]+$/.test(timestamp)) return "invalid wire delivery timestamp";
     if (Math.abs(nowSecs - Number(timestamp)) > MAX_SKEW_SECS) return "stale wire delivery";
@@ -71,18 +79,27 @@ export class WireVerifier {
     if (expected.length !== given.length || !timingSafeEqual(expected, given)) {
       return "invalid wire delivery signature";
     }
-    for (const [id, at] of this.#seen) if (nowSecs - at > 2 * MAX_SKEW_SECS) this.#seen.delete(id);
+    return this.#remember(delivery, nowSecs);
+  }
+
+  #remember(delivery: string, nowSecs: number): string | undefined {
+    for (const [id, at] of this.#seen) if (nowSecs - at > SEEN_RETENTION_SECS) this.#seen.delete(id);
     if (this.#seen.has(delivery)) return "replayed wire delivery";
     this.#seen.set(delivery, nowSecs);
     return undefined;
   }
 }
 
+/**
+ * The header's value, or undefined if it is missing, empty or repeated (a
+ * repeated header would leave it open which value was signed).
+ */
 function single(value: string | string[] | undefined): string | undefined {
-  return Array.isArray(value) ? value[0] : value;
+  const values = Array.isArray(value) ? value : [value];
+  return values.length === 1 && values[0] ? values[0] : undefined;
 }
 
-/** Throw from a handler to reply `status` with `message` to the caller. */
+/** Throw from a handler to reply `status` with `message` to the caller; a status outside 100-999 is replied as 500. */
 export class AgentError extends Error {
   readonly status: number;
 
@@ -107,7 +124,7 @@ export class Agent {
   private readonly routes = new Map<string, Route>();
   readonly #verifier: WireVerifier;
 
-  constructor(name: string, port = 8080, wireKey: string | undefined = process.env[WIRE_KEY_ENV]) {
+  constructor(name: string, port = DEFAULT_PORT, wireKey: string | undefined = process.env[WIRE_KEY_ENV]) {
     this.name = name;
     this.port = port;
     this.#verifier = new WireVerifier(wireKey);
@@ -133,14 +150,14 @@ export class Agent {
   }
 
   /** Start listening; resolves once bound (port 0 picks a free port). */
-  listen(port = this.port, host = "0.0.0.0"): Promise<Server> {
+  listen(port = this.port, host = DEFAULT_HOST): Promise<Server> {
     const routes = new Map(this.routes);
     const verifier = this.#verifier;
     const server = createServer((req, res) => {
       handle(routes, verifier, req, res).catch((e: unknown) => {
         if (e instanceof AgentError) return replyError(res, e.status, e.message);
         console.error(`qontain agent: handler for ${req.url} failed:`, e);
-        replyError(res, 500, "internal error");
+        replyError(res, INTERNAL_ERROR, "internal error");
       });
     });
     return new Promise((resolve, reject) => {
@@ -156,7 +173,7 @@ async function handle(
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
-  const path = (req.url ?? "/").split("?")[0];
+  const path = req.url!.split("?")[0];
   if (req.method === "GET" && path === HEALTH_PATH) return reply(res, 200, "ok", "text/plain");
   const route = req.method === "POST" ? routes.get(path) : undefined;
   if (!route) return reply(res, 404, "", "text/plain");
@@ -169,12 +186,12 @@ async function handle(
   }
   let source: string | undefined;
   if (route.signed) {
-    const refused = verifier.check("POST", path, req.headers, raw);
+    const refused = verifier.check("POST", path, req.headersDistinct, raw);
     if (refused !== undefined) {
       console.warn(`qontain agent: refused a wire delivery to ${path}: ${refused}`);
       return replyError(res, 401, refused);
     }
-    source = single(req.headers[SOURCE_HEADER]);
+    source = single(req.headersDistinct[SOURCE_HEADER]);
   }
   const result = await route.fn(decode(raw), source);
 
@@ -190,12 +207,13 @@ function readBody(req: IncomingMessage): Promise<Buffer | undefined> {
     if (Number(req.headers["content-length"]) > MAX_BODY_BYTES) return resolve(undefined);
     const chunks: Buffer[] = [];
     let size = 0;
-    req.on("data", (chunk: Buffer) => {
-      if (size > MAX_BODY_BYTES) return;
+    const onData = (chunk: Buffer) => {
       size += chunk.length;
-      if (size > MAX_BODY_BYTES) return resolve(undefined);
-      chunks.push(chunk);
-    });
+      if (size <= MAX_BODY_BYTES) return void chunks.push(chunk);
+      req.off("data", onData);
+      resolve(undefined);
+    };
+    req.on("data", onData);
     req.on("end", () => resolve(Buffer.concat(chunks)));
     req.on("error", reject);
   });
@@ -207,8 +225,11 @@ function reply(res: ServerResponse, status: number, body: string | Uint8Array, c
 }
 
 function replyError(res: ServerResponse, status: number, message: string): void {
-  if (res.headersSent) return void res.destroy();
-  reply(res, status, JSON.stringify({ error: { type: "agent_error", message } }), "application/json");
+  reply(res, replyStatus(status), JSON.stringify({ error: { type: "agent_error", message } }), "application/json");
+}
+
+function replyStatus(status: number): number {
+  return Number.isInteger(status) && status >= MIN_STATUS && status <= MAX_STATUS ? status : INTERNAL_ERROR;
 }
 
 function decode(raw: Buffer): unknown {

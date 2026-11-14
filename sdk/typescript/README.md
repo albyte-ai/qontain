@@ -57,9 +57,9 @@ another agent. Without a key every delivery is refused. Plain routes are not
 signed: anything that can reach the port can call them.
 
 `Agent` answers request bodies over 8 MiB with 413. Throw
-`new AgentError(status, message)` from a handler to reply with that status; any
-other error is logged with `console.error` and the caller gets a 500 with a
-generic message.
+`new AgentError(status, message)` from a handler to reply with that status (500
+if it is not 100-999); any other error is logged with `console.error` and the
+caller gets a 500 with a generic message.
 
 The Python README has a table of how names map across the Python,
 TypeScript and Rust SDKs. Differences: TypeScript `listen()` binds and serves

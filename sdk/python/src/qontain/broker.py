@@ -10,18 +10,20 @@ from .errors import BROKER_ENV, BrokerError, BrokerNotConfigured, BrokerTranspor
 
 TOKEN_ENV = "QONTAIN_BROKER_TOKEN"
 TOKEN_HEADER = "x-qontain-token"
+DEFAULT_TIMEOUT_SECS = 60.0
 
 
 class Broker:
     """Client for the qontain egress broker an agent runs behind."""
 
-    def __init__(self, url: str, token: Optional[str] = None, timeout: float = 60.0):
+    def __init__(self, url: str, token: Optional[str] = None, timeout: float = DEFAULT_TIMEOUT_SECS):
         self.url = url.rstrip("/")
         self.token = token or None
         self.timeout = timeout
 
     @classmethod
-    def from_env(cls, env: Optional[Mapping[str, str]] = None, timeout: float = 60.0) -> "Broker":
+    def from_env(cls, env: Optional[Mapping[str, str]] = None, timeout: float = DEFAULT_TIMEOUT_SECS) -> "Broker":
+        """A client for the broker in `QONTAIN_BROKER`, with `QONTAIN_BROKER_TOKEN`."""
         env = os.environ if env is None else env
         url = env.get(BROKER_ENV)
         if not url:
