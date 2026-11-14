@@ -182,3 +182,6 @@ impl Drop for RegistrationGuard {
         self.state.attribution.done();
     }
 }
+
+#[cfg(test)]
+mod tests;

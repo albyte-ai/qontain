@@ -1,7 +1,4 @@
-//! Properties of the broker's own matching, over generated inputs.
-
-use super::AgentPolicy;
-use super::attribution::Attribution;
+use super::*;
 use proptest::prelude::*;
 
 fn segment() -> impl Strategy<Value = String> {
