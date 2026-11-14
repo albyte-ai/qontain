@@ -89,3 +89,26 @@ fn api_key_query_parameters_are_dropped_only_with_a_held_credential() {
     );
     assert_eq!(upstream_query(None, Some(&credential)), None);
 }
+
+#[test]
+fn an_api_key_parameter_with_a_percent_encoded_name_is_dropped_too() {
+    let credential = Credential::new("h", "x-goog-api-key", "sk-operator").unwrap();
+    assert_eq!(
+        upstream_query(
+            Some("alt=sse&k%65y=sk-attacker&api%5Fkey=sk-attacker&%4B%45%59=sk-attacker"),
+            Some(&credential)
+        )
+        .as_deref(),
+        Some("alt=sse")
+    );
+    assert_eq!(
+        recorded_query(Some("k%65y=sk-agent&alt=sse")).as_deref(),
+        Some("alt=sse"),
+        "the flight recorder never keeps an encoded key either"
+    );
+    assert_eq!(
+        without_key_params("x%2Damz-security-token=t&a=1", true).as_deref(),
+        Some("a=1"),
+        "an encoded AWS parameter is dropped for a SigV4 credential"
+    );
+}

@@ -11,10 +11,10 @@
 //! [`Endpoint::NotProvider`] and keep the generic treatment (metered when
 //! the response reports usage).
 //!
-//! Paths are matched exactly, segment by segment. A path with an empty,
-//! `.` or `..` segment never matches a listed endpoint, so a path the
-//! upstream would normalize onto a billed endpoint cannot pass as a free
-//! one.
+//! Paths are matched exactly, segment by segment. A path with an empty
+//! segment, or one the upstream URL rewrites (see [`is_rewritten_segment`]),
+//! never matches a listed endpoint, so a path the upstream would normalize
+//! onto a billed endpoint cannot pass as a free one.
 
 /// How the broker treats one request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,7 +63,7 @@ pub fn classify(host: &str, method: &str, path: &str) -> Endpoint {
     let segments: Vec<&str> = path.split('/').collect();
     if segments
         .iter()
-        .any(|s| s.is_empty() || *s == "." || *s == "..")
+        .any(|s| s.is_empty() || is_rewritten_segment(s))
     {
         return Endpoint::Unmetered {
             provider,
@@ -72,6 +72,18 @@ pub fn classify(host: &str, method: &str, path: &str) -> Endpoint {
     }
     let method = method.to_ascii_uppercase();
     rules(&method, &segments).into_endpoint(provider)
+}
+
+/// A dot written as a percent escape, which URL parsers decode in dot
+/// segments.
+const ENCODED_DOT: &str = "%2e";
+
+/// Whether the upstream URL does not keep `segment` as written: a dot
+/// segment (`.` or `..`, with any dot written as `%2e`), which it resolves
+/// away, or one holding a backslash, which it reads as `/`.
+pub fn is_rewritten_segment(segment: &str) -> bool {
+    let dots = segment.to_ascii_lowercase().replace(ENCODED_DOT, ".");
+    dots == "." || dots == ".." || segment.contains('\\')
 }
 
 /// The known provider `host` (in `egress_host` form; a port is ignored)

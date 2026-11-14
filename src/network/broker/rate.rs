@@ -10,6 +10,9 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+/// A bucket holds this long's worth of its rate, and refills over it.
+const BUCKET_PERIOD: Duration = Duration::from_secs(60);
+
 struct Bucket {
     capacity: f64,
     level: f64,
@@ -36,8 +39,12 @@ impl Bucket {
         self.updated = now;
     }
 
-    /// How long until `amount` can be taken; zero if it can now.
+    /// How long until `amount` can be taken; zero if it can now. A bucket
+    /// that never refills (a zero limit) asks for a whole period.
     fn wait_for(&self, amount: f64) -> Duration {
+        if self.capacity <= 0.0 {
+            return BUCKET_PERIOD;
+        }
         let needed = amount.min(self.capacity) - self.level;
         if needed <= 0.0 {
             return Duration::ZERO;

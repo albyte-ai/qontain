@@ -74,6 +74,45 @@ fn non_canonical_paths_never_match_a_listed_endpoint() {
     }
 }
 
+#[rstest::rstest]
+#[case::encoded_dot_dot("v1/messages/batches/%2e%2e/%2e%2e/%2e%2e/v1/messages")]
+#[case::mixed_case_encoding("v1/messages/batches/%2E./.%2e/x")]
+#[case::encoded_dot("v1/messages/batches/%2e/x")]
+#[case::backslash("v1/messages/batches/x\\..\\..\\..\\v1")]
+fn a_path_the_upstream_url_rewrites_is_never_a_free_endpoint(#[case] path: &str) {
+    assert!(is_unmetered("api.anthropic.com", "GET", path), "{path}");
+}
+
+#[rstest::rstest]
+#[case(".", true)]
+#[case("..", true)]
+#[case("%2e", true)]
+#[case("%2E%2e", true)]
+#[case(".%2E", true)]
+#[case("%2e.", true)]
+#[case("a\\b", true)]
+#[case("...", false)]
+#[case("%2e%2e%2e", false)]
+#[case("%252e", false)]
+#[case("v1", false)]
+#[case("", false)]
+fn dot_segments_in_any_encoding_and_backslashes_are_rewritten(
+    #[case] segment: &str,
+    #[case] rewritten: bool,
+) {
+    assert_eq!(is_rewritten_segment(segment), rewritten);
+}
+
+#[rstest::rstest]
+#[case("v1/batches/%2e%2e/files", "/v1/files")]
+#[case("v1\\messages", "/v1/messages")]
+#[case("v1/%2E/x", "/v1/x")]
+fn the_upstream_url_does_rewrite_those_paths(#[case] path: &str, #[case] sent: &str) {
+    let mut url = reqwest::Url::parse("https://api.anthropic.com/").unwrap();
+    url.set_path(path);
+    assert_eq!(url.path(), sent);
+}
+
 #[test]
 fn models_named_in_the_url_are_extracted() {
     assert_eq!(

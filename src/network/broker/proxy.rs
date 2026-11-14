@@ -211,6 +211,10 @@ async fn connect(state: Arc<BrokerState>, peer: SocketAddr, mut req: Request) ->
             "broker circuit breaker tripped: egress halted",
         );
     }
+    if let Some(refused) = state.recorder_unavailable() {
+        state.metrics.denied(Surface::Tunnel);
+        return refused;
+    }
     if !proxy_authorized(state.auth_token.as_deref(), req.headers()) {
         state.metrics.denied(Surface::Tunnel);
         return proxy_auth_required();

@@ -16,6 +16,7 @@
 
 use super::Credential;
 use super::auth::TOKEN_HEADER;
+use super::sigv4::percent_decode;
 use axum::http::{HeaderMap, HeaderName, header};
 use std::collections::HashSet;
 
@@ -109,7 +110,8 @@ fn without_key_params(query: &str, sigv4: bool) -> Option<String> {
     let kept: Vec<&str> = query
         .split('&')
         .filter(|pair| {
-            let name = pair.split('=').next().unwrap_or_default();
+            // Upstreams decode parameter names, so `k%65y` is `key` to them.
+            let name = percent_decode(pair.split('=').next().unwrap_or_default());
             !AGENT_CREDENTIAL_PARAMS
                 .iter()
                 .any(|p| name.eq_ignore_ascii_case(p))

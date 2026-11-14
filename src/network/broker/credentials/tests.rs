@@ -96,3 +96,12 @@ fn credentials_from_the_environment_never_reload() {
     assert!(c.reload.is_none());
     assert_eq!(c.value(), "sk-env");
 }
+
+#[test]
+fn an_empty_credential_value_leaves_recorded_text_unchanged() {
+    let empty = Credential::new("h", "x-api-key", "").unwrap();
+    assert!(matches!(
+        empty.redact("a response body"),
+        std::borrow::Cow::Borrowed("a response body")
+    ));
+}

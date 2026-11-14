@@ -68,3 +68,15 @@ fn a_refusal_takes_nothing_and_no_limit_admits_everything() {
         limits.admit_at("a", &unlimited, u64::MAX, t0).unwrap();
     }
 }
+
+#[test]
+fn a_zero_limit_refuses_every_request_for_a_whole_period() {
+    let limits = RateLimits::default();
+    let t0 = Instant::now();
+    for b in [budget(Some(0), None), budget(None, Some(0))] {
+        for later in [Duration::ZERO, Duration::from_secs(3600)] {
+            let refused = limits.admit_at("a", &b, 1, t0 + later).unwrap_err();
+            assert_eq!(refused.retry_after_secs, BUCKET_PERIOD.as_secs());
+        }
+    }
+}

@@ -264,7 +264,7 @@ impl Credential {
             needles.push(secret);
         }
         let mut out = std::borrow::Cow::Borrowed(text);
-        for needle in needles {
+        for needle in needles.into_iter().filter(|n| !n.is_empty()) {
             if out.contains(needle) {
                 out = out.replace(needle, "<redacted>").into();
             }

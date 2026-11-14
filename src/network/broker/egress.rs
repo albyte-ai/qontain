@@ -19,7 +19,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, OriginalUri, Path, State};
 use axum::http::{HeaderMap, Method, Response, StatusCode, header};
 use futures_util::StreamExt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -338,6 +338,7 @@ pub(super) async fn handle_egress(
 
     let Ok(mut url) = reqwest::Url::parse(&format!("{}://{host}/", state.upstream_scheme)) else {
         release(reservation);
+        state.rates.refund_tokens(agent, rate_tokens);
         state.metrics.denied(Surface::Egress);
         return deny(StatusCode::FORBIDDEN, "invalid egress host");
     };
@@ -595,12 +596,17 @@ impl Meter {
     }
 }
 
-/// The address of an IP-literal egress host (`1.2.3.4`, `[::1]`, with or
-/// without a port), which no resolver sees.
-fn literal_ip(host: &str) -> Option<std::net::IpAddr> {
-    if let Some(rest) = host.strip_prefix('[') {
-        return rest.split_once(']')?.0.parse().ok();
-    }
-    let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
-    name.parse().ok().or_else(|| host.parse().ok())
+/// The address an egress host names directly, as the upstream URL reads it:
+/// `1.2.3.4`, and also forms such as `127.1` or `0x7f.0.0.1`. No resolver
+/// sees these, so the resolver's address check never applies to them.
+fn literal_ip(host: &str) -> Option<IpAddr> {
+    let url = reqwest::Url::parse(&format!("https://{host}/")).ok()?;
+    url.host_str()?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse()
+        .ok()
 }
+
+#[cfg(test)]
+mod tests;

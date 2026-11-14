@@ -59,7 +59,9 @@ fn uri_encode(s: &str, keep_slash: bool) -> String {
     out
 }
 
-fn percent_decode(s: &str) -> String {
+/// `s` with each `%XX` escape decoded; malformed escapes are kept as they
+/// are and invalid UTF-8 is replaced.
+pub(super) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

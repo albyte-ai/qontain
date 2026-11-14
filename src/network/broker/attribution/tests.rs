@@ -5,7 +5,8 @@ fn segment() -> impl Strategy<Value = String> {
     prop_oneof![
         4 => prop::sample::select(vec!["v1", "files", "batches", "messages", "a", "ab"])
             .prop_map(str::to_string),
-        1 => prop::sample::select(vec![".", "..", ""]).prop_map(str::to_string),
+        1 => prop::sample::select(vec![".", "..", "", "%2e", ".%2E", "%2e%2e", "a\\b"])
+            .prop_map(str::to_string),
         1 => "[a-z0-9.]{1,4}",
     ]
 }
@@ -54,12 +55,19 @@ fn name(host: &str) -> &str {
     host.rsplit_once(':').map_or(host, |(name, _)| name)
 }
 
+/// Segments a URL parser resolves away or splits: `.` and `..` with any dot
+/// written as `%2e`, and anything with a backslash.
+fn rewritten(segment: &str) -> bool {
+    const DOT_SEGMENTS: [&str; 6] = [".", "..", "%2e", ".%2e", "%2e.", "%2e%2e"];
+    DOT_SEGMENTS.iter().any(|d| segment.eq_ignore_ascii_case(d)) || segment.contains('\\')
+}
+
 /// The documented rule, stated on segments: an entry for the host (any
 /// port) whose prefix is a whole-segment prefix of the path, and never a
-/// path with a `.` or `..` segment.
+/// path with a segment the upstream rewrites.
 fn oracle(entries: &[String], host: &str, path: &str) -> bool {
     let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-    if segments.iter().any(|s| *s == "." || *s == "..") {
+    if segments.iter().any(|s| rewritten(s)) {
         return false;
     }
     entries.iter().any(|entry| {
@@ -80,7 +88,7 @@ proptest! {
     })]
 
     #[test]
-    fn unmetered_prefixes_match_whole_segments_and_refuse_dot_segments(
+    fn unmetered_prefixes_match_whole_segments_and_refuse_rewritten_segments(
         entries in prop::collection::vec(entry(), 0..4),
         host in prop::sample::select(vec!["api.anthropic.com", "api.anthropic.com:8443", "api.openai.com"]),
         path in path(),

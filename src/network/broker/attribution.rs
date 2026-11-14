@@ -2,6 +2,7 @@
 //! and the wait for agents whose policy is not registered yet.
 
 use super::{AgentPolicy, BrokerState, Credential, UNKNOWN_AGENT, host};
+use crate::network::provider::endpoints::is_rewritten_segment;
 use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -38,13 +39,13 @@ impl Registered {
 
     /// Whether the agent's spec allows this unmetered endpoint: an entry
     /// for the host (any port) whose prefix is a whole-segment prefix of
-    /// `path`. A path with `.` or `..` segments never matches: the upstream
-    /// could resolve it outside the prefix.
+    /// `path`. A path with a segment the upstream URL rewrites never
+    /// matches: the upstream could resolve it outside the prefix.
     pub fn allows_unmetered(&self, host: &str, path: &str) -> bool {
         let without_port = |h: &str| h.rsplit_once(':').map_or(h, |(name, _)| name).to_string();
         let name = without_port(host);
         let path = path.trim_start_matches('/');
-        if path.split('/').any(|s| s == "." || s == "..") {
+        if path.split('/').any(is_rewritten_segment) {
             return false;
         }
         self.unmetered.iter().any(|(h, prefix)| {
