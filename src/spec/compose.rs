@@ -362,7 +362,8 @@ impl ComposeSpec {
     /// Relative volume host paths resolve against the compose file's
     /// directory, as in docker compose, not the caller's working directory.
     pub fn from_file(path: &str) -> anyhow::Result<Self> {
-        let content = std::fs::read_to_string(path)?;
+        let content = std::fs::read_to_string(path)
+            .map_err(|e| anyhow::anyhow!("cannot read {path}: {e}"))?;
         let mut spec: ComposeSpec =
             serde_yaml::from_str(&content).map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
         let base = std::path::Path::new(path)
@@ -495,3 +496,6 @@ enum VisitState {
     InProgress,
     Done,
 }
+
+#[cfg(test)]
+mod tests;

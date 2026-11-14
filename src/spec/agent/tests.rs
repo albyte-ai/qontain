@@ -176,3 +176,13 @@ fn credentials_and_unmetered_are_validated_against_outbound() {
     assert!(err.contains("permissions.network.unmetered"), "{err}");
     assert!(with("    credential: {}\n").is_err());
 }
+
+#[test]
+fn a_missing_qontainfile_is_named_in_the_error() {
+    let err = AgentSpec::from_file("/nonexistent/Qontainfile.yaml").unwrap_err();
+    assert!(
+        err.to_string()
+            .starts_with("cannot read /nonexistent/Qontainfile.yaml: "),
+        "{err}"
+    );
+}

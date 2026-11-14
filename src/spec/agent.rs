@@ -454,7 +454,8 @@ pub fn requested_grants(
 
 impl AgentSpec {
     pub fn from_file(path: &str) -> anyhow::Result<Self> {
-        let content = std::fs::read_to_string(path)?;
+        let content = std::fs::read_to_string(path)
+            .map_err(|e| anyhow::anyhow!("cannot read {path}: {e}"))?;
         Self::parse(&content).map_err(|e| anyhow::anyhow!("{path}: {e}"))
     }
 
