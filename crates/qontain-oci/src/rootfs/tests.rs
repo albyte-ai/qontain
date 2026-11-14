@@ -1,5 +1,7 @@
 use super::*;
+use crate::error::OciError;
 use flate2::write::GzEncoder;
+use rstest::rstest;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -10,6 +12,8 @@ enum E<'a> {
     Symlink(&'a str, &'a str),
     Hardlink(&'a str, &'a str),
     Device(&'a str),
+    /// Any type flag with a body, e.g. `L` (GNU long name), `x` (PAX).
+    Raw(&'a str, u8, &'a [u8]),
 }
 
 /// Raw ustar headers, so paths and links the tar crate would refuse can be
@@ -23,6 +27,7 @@ fn tar(entries: &[E]) -> Vec<u8> {
             E::Symlink(p, l) => (p, b'2', l, &b""[..], 0o777),
             E::Hardlink(p, l) => (p, b'1', l, &b""[..], 0o644),
             E::Device(p) => (p, b'3', "", &b""[..], 0o666),
+            E::Raw(p, kind, d) => (p, kind, "", d, 0o644),
         };
         assert!(path.len() < 100 && link.len() < 100);
         let mut header = [0u8; 512];
@@ -123,6 +128,37 @@ fn walk(dir: &Path) -> Vec<String> {
     out
 }
 
+/// Whether this process can write anywhere regardless of permissions, which
+/// makes permission-denied cases unreachable.
+fn is_root() -> bool {
+    let dir = tempfile::tempdir().unwrap();
+    fs::metadata(dir.path()).unwrap().uid() == 0
+}
+
+fn message(err: &anyhow::Error) -> String {
+    format!("{err:#}")
+}
+
+#[rstest]
+#[case::oci_tar("application/vnd.oci.image.layer.v1.tar", Compression::None)]
+#[case::docker_tar("application/vnd.docker.image.rootfs.diff.tar", Compression::None)]
+#[case::oci_gzip("application/vnd.oci.image.layer.v1.tar+gzip", Compression::Gzip)]
+#[case::docker_gzip("application/vnd.docker.image.rootfs.diff.tar.gzip", Compression::Gzip)]
+#[case::oci_zstd("application/vnd.oci.image.layer.v1.tar+zstd", Compression::Zstd)]
+fn layer_media_types_name_their_compression(
+    #[case] media_type: &str,
+    #[case] expected: Compression,
+) {
+    assert_eq!(Compression::from_media_type(media_type).unwrap(), expected);
+}
+
+#[test]
+fn other_layer_media_types_are_invalid() {
+    let err =
+        Compression::from_media_type("application/vnd.oci.image.layer.v1.tar+bzip2").unwrap_err();
+    assert!(matches!(OciError::find(&err), Some(OciError::Invalid(_))));
+}
+
 #[test]
 fn extracts_files_directories_and_links() {
     let w = World::new();
@@ -147,45 +183,109 @@ fn extracts_files_directories_and_links() {
 }
 
 #[test]
-fn rejects_dotdot_and_absolute_paths() {
-    let w = World::new();
-    let err = w
-        .apply(&[E::File("../host/x", b"pwned", 0o644)])
-        .unwrap_err();
-    assert!(format!("{err:#}").contains(".."), "{err:#}");
-    let err = w
-        .apply(&[E::File("/etc/shadow", b"pwned", 0o644)])
-        .unwrap_err();
-    assert!(format!("{err:#}").contains("absolute"), "{err:#}");
-    let err = w
-        .apply(&[E::Hardlink("evil", "../../etc/shadow")])
-        .unwrap_err();
-    assert!(format!("{err:#}").contains(".."), "{err:#}");
-    w.assert_host_untouched();
+fn extract_rootfs_creates_the_target_and_applies_one_gzipped_layer() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("new/rootfs");
+    extract_rootfs(
+        &gz(&tar(&[E::File("etc/os-release", b"x", 0o644)]))[..],
+        &target,
+    )
+    .unwrap();
+    assert_eq!(fs::read(target.join("etc/os-release")).unwrap(), b"x");
 }
 
 #[test]
-fn writes_through_escaping_parent_symlinks_land_inside_the_root() {
-    let host = World::new().host_str();
-    let rerooted = host.trim_start_matches('/').to_string();
-    for (target, landed) in [
-        ("/", ""),
-        (host.as_str(), rerooted.as_str()),
-        ("../host", "host"),
-        ("a/../../../host", "host"),
-    ] {
-        let w = World::new();
-        let target = target.replace(&host, &w.host_str());
-        let landed = landed.replace(&rerooted, w.host_str().trim_start_matches('/'));
-        w.apply(&[E::Symlink("h", &target), E::File("h/x/y", b"inside", 0o644)])
-            .unwrap();
-        w.apply(&[E::Dir("h/etc/sub", 0o755)]).unwrap();
-        let base = w.root.join(&landed);
-        assert_eq!(fs::read(base.join("x/y")).unwrap(), b"inside", "{target}");
-        assert!(base.join("etc/sub").is_dir(), "{target}");
-        assert!(fs::symlink_metadata(w.root.join("h")).unwrap().is_symlink());
-        w.assert_host_untouched();
-    }
+fn extract_rootfs_reports_a_target_it_cannot_create() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("file"), b"").unwrap();
+    let target = dir.path().join("file/rootfs");
+    let err = extract_rootfs(&gz(&tar(&[]))[..], &target).unwrap_err();
+    assert!(message(&err).contains("cannot create"), "{err:#}");
+}
+
+#[test]
+fn a_directory_entry_over_an_existing_directory_keeps_its_contents() {
+    let w = World::new();
+    w.apply(&[E::File("d/kept", b"k", 0o644)]).unwrap();
+    w.apply(&[E::Dir("d", 0o750)]).unwrap();
+    assert_eq!(fs::read(w.root.join("d/kept")).unwrap(), b"k");
+    assert_eq!(
+        fs::metadata(w.root.join("d")).unwrap().mode() & 0o7777,
+        0o750
+    );
+}
+
+#[test]
+fn a_directory_replaced_later_in_its_layer_keeps_the_replacement() {
+    let w = World::new();
+    w.apply(&[E::Dir("target", 0o755)]).unwrap();
+    w.apply(&[
+        E::Dir("becomes_file", 0o500),
+        E::File("becomes_file", b"f", 0o644),
+        E::Dir("becomes_link", 0o500),
+        E::Symlink("becomes_link", "/target"),
+    ])
+    .unwrap();
+    w.apply(&[E::Dir("gone/sub", 0o500), E::Symlink("gone", "/nowhere")])
+        .unwrap();
+    assert_eq!(fs::read(w.root.join("becomes_file")).unwrap(), b"f");
+    assert_eq!(
+        fs::metadata(w.root.join("target")).unwrap().mode() & 0o7777,
+        0o755,
+        "the directory's mode went through the symlink that replaced it"
+    );
+}
+
+#[rstest]
+#[case::parent_dotdot(E::File("../host/x", b"pwned", 0o644), "..")]
+#[case::absolute(E::File("/etc/shadow", b"pwned", 0o644), "absolute")]
+#[case::hard_link_dotdot(E::Hardlink("evil", "../../etc/shadow"), "..")]
+#[case::hard_link_absolute(E::Hardlink("evil", "/etc/shadow"), "absolute")]
+fn paths_that_leave_the_root_are_refused(#[case] entry: E<'static>, #[case] reason: &str) {
+    let w = World::new();
+    let err = w.apply(&[entry]).unwrap_err();
+    assert!(message(&err).contains(reason), "{err:#}");
+    w.assert_host_untouched();
+}
+
+#[rstest]
+#[case::missing_parent(E::Hardlink("h", "missing/x"), "hard link target missing/x missing")]
+#[case::missing_file(E::Hardlink("h", "nothing"), "hard link to nothing")]
+#[case::directory(E::Hardlink("h", "dir"), "hard link to a directory")]
+#[case::the_root(E::Hardlink("h", "./"), "hard link to the root")]
+fn hard_links_need_an_existing_non_directory_target(
+    #[case] entry: E<'static>,
+    #[case] reason: &str,
+) {
+    let w = World::new();
+    w.apply(&[E::Dir("dir", 0o755)]).unwrap();
+    let err = w.apply(&[entry]).unwrap_err();
+    assert!(message(&err).contains(reason), "{err:#}");
+    assert!(!w.has("h"));
+}
+
+/// `{host}` stands for the host directory next to the root.
+#[rstest]
+#[case::root("/", "")]
+#[case::absolute_host_path("{host}", "{host}")]
+#[case::dotdot("../host", "host")]
+#[case::dotdot_past_the_root("a/../../../host", "host")]
+fn writes_through_escaping_parent_symlinks_land_inside_the_root(
+    #[case] target: &str,
+    #[case] landed: &str,
+) {
+    let w = World::new();
+    let host = w.host_str();
+    let target = target.replace("{host}", &host);
+    let landed = landed.replace("{host}", host.trim_start_matches('/'));
+    w.apply(&[E::Symlink("h", &target), E::File("h/x/y", b"inside", 0o644)])
+        .unwrap();
+    w.apply(&[E::Dir("h/etc/sub", 0o755)]).unwrap();
+    let base = w.root.join(&landed);
+    assert_eq!(fs::read(base.join("x/y")).unwrap(), b"inside");
+    assert!(base.join("etc/sub").is_dir());
+    assert!(fs::symlink_metadata(w.root.join("h")).unwrap().is_symlink());
+    w.assert_host_untouched();
 }
 
 #[test]
@@ -214,8 +314,10 @@ fn usual_base_image_symlinks_resolve_inside_the_root() {
     w.assert_host_untouched();
 }
 
-#[test]
-fn symlink_loops_are_an_error() {
+#[rstest]
+#[case::two_links("a/x")]
+#[case::self_link("self/x")]
+fn symlink_loops_are_an_error(#[case] path: &str) {
     let w = World::new();
     w.apply(&[
         E::Symlink("a", "b"),
@@ -223,13 +325,11 @@ fn symlink_loops_are_an_error() {
         E::Symlink("self", "self"),
     ])
     .unwrap();
-    for path in ["a/x", "self/x"] {
-        let err = w.apply(&[E::File(path, b"", 0o644)]).unwrap_err();
-        assert!(
-            format!("{err:#}").contains("too many levels of symlinks"),
-            "{err:#}"
-        );
-    }
+    let err = w.apply(&[E::File(path, b"", 0o644)]).unwrap_err();
+    assert!(
+        message(&err).contains("too many levels of symlinks"),
+        "{err:#}"
+    );
 }
 
 #[test]
@@ -244,6 +344,29 @@ fn relative_parent_symlinks_inside_the_root_are_followed() {
             .unwrap()
             .is_symlink()
     );
+}
+
+#[test]
+fn a_file_used_as_a_parent_directory_is_an_error() {
+    let w = World::new();
+    let err = w
+        .apply(&[E::File("f", b"", 0o644), E::File("f/x", b"", 0o644)])
+        .unwrap_err();
+    assert!(message(&err).contains("is not a directory"), "{err:#}");
+}
+
+#[test]
+fn a_name_longer_than_the_filesystem_allows_is_an_error() {
+    let w = World::new();
+    let mut name = "n".repeat(300).into_bytes();
+    name.push(0);
+    let err = w
+        .apply(&[
+            E::Raw("././@LongLink", b'L', &name),
+            E::File("ignored", b"", 0o644),
+        ])
+        .unwrap_err();
+    assert!(message(&err).contains("name too long"), "{err:#}");
 }
 
 #[test]
@@ -285,6 +408,7 @@ fn whiteouts_delete_lower_entries() {
         E::File("a/.wh..wh..opq", b"", 0o644),
         E::File("a/3", b"", 0o644),
         E::File("missing/.wh.x", b"", 0o644),
+        E::File("e/.wh.never-existed", b"", 0o644),
     ])
     .unwrap();
     assert!(!w.has("b"));
@@ -317,41 +441,50 @@ fn whiteouts_only_hide_lower_layers() {
 }
 
 #[test]
-fn whiteouts_through_escaping_symlinks_only_touch_the_root() {
+fn whiteout_markers_other_than_opaque_are_ignored() {
     let w = World::new();
-    let mirror = w.root.join(w.host_str().trim_start_matches('/'));
-    let lower = |w: &World| {
-        fs::create_dir_all(mirror.join("etc")).unwrap();
-        fs::write(mirror.join("etc/passwd"), b"in root").unwrap();
-        fs::create_dir_all(w.root.join("host/etc")).unwrap();
-    };
-    w.apply(&[E::Symlink("h", &w.host_str()), E::Symlink("r", "../host")])
-        .unwrap();
-    for (whiteout, gone) in [
-        ("h/.wh.etc", mirror.join("etc")),
-        ("h/etc/.wh.passwd", mirror.join("etc/passwd")),
-        ("h/.wh..wh..opq", mirror.join("etc")),
-        ("r/.wh.etc", w.root.join("host/etc")),
-    ] {
-        lower(&w);
-        w.apply(&[E::File(whiteout, b"", 0o644)]).unwrap();
-        assert!(fs::symlink_metadata(&gone).is_err(), "{whiteout}");
-        w.assert_host_untouched();
-    }
+    w.apply(&[E::File("keep", b"", 0o644)]).unwrap();
+    w.apply(&[E::File(".wh..wh.plnk", b"", 0o644)]).unwrap();
+    assert!(w.has("keep"));
+    assert!(!w.has(".wh..wh.plnk"));
 }
 
-#[test]
-fn whiteout_names_that_are_not_names_are_rejected() {
+/// `{mirror}` is the host path re-rooted inside the root; `{root}` the root.
+#[rstest]
+#[case::through_absolute_link("h/.wh.etc", "{mirror}/etc")]
+#[case::below_absolute_link("h/etc/.wh.passwd", "{mirror}/etc/passwd")]
+#[case::opaque_through_absolute_link("h/.wh..wh..opq", "{mirror}/etc")]
+#[case::through_relative_link("r/.wh.etc", "{root}/host/etc")]
+fn whiteouts_through_escaping_symlinks_only_touch_the_root(
+    #[case] whiteout: &str,
+    #[case] gone: &str,
+) {
+    let w = World::new();
+    let mirror = w.root.join(w.host_str().trim_start_matches('/'));
+    fs::create_dir_all(mirror.join("etc")).unwrap();
+    fs::write(mirror.join("etc/passwd"), b"in root").unwrap();
+    fs::create_dir_all(w.root.join("host/etc")).unwrap();
+    w.apply(&[E::Symlink("h", &w.host_str()), E::Symlink("r", "../host")])
+        .unwrap();
+    w.apply(&[E::File(whiteout, b"", 0o644)]).unwrap();
+    let gone = gone
+        .replace("{mirror}", mirror.to_str().unwrap())
+        .replace("{root}", w.root.to_str().unwrap());
+    assert!(fs::symlink_metadata(&gone).is_err(), "{gone} survived");
+    w.assert_host_untouched();
+}
+
+#[rstest]
+#[case::dotdot_in_dir("dir/.wh...")]
+#[case::dot_in_dir("dir/.wh..")]
+#[case::empty_in_dir("dir/.wh.")]
+#[case::dotdot_at_root(".wh...")]
+fn whiteout_names_that_are_not_names_are_rejected(#[case] whiteout: &str) {
     let w = World::new();
     w.apply(&[E::File("dir/keep", b"", 0o644), E::File("top", b"", 0o644)])
         .unwrap();
-    for whiteout in ["dir/.wh...", "dir/.wh..", "dir/.wh.", ".wh..."] {
-        let err = w.apply(&[E::File(whiteout, b"", 0o644)]).unwrap_err();
-        assert!(
-            format!("{err:#}").contains("invalid whiteout"),
-            "{whiteout}: {err:#}"
-        );
-    }
+    let err = w.apply(&[E::File(whiteout, b"", 0o644)]).unwrap_err();
+    assert!(message(&err).contains("invalid whiteout"), "{err:#}");
     assert!(w.has("dir/keep") && w.has("top"));
 }
 
@@ -377,34 +510,60 @@ fn setuid_and_setgid_are_dropped() {
 }
 
 #[test]
-fn decompression_bombs_and_entry_floods_are_capped() {
+fn entries_in_a_directory_the_extractor_cannot_write_are_errors() {
+    if is_root() {
+        return;
+    }
     let w = World::new();
-    let zeros = vec![0u8; 4 << 20];
+    w.apply(&[E::File("ro/old", b"", 0o644), E::Dir("ro", 0o555)])
+        .unwrap();
+    let create = w.apply(&[E::File("ro/sub/x", b"", 0o644)]).unwrap_err();
+    let replace = w.apply(&[E::File("ro/old", b"", 0o644)]).unwrap_err();
+    fs::set_permissions(w.root.join("ro"), fs::Permissions::from_mode(0o755)).unwrap();
+    w.apply(&[E::Dir("locked", 0o000)]).unwrap();
+    let reopen = w.apply(&[E::Dir("locked", 0o755)]).unwrap_err();
+    fs::set_permissions(w.root.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+    for err in [create, replace, reopen] {
+        assert!(message(&err).contains("Permission denied"), "{err:#}");
+    }
+}
+
+#[test]
+fn a_file_larger_than_the_byte_limit_is_refused() {
+    let w = World::new();
     let options = ExtractOptions {
         max_bytes: 1 << 20,
         ..ExtractOptions::image()
     };
+    let zeros = vec![0u8; 4 << 20];
     let err = w
-        .apply_with(&[E::File("bomb", &zeros, 0o644)], options.clone())
+        .apply_with(&[E::File("bomb", &zeros, 0o644)], options)
         .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("expands to more than"),
-        "{err:#}"
-    );
+    assert!(message(&err).contains("expands to more than"), "{err:#}");
+    assert!(!w.has("bomb"));
+}
 
+#[test]
+fn the_byte_limit_spans_layers() {
+    let w = World::new();
+    let options = ExtractOptions {
+        max_bytes: 1 << 20,
+        ..ExtractOptions::image()
+    };
     let mut extractor = Extractor::new(&w.root, options).unwrap();
-    let half = vec![0u8; 600 << 10];
-    let layer = gz(&tar(&[E::File("one", &half, 0o644)]));
+    let layer = gz(&tar(&[E::File("one", &vec![0u8; 600 << 10], 0o644)]));
     extractor
         .apply_layer(&layer[..], Compression::Gzip)
         .unwrap();
-    assert!(
-        extractor
-            .apply_layer(&layer[..], Compression::Gzip)
-            .is_err(),
-        "the cap spans layers"
-    );
+    let err = extractor
+        .apply_layer(&layer[..], Compression::Gzip)
+        .unwrap_err();
+    assert!(message(&err).contains("expands to more than"), "{err:#}");
+}
 
+#[test]
+fn the_entry_limit_spans_the_layer() {
+    let w = World::new();
     let options = ExtractOptions {
         max_entries: 3,
         ..ExtractOptions::image()
@@ -412,65 +571,187 @@ fn decompression_bombs_and_entry_floods_are_capped() {
     let names: Vec<String> = (0..5).map(|i| format!("f{i}")).collect();
     let entries: Vec<E> = names.iter().map(|n| E::File(n, b"", 0o644)).collect();
     let err = w.apply_with(&entries, options).unwrap_err();
-    assert!(format!("{err:#}").contains("entries"), "{err:#}");
+    assert!(message(&err).contains("more than 3 entries"), "{err:#}");
+    assert!(!w.has("f3"));
+}
+
+#[rstest]
+#[case::gnu_long_name(b'L')]
+#[case::gnu_long_link(b'K')]
+#[case::pax_record(b'x')]
+fn oversized_entry_metadata_is_refused_before_it_is_buffered(#[case] kind: u8) {
+    let w = World::new();
+    let metadata = vec![b'a'; (MAX_ENTRY_METADATA_BYTES + 1) as usize];
+    let err = w
+        .apply(&[
+            E::Raw("././@LongLink", kind, &metadata),
+            E::File("x", b"", 0o644),
+        ])
+        .unwrap_err();
+    assert!(
+        matches!(OciError::find(&err), Some(OciError::Invalid(_))),
+        "{err:#}"
+    );
+    assert!(message(&err).contains("metadata"), "{err:#}");
+    assert!(!w.has("x"));
 }
 
 #[test]
-fn uncompressed_and_zstd_layers() {
+fn long_names_within_the_metadata_limit_are_extracted() {
+    let w = World::new();
+    let name = format!("{}/file", "d".repeat(200));
+    let mut long_name = name.clone().into_bytes();
+    long_name.push(0);
+    w.apply(&[
+        E::Raw("././@LongLink", b'L', &long_name),
+        E::File("ignored", b"long", 0o644),
+    ])
+    .unwrap();
+    assert_eq!(fs::read(w.root.join(&name)).unwrap(), b"long");
+}
+
+#[test]
+fn data_of_skipped_entries_counts_against_the_byte_limit() {
+    let w = World::new();
+    let options = ExtractOptions {
+        max_bytes: 1 << 20,
+        ..ExtractOptions::image()
+    };
+    let data = vec![0u8; 2 << 20];
+    let err = w
+        .apply_with(&[E::Raw("fifo", b'6', &data)], options)
+        .unwrap_err();
+    assert!(message(&err).contains("expands to more than"), "{err:#}");
+    assert!(!w.has("fifo"));
+}
+
+#[test]
+fn uncompressed_layers_are_extracted() {
     let w = World::new();
     let raw = tar(&[E::File("plain", b"p", 0o644)]);
     Extractor::new(&w.root, ExtractOptions::image())
         .unwrap()
         .apply_layer(&raw[..], Compression::None)
         .unwrap();
-    let mut frames = ruzstd::encoding::compress_to_vec(
-        &tar(&[E::File("zstd", b"z", 0o644)])[..],
-        ruzstd::encoding::CompressionLevel::Fastest,
-    );
-    frames.extend_from_slice(&[0x50, 0x2a, 0x4d, 0x18, 2, 0, 0, 0, 9, 9]);
-    Extractor::new(&w.root, ExtractOptions::image())
-        .unwrap()
-        .apply_layer(&frames[..], Compression::Zstd)
-        .unwrap();
-    assert!(w.has("plain") && w.has("zstd"));
-    assert!(Compression::from_media_type("application/vnd.oci.image.layer.v1.tar+bzip2").is_err());
+    assert_eq!(fs::read(w.root.join("plain")).unwrap(), b"p");
+}
+
+fn zstd(data: &[u8]) -> Vec<u8> {
+    ruzstd::encoding::compress_to_vec(data, ruzstd::encoding::CompressionLevel::Fastest)
+}
+
+/// A skippable frame (magic 0x184D2A50) holding `payload`.
+fn skippable(payload: &[u8]) -> Vec<u8> {
+    let mut frame = vec![0x50, 0x2a, 0x4d, 0x18];
+    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    frame.extend_from_slice(payload);
+    frame
 }
 
 #[test]
-fn app_layers_refuse_whiteouts_and_symlinks_out() {
+fn zstd_layers_are_extracted() {
     let w = World::new();
-    let app = ExtractOptions::app;
-    assert!(
-        w.apply_with(&[E::File(".wh.x", b"", 0o644)], app())
-            .is_err()
-    );
-    assert!(
-        w.apply_with(&[E::Symlink("abs", "/etc/passwd")], app())
-            .is_err()
-    );
-    assert!(
-        w.apply_with(&[E::Symlink("lib/up", "../../x")], app())
-            .is_err()
-    );
-    w.apply_with(&[E::Symlink("lib/ok", "../agent.py")], app())
+    let mut layer = zstd(&tar(&[E::File("zstd", b"z", 0o644)]));
+    layer.extend(skippable(b"trailing"));
+    Extractor::new(&w.root, ExtractOptions::image())
+        .unwrap()
+        .apply_layer(&layer[..], Compression::Zstd)
         .unwrap();
+    assert_eq!(fs::read(w.root.join("zstd")).unwrap(), b"z");
+}
 
+#[test]
+fn zstd_streams_decode_every_frame_and_skip_skippable_ones() {
+    let mut stream = skippable(b"ignored");
+    stream.extend(zstd(b"first "));
+    stream.extend(skippable(b""));
+    stream.extend(zstd(&[b'x'; 300_000]));
+    let mut decoded = Vec::new();
+    ZstdFrames::new(&stream[..])
+        .read_to_end(&mut decoded)
+        .unwrap();
+    assert_eq!(&decoded[..6], b"first ");
+    assert_eq!(decoded.len(), 6 + 300_000);
+    assert!(decoded[6..].iter().all(|&b| b == b'x'));
+}
+
+#[test]
+fn zstd_reads_into_an_empty_buffer_consume_nothing() {
+    let stream = zstd(b"data");
+    let mut frames = ZstdFrames::new(&stream[..]);
+    assert_eq!(frames.read(&mut []).unwrap(), 0);
+    let mut decoded = Vec::new();
+    frames.read_to_end(&mut decoded).unwrap();
+    assert_eq!(decoded, b"data");
+}
+
+#[test]
+fn corrupt_zstd_data_is_an_error() {
+    let mut decoded = Vec::new();
+    let err = ZstdFrames::new(&b"not a zstd frame"[..])
+        .read_to_end(&mut decoded)
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Other);
+}
+
+#[rstest]
+#[case::whiteout(E::File(".wh.x", b"", 0o644), "whiteouts are not allowed")]
+#[case::absolute_symlink(E::Symlink("abs", "/etc/passwd"), "leaves the root")]
+#[case::climbing_symlink(E::Symlink("lib/up", "../../x"), "leaves the root")]
+fn app_layers_refuse_whiteouts_and_symlinks_out(#[case] entry: E<'static>, #[case] reason: &str) {
+    let w = World::new();
+    let err = w.apply_with(&[entry], ExtractOptions::app()).unwrap_err();
+    assert!(message(&err).contains(reason), "{err:#}");
+    w.assert_host_untouched();
+}
+
+#[test]
+fn app_layers_keep_symlinks_that_stay_inside() {
+    let w = World::new();
+    w.apply_with(
+        &[E::Symlink("lib/ok", "../agent.py")],
+        ExtractOptions::app(),
+    )
+    .unwrap();
+    assert!(
+        fs::symlink_metadata(w.root.join("lib/ok"))
+            .unwrap()
+            .is_symlink()
+    );
+}
+
+#[rstest]
+#[case::absolute_parent_symlink("h/x")]
+#[case::climbing_parent_symlink("up/x")]
+fn app_layers_do_not_resolve_parent_symlinks_that_leave_the_root(#[case] path: &str) {
     let image = World::new();
     image
         .apply(&[E::Symlink("h", "/"), E::Symlink("up", "../..")])
         .unwrap();
-    for path in ["h/x", "up/x"] {
-        let err = Extractor::new(&image.root, app())
-            .unwrap()
-            .apply_layer(
-                &gz(&tar(&[E::File(path, b"", 0o644)]))[..],
-                Compression::Gzip,
-            )
-            .unwrap_err();
-        assert!(format!("{err:#}").contains("symlink"), "{path}: {err:#}");
-    }
+    let err = Extractor::new(&image.root, ExtractOptions::app())
+        .unwrap()
+        .apply_layer(
+            &gz(&tar(&[E::File(path, b"", 0o644)]))[..],
+            Compression::Gzip,
+        )
+        .unwrap_err();
+    assert!(message(&err).contains("symlink"), "{err:#}");
     assert!(!image.has("x"));
-    w.assert_host_untouched();
+}
+
+#[rstest]
+#[case::sibling("a/link", "./x", false)]
+#[case::up_one_from_a_subdirectory("a/b/link", "../x", false)]
+#[case::up_past_the_root("a/link", "../../x", true)]
+#[case::parent_of_the_root("link", "..", true)]
+#[case::absolute("link", "/etc", true)]
+#[case::down_then_up("link", "a/../../x", true)]
+fn symlinks_escape_when_their_target_leaves_the_root_lexically(
+    #[case] link: &str,
+    #[case] target: &str,
+    #[case] escapes: bool,
+) {
+    assert_eq!(symlink_escapes(Path::new(link), Path::new(target)), escapes);
 }
 
 #[test]
@@ -528,6 +809,43 @@ fn a_helper_dir_symlinked_to_etc_gets_the_helper_inside_the_root() {
         b"helper"
     );
     w.assert_host_untouched();
+}
+
+#[test]
+fn opening_a_missing_rootfs_names_it() {
+    let w = World::new();
+    let missing = w.root.join("missing");
+    let err = Rootfs::open(&missing).err().unwrap();
+    assert_eq!(
+        message(&err).split(':').next().unwrap(),
+        format!("cannot open {}", missing.display())
+    );
+}
+
+#[rstest]
+#[case::missing_parent("no/such/file", "no/such/file does not exist")]
+#[case::missing_file("nothing", "cannot open nothing")]
+#[case::the_root("/", "cannot open the root itself")]
+fn open_beneath_reports_what_it_could_not_open(#[case] path: &str, #[case] reason: &str) {
+    let w = World::new();
+    let err = Rootfs::open(&w.root)
+        .unwrap()
+        .open_beneath(path)
+        .unwrap_err();
+    assert!(message(&err).contains(reason), "{err:#}");
+}
+
+#[test]
+fn the_root_itself_cannot_be_replaced_by_a_file() {
+    let w = World::new();
+    let err = Rootfs::open(&w.root)
+        .unwrap()
+        .write_file_beneath("/", &mut &b""[..], 0o644)
+        .unwrap_err();
+    assert!(
+        message(&err).contains("cannot replace the root itself"),
+        "{err:#}"
+    );
 }
 
 #[test]
