@@ -25,16 +25,13 @@ pub const DEFAULT_WORKLOAD_ID: u32 = 1000;
 pub const ID_LEASE_DIR: &str = "/run/qontain/id-leases";
 /// Lease ranges come after every network slot's (slots are a `u8`).
 const LEASE_FIRST_RANGE: u32 = 256;
-
-/// Identity of the workload inside the sandbox.
-#[derive(Debug, Clone)]
-pub struct NamespaceConfig {
-    pub hostname: String,
-    /// Container uid of the workload (mapped through the sandbox's IdMap).
-    pub uid: u32,
-    /// Container gid of the workload.
-    pub gid: u32,
-}
+/// The leases handed out, like network slots 1..=254.
+const LEASES: std::ops::RangeInclusive<u8> = 1..=254;
+/// The lease directory is root's alone.
+const LEASE_DIR_MODE: u32 = 0o700;
+/// The highest capability number a 64-bit capability set can hold; the
+/// kernel answers EINVAL for those above its own last one.
+const LAST_CAPABILITY: libc::c_int = 63;
 
 /// Namespaces the sandbox's first child creates once its host-side mounts
 /// are in place. CLONE_NEWPID applies to its next fork, which is why the
@@ -111,10 +108,10 @@ impl IdLease {
         use std::os::unix::fs::DirBuilderExt;
         std::fs::DirBuilder::new()
             .recursive(true)
-            .mode(0o700)
+            .mode(LEASE_DIR_MODE)
             .create(dir)
             .map_err(|e| anyhow!("Failed to create {}: {e}", dir.display()))?;
-        for lease in 1..=254u8 {
+        for lease in LEASES {
             let path = dir.join(lease.to_string());
             let file = std::fs::OpenOptions::new()
                 .create(true)
@@ -122,6 +119,7 @@ impl IdLease {
                 .write(true)
                 .open(&path)
                 .map_err(|e| anyhow!("Failed to open {}: {e}", path.display()))?;
+            // SAFETY: flock on a descriptor `file` owns.
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
                 return Ok(Self { _file: file, lease });
             }
@@ -133,6 +131,7 @@ impl IdLease {
         bail!("every id range for sandboxes without a network is in use")
     }
 
+    /// The range this lease reserves.
     pub fn id_map(&self) -> IdMap {
         IdMap::for_lease(self.lease)
     }
@@ -144,6 +143,8 @@ impl IdLease {
 /// root-owned host files. Capabilities in the namespace are kept, and so
 /// is no capability outside it. Async-signal-safe.
 pub(crate) fn become_namespace_root() -> Result<(), Fail> {
+    // SAFETY: setgroups reads no groups when given none; the id calls take
+    // integers.
     unsafe {
         child::check(libc::setgroups(0, std::ptr::null()), Stage::SetGroups)?;
         child::check(libc::setresgid(0, 0, 0), Stage::SetGid)?;
@@ -156,20 +157,16 @@ pub(crate) fn become_namespace_root() -> Result<(), Fail> {
 /// the bounding or ambient sets, then the gid and uid. Async-signal-safe.
 /// Changing uid from 0 clears the permitted and effective sets.
 pub(crate) fn become_workload_user(uid: u32, gid: u32) -> Result<(), Fail> {
+    drop_bounding_and_ambient_capabilities()?;
+    // SAFETY: as in become_namespace_root.
     unsafe {
-        for cap in 0..=63 {
-            libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0);
-        }
-        libc::prctl(
-            libc::PR_CAP_AMBIENT,
-            libc::PR_CAP_AMBIENT_CLEAR_ALL,
-            0,
-            0,
-            0,
-        );
         child::check(libc::setgroups(0, std::ptr::null()), Stage::SetGroups)?;
         child::check(libc::setresgid(gid, gid, gid), Stage::SetGid)?;
         child::check(libc::setresuid(uid, uid, uid), Stage::SetUid)?;
+    }
+    // SAFETY: the id calls take no arguments; getgroups with a size of 0
+    // only counts the groups and writes nothing.
+    unsafe {
         if libc::getuid() != uid || libc::geteuid() != uid {
             return Err(Fail(Stage::SetUid, libc::EPERM));
         }
@@ -180,61 +177,37 @@ pub(crate) fn become_workload_user(uid: u32, gid: u32) -> Result<(), Fail> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn slots_get_disjoint_ranges_far_from_login_users() {
-        let a = IdMap::for_slot(1);
-        let b = IdMap::for_slot(2);
-        assert_eq!(a.host_id(0), Some(ID_MAP_BASE + ID_MAP_SIZE));
-        assert_eq!(
-            a.host_id(DEFAULT_WORKLOAD_ID),
-            Some(ID_MAP_BASE + ID_MAP_SIZE + 1000)
-        );
-        assert_eq!(a.host_id(ID_MAP_SIZE - 1), b.host_id(0).map(|id| id - 1));
-        assert_eq!(a.host_id(ID_MAP_SIZE), None);
-        assert_eq!(
-            b.map_line(),
-            format!("0 {} 65536\n", ID_MAP_BASE + 2 * ID_MAP_SIZE)
-        );
-        let top = IdMap::for_slot(u8::MAX);
-        assert!(top.host_id(ID_MAP_SIZE - 1).unwrap() < u32::MAX - 1);
-    }
-
-    #[test]
-    fn lease_ranges_never_overlap_a_slot_range() {
-        let highest_slot = IdMap::for_slot(u8::MAX).host_id(ID_MAP_SIZE - 1).unwrap();
-        let lowest_lease = IdMap::for_lease(0).host_id(0).unwrap();
-        assert!(lowest_lease > highest_slot);
-        let top = IdMap::for_lease(u8::MAX);
-        assert!(top.host_id(ID_MAP_SIZE - 1).unwrap() < u32::MAX - 1);
-    }
-
-    #[test]
-    fn a_held_lease_is_never_handed_out_twice() {
-        let dir = std::env::temp_dir().join(format!("qontain-lease-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let a = IdLease::acquire_in(&dir).unwrap();
-        let b = IdLease::acquire_in(&dir).unwrap();
-        assert_ne!(a.id_map(), b.id_map());
-        let freed = a.id_map();
-        drop(a);
-        // A process another test forks shares the lock until it execs.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            let c = IdLease::acquire_in(&dir).unwrap();
-            if c.id_map() == freed {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "a dropped lease is never free again"
-            );
-            drop(c);
-            std::thread::sleep(std::time::Duration::from_millis(10));
+/// Empty the bounding set, so no exec can gain a capability from a file,
+/// and the ambient set. A kernel without ambient capabilities (before 4.3)
+/// has none to clear.
+fn drop_bounding_and_ambient_capabilities() -> Result<(), Fail> {
+    let stage = Stage::DropCapabilities;
+    for cap in 0..=LAST_CAPABILITY {
+        // SAFETY: PR_CAPBSET_DROP takes integer arguments only.
+        if unsafe { libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) } == 0 {
+            continue;
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        match child::errno() {
+            // Past the kernel's last capability.
+            libc::EINVAL => break,
+            errno => return Err(Fail(stage, errno)),
+        }
     }
+    // SAFETY: as above.
+    let cleared = unsafe {
+        libc::prctl(
+            libc::PR_CAP_AMBIENT,
+            libc::PR_CAP_AMBIENT_CLEAR_ALL,
+            0,
+            0,
+            0,
+        )
+    };
+    if cleared != 0 && child::errno() != libc::EINVAL {
+        return Err(Fail::last(stage));
+    }
+    Ok(())
 }
+
+#[cfg(test)]
+mod tests;

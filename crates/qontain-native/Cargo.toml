@@ -17,5 +17,19 @@ qontain-firewall = { version = "0.1.0", path = "../qontain-firewall" }
 seccompiler = "0.5"
 tracing = "0.1"
 
+# CI runs the root suites by these names.
+[[test]]
+name = "sandbox_root"
+path = "tests/sandbox.rs"
+
+[[test]]
+name = "vmm_view_root"
+path = "tests/view.rs"
+
 [dev-dependencies]
 rstest = "0.28.0"
+
+[lints.rust]
+# cargo-llvm-cov builds with --cfg coverage; forked children then write
+# their coverage before they exit.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(coverage)"] }

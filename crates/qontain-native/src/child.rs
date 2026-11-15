@@ -9,6 +9,7 @@
 //! pipe, so the parent reading end-of-file means the workload is running.
 
 use anyhow::{Result, anyhow, bail};
+use std::ffi::CStr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 
@@ -18,8 +19,66 @@ pub(crate) const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Exit status of a sandbox process whose setup failed.
 pub(crate) const EXIT_SETUP_FAILED: i32 = 125;
 
+/// The first descriptor a child may close: stdin, stdout and stderr stay.
+const FIRST_INHERITED_FD: u32 = 3;
+/// Descriptors closed one by one when the kernel lacks close_range (< 5.9)
+/// and the descriptor limit cannot be read.
+const FALLBACK_FD_LIMIT: u32 = 1024;
+/// Exit status of a process killed by a signal, as shells report it:
+/// this plus the signal number.
+const SIGNALLED_STATUS_BASE: i32 = 128;
+/// Exit status of a process that neither exited nor was killed.
+const UNKNOWN_STATUS: i32 = 1;
+
+/// The calling thread's errno.
 pub(crate) fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+/// End a forked process at once, without the exit handlers and stdio
+/// flushing that only the parent may run.
+pub(crate) fn exit_now(code: i32) -> ! {
+    #[cfg(coverage)]
+    write_coverage();
+    // SAFETY: _exit takes an integer and ends the process.
+    unsafe { libc::_exit(code) }
+}
+
+/// Write an instrumented build's coverage counters, which the exit handlers
+/// `exit_now` skips would have written.
+#[cfg(coverage)]
+fn write_coverage() {
+    unsafe extern "C" {
+        fn __llvm_profile_set_filename(pattern: *const libc::c_char);
+        fn __llvm_profile_write_file() -> libc::c_int;
+    }
+    // The runtime expands the file name's %p when a pattern is set, and
+    // ignores a pattern equal to the one it has: set the same file with
+    // one more '/' before its name, or this process would write its
+    // parent's file, which the parent's own write at exit then replaces.
+    static mut PATTERN: [u8; 4096] = [0; 4096];
+    // SAFETY: every -C instrument-coverage build links the profiler runtime
+    // that defines both; getenv returns a NUL-terminated string or null.
+    // Only this single-threaded forked process touches PATTERN. None of it
+    // is async-signal-safe; coverage builds are test builds, where that
+    // risk is accepted.
+    unsafe {
+        let pattern = libc::getenv(c"LLVM_PROFILE_FILE".as_ptr());
+        if !pattern.is_null() {
+            let original = std::ffi::CStr::from_ptr(pattern).to_bytes();
+            let buffer = &mut *std::ptr::addr_of_mut!(PATTERN);
+            if let Some(slash) = original.iter().rposition(|&b| b == b'/')
+                && original.len() + 2 <= buffer.len()
+            {
+                buffer[..=slash].copy_from_slice(&original[..=slash]);
+                buffer[slash + 1] = b'/';
+                buffer[slash + 2..original.len() + 1].copy_from_slice(&original[slash + 1..]);
+                buffer[original.len() + 1] = 0;
+                __llvm_profile_set_filename(buffer.as_ptr().cast());
+            }
+        }
+        __llvm_profile_write_file();
+    }
 }
 
 /// A pipe whose ends are close-on-exec and closed on drop.
@@ -29,11 +88,15 @@ pub(crate) struct Pipe {
 }
 
 impl Pipe {
+    /// A new pipe.
     pub fn new() -> Result<Self> {
         let mut fds = [0; 2];
+        // SAFETY: `fds` has room for the two descriptors pipe2 writes.
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
             bail!("pipe2 failed: {}", std::io::Error::last_os_error());
         }
+        // SAFETY: pipe2 succeeded, so both are open descriptors owned by
+        // nothing else.
         Ok(unsafe {
             Self {
                 read: OwnedFd::from_raw_fd(fds[0]),
@@ -127,6 +190,7 @@ impl Stage {
         Self::ALL.into_iter().find(|s| *s as u32 == raw)
     }
 
+    /// What the sandbox was doing, for an error message.
     pub fn describe(self) -> &'static str {
         match self {
             Stage::UnshareMountNamespace => "creating the sandbox mount namespace",
@@ -210,6 +274,7 @@ pub(crate) struct Reporter {
 }
 
 impl Reporter {
+    /// Report on the pipe end `fd`.
     pub fn new(fd: &OwnedFd) -> Self {
         Self { fd: fd.as_raw_fd() }
     }
@@ -220,10 +285,13 @@ impl Reporter {
             errno: fail.1,
             fatal: fatal as u32,
         };
-        // RECORD_SIZE < PIPE_BUF, so the write is atomic.
+        // SAFETY: `record` is RECORD_SIZE readable bytes. RECORD_SIZE is
+        // below PIPE_BUF, so the write is atomic and never interleaves
+        // with another process's record.
         unsafe { libc::write(self.fd, (&record as *const Record).cast(), RECORD_SIZE) };
     }
 
+    /// The pipe end reports go to.
     pub fn fd(&self) -> RawFd {
         self.fd
     }
@@ -236,11 +304,13 @@ impl Reporter {
     /// Report a fatal failure and exit.
     pub fn fail(&self, fail: Fail) -> ! {
         self.send(fail, true);
-        unsafe { libc::_exit(EXIT_SETUP_FAILED) }
+        exit_now(EXIT_SETUP_FAILED)
     }
 
     /// Close this process's copy of the pipe.
     pub fn close(&self) {
+        // SAFETY: closes this process's copy of the report pipe, which
+        // nothing in it uses afterwards.
         unsafe { libc::close(self.fd) };
     }
 }
@@ -253,6 +323,7 @@ pub(crate) struct Reports {
 }
 
 impl Reports {
+    /// The warnings, or the fatal failure as an error.
     pub fn into_result(self) -> Result<Vec<Fail>> {
         match self.fatal {
             Some(fail) => Err(describe(fail)),
@@ -261,6 +332,7 @@ impl Reports {
     }
 }
 
+/// A failure as the error the sandbox's start returns.
 pub(crate) fn describe(fail: Fail) -> anyhow::Error {
     let Fail(stage, errno) = fail;
     anyhow!(
@@ -279,20 +351,37 @@ pub(crate) fn collect_reports(fd: &OwnedFd, timeout: Duration) -> Result<Reports
     loop {
         match read_with_deadline(fd, &mut buf, deadline)? {
             0 => return Ok(reports),
-            n if n == RECORD_SIZE => {
-                let record: Record = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast()) };
-                let fail = Fail(
-                    Stage::from_raw(record.stage).unwrap_or(Stage::Exec),
-                    record.errno,
-                );
-                if record.fatal != 0 {
-                    reports.fatal = Some(fail);
+            RECORD_SIZE => {
+                let fail = decode(&buf);
+                if fail.fatal {
+                    reports.fatal = Some(fail.fail);
                     return Ok(reports);
                 }
-                reports.warnings.push(fail);
+                reports.warnings.push(fail.fail);
             }
             n => bail!("truncated sandbox report ({n} bytes)"),
         }
+    }
+}
+
+/// A decoded report record.
+struct Decoded {
+    fail: Fail,
+    fatal: bool,
+}
+
+/// A record as read from the pipe. A stage this build does not know is
+/// reported as the exec stage.
+fn decode(buf: &[u8; RECORD_SIZE]) -> Decoded {
+    // SAFETY: `buf` holds RECORD_SIZE bytes and every bit pattern is a
+    // valid Record (three 32-bit integers).
+    let record: Record = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast()) };
+    Decoded {
+        fail: Fail(
+            Stage::from_raw(record.stage).unwrap_or(Stage::Exec),
+            record.errno,
+        ),
+        fatal: record.fatal != 0,
     }
 }
 
@@ -315,6 +404,7 @@ fn read_with_deadline(fd: &OwnedFd, buf: &mut [u8], deadline: Instant) -> Result
             revents: 0,
         };
         let millis = remaining.as_millis().min(i32::MAX as u128) as i32;
+        // SAFETY: `pollfd` is one valid pollfd for the duration of the call.
         let ready = unsafe { libc::poll(&mut pollfd, 1, millis.max(1)) };
         if ready < 0 {
             if errno() == libc::EINTR {
@@ -325,6 +415,7 @@ fn read_with_deadline(fd: &OwnedFd, buf: &mut [u8], deadline: Instant) -> Result
         if ready == 0 {
             continue;
         }
+        // SAFETY: `buf` is writable for its whole length.
         let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
         if n < 0 {
             if errno() == libc::EINTR {
@@ -339,6 +430,7 @@ fn read_with_deadline(fd: &OwnedFd, buf: &mut [u8], deadline: Instant) -> Result
 /// Write one byte, retrying on EINTR. Async-signal-safe.
 pub(crate) fn write_byte(fd: RawFd) -> Result<(), i32> {
     loop {
+        // SAFETY: the source is one readable byte.
         let n = unsafe { libc::write(fd, [1u8].as_ptr().cast(), 1) };
         if n == 1 {
             return Ok(());
@@ -350,10 +442,12 @@ pub(crate) fn write_byte(fd: RawFd) -> Result<(), i32> {
     }
 }
 
-/// Read one byte, retrying on EINTR. Async-signal-safe.
+/// Read one byte, retrying on EINTR; EPIPE at end-of-file.
+/// Async-signal-safe.
 pub(crate) fn read_byte(fd: RawFd) -> Result<(), i32> {
     let mut buf = [0u8; 1];
     loop {
+        // SAFETY: `buf` is one writable byte.
         let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), 1) };
         if n == 1 {
             return Ok(());
@@ -365,16 +459,16 @@ pub(crate) fn read_byte(fd: RawFd) -> Result<(), i32> {
     }
 }
 
-/// Close every descriptor above stderr except `keep`. A forked sandbox
-/// process that never execs would otherwise hold the parent's sockets
-/// (listeners of other agents' port forwards) and other sandboxes' setup
-/// pipes for its whole life; close-on-exec does not help it.
-/// Async-signal-safe.
-pub(crate) fn close_fds_except<const N: usize>(mut keep: [RawFd; N]) {
+/// Close every descriptor above stderr except `keep` (negative entries
+/// keep nothing). A forked sandbox process that never execs would
+/// otherwise hold the parent's sockets (listeners of other agents' port
+/// forwards) and other sandboxes' setup pipes for its whole life;
+/// close-on-exec does not help it. Async-signal-safe.
+pub(crate) fn close_fds_except<const N: usize>(keep: [RawFd; N]) {
+    let mut keep = keep.map(|fd| u32::try_from(fd).unwrap_or(0));
     keep.sort_unstable();
-    let mut low: u32 = 3;
+    let mut low = FIRST_INHERITED_FD;
     for fd in keep {
-        let fd = fd as u32;
         if fd >= low {
             close_range(low, fd - 1);
             low = fd + 1;
@@ -388,18 +482,28 @@ fn close_range(first: u32, last: u32) {
     if first > last {
         return;
     }
+    // SAFETY: close_range takes integers; closing descriptors this process
+    // owns is what the caller asked for.
     if unsafe { libc::syscall(libc::SYS_close_range, first, last, 0u32) } == 0 {
         return;
     }
-    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
-    let max = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
-        limit.rlim_cur.min(u64::from(u32::MAX)) as u32
-    } else {
-        1024
-    };
-    for fd in first..=last.min(max.saturating_sub(1)) {
+    for fd in first..=last.min(descriptor_limit().saturating_sub(1)) {
+        // SAFETY: as above, one descriptor at a time.
         unsafe { libc::close(fd as RawFd) };
     }
+}
+
+/// RLIMIT_NOFILE's soft limit: no descriptor is at or above it.
+fn descriptor_limit() -> u32 {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid rlimit to fill in.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return FALLBACK_FD_LIMIT;
+    }
+    limit.rlim_cur.min(u64::from(u32::MAX)) as u32
 }
 
 /// `/proc/self/fd/<fd>` as a NUL-terminated string, built without
@@ -409,6 +513,7 @@ pub(crate) struct FdPath {
 }
 
 impl FdPath {
+    /// The path of `fd` (0 for a negative one).
     pub fn new(fd: RawFd) -> Self {
         const PREFIX: &[u8] = b"/proc/self/fd/";
         let mut buf = [0u8; 32];
@@ -430,8 +535,10 @@ impl FdPath {
         Self { buf }
     }
 
-    pub fn as_ptr(&self) -> *const libc::c_char {
-        self.buf.as_ptr().cast()
+    /// The path.
+    pub fn as_c_str(&self) -> &CStr {
+        CStr::from_bytes_until_nul(&self.buf)
+            .expect("the buffer is longer than the prefix and any fd's digits")
     }
 }
 
@@ -440,115 +547,11 @@ pub(crate) fn exit_code(status: libc::c_int) -> i32 {
     if libc::WIFEXITED(status) {
         libc::WEXITSTATUS(status)
     } else if libc::WIFSIGNALED(status) {
-        128 + libc::WTERMSIG(status)
+        SIGNALLED_STATUS_BASE + libc::WTERMSIG(status)
     } else {
-        1
+        UNKNOWN_STATUS
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fd_paths_are_nul_terminated_decimal() {
-        for (fd, expected) in [
-            (0, "/proc/self/fd/0"),
-            (7, "/proc/self/fd/7"),
-            (1234, "/proc/self/fd/1234"),
-        ] {
-            let path = FdPath::new(fd);
-            let s = unsafe { std::ffi::CStr::from_ptr(path.as_ptr()) };
-            assert_eq!(s.to_str().unwrap(), expected);
-        }
-    }
-
-    #[test]
-    fn a_failing_child_reports_its_stage_and_errno() {
-        let pipe = Pipe::new().unwrap();
-        let reporter = Reporter::new(&pipe.write);
-        match unsafe { libc::fork() } {
-            0 => {
-                reporter.warn(Fail(Stage::MountOverlay, libc::ENODEV));
-                reporter.fail(Fail(Stage::SetUid, libc::EPERM));
-            }
-            pid if pid > 0 => {
-                drop(pipe.write);
-                let reports = collect_reports(&pipe.read, SETUP_TIMEOUT).unwrap();
-                assert_eq!(
-                    reports.warnings,
-                    vec![Fail(Stage::MountOverlay, libc::ENODEV)]
-                );
-                assert_eq!(reports.fatal, Some(Fail(Stage::SetUid, libc::EPERM)));
-                let err = reports.into_result().unwrap_err().to_string();
-                assert!(err.contains("switching to the workload user"), "{err}");
-                let mut status = 0;
-                unsafe { libc::waitpid(pid, &mut status, 0) };
-                assert_eq!(exit_code(status), EXIT_SETUP_FAILED);
-            }
-            _ => panic!("fork failed"),
-        }
-    }
-
-    #[test]
-    fn exec_closes_the_report_pipe() {
-        let pipe = Pipe::new().unwrap();
-        match unsafe { libc::fork() } {
-            0 => unsafe {
-                let argv = [c"/bin/true".as_ptr(), std::ptr::null()];
-                let envp = [std::ptr::null()];
-                libc::execve(c"/bin/true".as_ptr(), argv.as_ptr(), envp.as_ptr());
-                libc::_exit(127)
-            },
-            pid if pid > 0 => {
-                drop(pipe.write);
-                let reports = collect_reports(&pipe.read, SETUP_TIMEOUT).unwrap();
-                assert!(reports.fatal.is_none() && reports.warnings.is_empty());
-                unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
-            }
-            _ => panic!("fork failed"),
-        }
-    }
-
-    #[test]
-    fn waiting_times_out_on_a_silent_child() {
-        let pipe = Pipe::new().unwrap();
-        let err = wait_for_byte(&pipe.read, Duration::from_millis(50)).unwrap_err();
-        assert!(err.to_string().contains("timed out"), "{err}");
-        drop(pipe.write);
-        assert!(!wait_for_byte(&pipe.read, SETUP_TIMEOUT).unwrap());
-    }
-
-    #[test]
-    fn only_the_kept_descriptors_survive() {
-        let (a, b, c) = (
-            Pipe::new().unwrap(),
-            Pipe::new().unwrap(),
-            Pipe::new().unwrap(),
-        );
-        let (keep, gone) = (
-            a.write.as_raw_fd(),
-            [a.read.as_raw_fd(), b.read.as_raw_fd(), c.write.as_raw_fd()],
-        );
-        match unsafe { libc::fork() } {
-            0 => {
-                close_fds_except([keep, 1]);
-                let open = |fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0;
-                let ok = open(keep) && open(1) && open(2) && gone.iter().all(|&fd| !open(fd));
-                unsafe { libc::_exit(if ok { 0 } else { 1 }) }
-            }
-            pid => {
-                let mut status = 0;
-                unsafe { libc::waitpid(pid, &mut status, 0) };
-                assert_eq!(exit_code(status), 0, "wrong descriptors closed");
-            }
-        }
-    }
-
-    #[test]
-    fn every_stage_round_trips() {
-        for stage in Stage::ALL {
-            assert_eq!(Stage::from_raw(stage as u32), Some(stage));
-        }
-    }
-}
+mod tests;

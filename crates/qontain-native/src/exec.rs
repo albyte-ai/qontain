@@ -4,6 +4,13 @@ use crate::child::{self, Fail, Stage};
 use anyhow::{Result, anyhow};
 use std::ffi::{CString, c_char};
 
+/// close_range(2)'s flag to mark the range close-on-exec instead of
+/// closing it.
+const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+/// The first descriptor the workload must not inherit: everything above
+/// stderr.
+const FIRST_INHERITED_FD: libc::c_uint = 3;
+
 /// Convert argv or envp entries, refusing any with an interior NUL rather
 /// than silently dropping it.
 pub(crate) fn cstrings(items: &[String], what: &str) -> Result<Vec<CString>> {
@@ -53,11 +60,18 @@ impl ExecPlan {
     /// parent's sockets and pipes must not reach the workload), then exec.
     /// Only returns on failure.
     pub fn exec(&self) -> Fail {
-        const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+        // SAFETY: close_range takes integers. The path and the
+        // NULL-terminated pointer arrays point into strings `self` owns,
+        // which outlive the call.
         unsafe {
             // Linux 5.11+; on older kernels the parent's fds are already
             // O_CLOEXEC (Rust and tokio open everything that way).
-            libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, CLOSE_RANGE_CLOEXEC);
+            libc::syscall(
+                libc::SYS_close_range,
+                FIRST_INHERITED_FD,
+                libc::c_uint::MAX,
+                CLOSE_RANGE_CLOEXEC,
+            );
             libc::execve(
                 self.path.as_ptr(),
                 self.argv_ptrs.as_ptr(),
@@ -69,16 +83,4 @@ impl ExecPlan {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn nul_bytes_are_errors_not_dropped_entries() {
-        assert!(ExecPlan::new("/bin/true", &[], &["A=1".into(), "B=\0x".into()]).is_err());
-        assert!(ExecPlan::new("/bin/true", &["a\0".into()], &[]).is_err());
-        assert!(ExecPlan::new("/bin/\0true", &[], &[]).is_err());
-        let plan = ExecPlan::new("/bin/true", &["x".into()], &["A=1".into()]).unwrap();
-        assert_eq!(plan.argv_ptrs.len(), 3);
-        assert!(plan.argv_ptrs[2].is_null() && plan.envp_ptrs[1].is_null());
-    }
-}
+mod tests;
