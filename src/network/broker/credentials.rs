@@ -264,9 +264,9 @@ impl Credential {
             return out;
         }
         let current = self.current();
-        let Ok(value) = current.to_str() else {
-            return text.into();
-        };
+        // Not `to_str`, which refuses the non-ASCII bytes a value may hold.
+        let value = std::str::from_utf8(current.as_bytes())
+            .expect("every credential value is built from a string");
         let mut needles = vec![value];
         if let Some((_, secret)) = value.split_once(' ')
             && secret.len() >= MIN_REDACTED_SECRET_LEN

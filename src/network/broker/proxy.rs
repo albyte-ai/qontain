@@ -66,10 +66,7 @@ pub(super) async fn intercept(
     }
     if req.uri().scheme().is_some() {
         if addressed_to_broker(&state, req.uri()) {
-            return match as_origin_form(req) {
-                Some(req) => next.run(req).await,
-                None => super::deny(StatusCode::BAD_REQUEST, "invalid request target"),
-            };
+            return next.run(as_origin_form(req)).await;
         }
         return absolute_form(state, peer, req).await;
     }
@@ -96,11 +93,18 @@ fn addressed_to_broker(state: &BrokerState, uri: &axum::http::Uri) -> bool {
 }
 
 /// The request with its target reduced to path and query.
-fn as_origin_form(req: Request) -> Option<Request> {
+fn as_origin_form(req: Request) -> Request {
     let (mut parts, body) = req.into_parts();
-    let origin = parts.uri.path_and_query().map_or("/", |pq| pq.as_str());
-    parts.uri = origin.parse().ok()?;
-    Some(Request::from_parts(parts, body))
+    let path_and_query = parts.uri.path_and_query().map_or("", |pq| pq.as_str());
+    // `http://host?x=1` has a query but no path; its origin form is `/?x=1`.
+    let origin = match path_and_query.strip_prefix('/') {
+        Some(_) => path_and_query.to_string(),
+        None => format!("/{path_and_query}"),
+    };
+    parts.uri = origin
+        .parse()
+        .expect("a valid URI's path and query after a slash is a valid origin form");
+    Request::from_parts(parts, body)
 }
 
 /// `host:port` of a CONNECT request, normalized as egress hosts are. The

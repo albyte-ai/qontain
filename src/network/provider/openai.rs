@@ -45,3 +45,6 @@ pub const PRICES: &[ModelPrice] = &[
     flat("o3-mini", 1.10, 4.40),
     flat("o4-mini", 1.10, 4.40),
 ];
+
+#[cfg(test)]
+mod tests;

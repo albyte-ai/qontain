@@ -80,3 +80,6 @@ pub const PRICES: &[ModelPrice] = &[
     flat("claude-3-5-haiku", 0.80, 4.0),
     flat("claude-3-haiku", 0.25, 1.25),
 ];
+
+#[cfg(test)]
+mod tests;

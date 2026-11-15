@@ -157,7 +157,6 @@ impl Prices {
     /// config's `prices:`.
     pub fn load(file: &std::path::Path, config: &PriceMap) -> anyhow::Result<Self> {
         let from_file = match std::fs::read_to_string(file) {
-            Ok(text) if text.trim().is_empty() => PriceMap::new(),
             Ok(text) => serde_yaml::from_str(&text)
                 .map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => PriceMap::new(),

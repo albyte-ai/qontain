@@ -231,3 +231,6 @@ pub fn normalize_model(model: &str) -> String {
 pub(crate) fn u64_field(obj: &Value, key: &str) -> Option<u64> {
     obj.get(key).and_then(Value::as_u64)
 }
+
+#[cfg(test)]
+mod tests;

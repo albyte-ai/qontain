@@ -154,14 +154,10 @@ fn value_after_key(buf: &[u8], key: &str, last: bool) -> Option<Value> {
         .enumerate()
         .filter(|(_, w)| *w == pattern)
         .map(|(i, _)| i + pattern.len());
-    let parse_at = |mut i: usize| -> Option<Value> {
-        while buf.get(i)?.is_ascii_whitespace() {
-            i += 1;
-        }
-        if *buf.get(i)? != b':' {
-            return None;
-        }
-        serde_json::Deserializer::from_slice(&buf[i + 1..])
+    // `i` ends a window of `buf`, so it is at most `buf.len()`.
+    let parse_at = |i: usize| -> Option<Value> {
+        let value = buf[i..].trim_ascii_start().strip_prefix(b":")?;
+        serde_json::Deserializer::from_slice(value)
             .into_iter::<Value>()
             .next()?
             .ok()

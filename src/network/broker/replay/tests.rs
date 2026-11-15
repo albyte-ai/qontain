@@ -1,4 +1,6 @@
 use super::*;
+use rstest::rstest;
+use serde_json::json;
 
 fn event(kind: EventKind, agent: &str, detail: serde_json::Value) -> Event {
     Event {
@@ -15,11 +17,56 @@ fn egress(agent: &str, detail: serde_json::Value) -> Event {
     event(EventKind::Egress, agent, detail)
 }
 
+fn tool_call(outcome: &str, body: Option<&str>) -> Event {
+    event(
+        EventKind::ToolCall,
+        "a",
+        json!({"tool":"search","outcome":outcome,"request_sha256":"s","response_body":body}),
+    )
+}
+
 fn request(sha256: &str) -> Request<'_> {
     Request {
         sha256,
         query: None,
     }
+}
+
+fn hashed(sha: &str, query: Option<&str>, body: &str) -> Event {
+    egress(
+        "a",
+        json!({"method":"POST","host":"h","path":"p","request_sha256":sha,"query":query,"response_body":body}),
+    )
+}
+
+fn recording(body: &str) -> Recorded {
+    Recorded {
+        status: 201,
+        body: body.into(),
+        content_type: Some("text/event-stream".into()),
+        truncated: false,
+        request_sha256: None,
+        query: None,
+    }
+}
+
+async fn body_of(response: Response<Body>) -> String {
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+#[test]
+fn a_cache_keeps_the_mode_it_was_built_with() {
+    assert_eq!(
+        ReplayCache::from_events(&[], ReplayMode::Loose).mode(),
+        ReplayMode::Loose
+    );
+    assert_eq!(
+        ReplayCache::from_events(&[], ReplayMode::default()).mode(),
+        ReplayMode::Strict
+    );
 }
 
 #[test]
@@ -28,17 +75,16 @@ fn loose_replay_answers_per_target_in_recorded_order() {
         &[
             egress(
                 "a",
-                serde_json::json!({"method":"POST","host":"h","path":"v1/messages","response_body":"1","content_type":"text/event-stream"}),
+                json!({"method":"POST","host":"h","path":"v1/messages","response_body":"1","content_type":"text/event-stream"}),
             ),
             egress(
                 "a",
-                serde_json::json!({"method":"GET","host":"h","path":"v1/models","response_body":"models"}),
+                json!({"method":"GET","host":"h","path":"v1/models","response_body":"models"}),
             ),
             egress(
                 "a",
-                serde_json::json!({"host":"h","path":"v1/messages","response_body":"2","status":500,"response_truncated":true}),
+                json!({"host":"h","path":"v1/messages","response_body":"2","status":500,"response_truncated":true}),
             ),
-            egress("b", serde_json::json!({"host":"h","path":"v1/messages"})),
         ],
         ReplayMode::Loose,
     );
@@ -48,6 +94,7 @@ fn loose_replay_answers_per_target_in_recorded_order() {
         .unwrap();
     assert_eq!(first.body, "1");
     assert_eq!(first.content_type.as_deref(), Some("text/event-stream"));
+    assert_eq!((first.status, first.truncated), (200, false));
     assert_eq!(
         cache
             .egress("a", "GET", "h", "v1/models", &any)
@@ -56,52 +103,149 @@ fn loose_replay_answers_per_target_in_recorded_order() {
         "models"
     );
     let second = cache.egress("a", "POST", "h", "v1/messages", &any).unwrap();
+    assert_eq!(second.body, "2", "a recording without a method was a POST");
     assert_eq!((second.status, second.truncated), (500, true));
-    assert!(cache.egress("a", "POST", "h", "v1/messages", &any).is_err());
-    assert!(cache.egress("b", "POST", "h", "v1/messages", &any).is_err());
+    assert_eq!(second.content_type, None);
+    assert_eq!(
+        cache.egress("a", "POST", "h", "v1/messages", &any),
+        Err(Divergence {
+            differed: "exhausted",
+            expected_sha256: None,
+            expected_query: None,
+        })
+    );
+}
+
+#[rstest]
+#[case::without_a_response_body(egress("a", json!({"host":"h","path":"p"})))]
+#[case::other_agent(egress("b", json!({"host":"h","path":"p","response_body":"x"})))]
+#[case::other_kind(event(EventKind::ReplayDivergence, "a", json!({"host":"h","path":"p","response_body":"x"})))]
+fn loose_replay_has_nothing_for_a_request_never_answered(#[case] recorded: Event) {
+    let cache = ReplayCache::from_events(&[recorded], ReplayMode::Loose);
+    assert_eq!(
+        cache
+            .egress("a", "POST", "h", "p", &request("s"))
+            .unwrap_err()
+            .differed,
+        "exhausted"
+    );
+}
+
+#[rstest]
+#[case::too_large(json!(70_000), 200)]
+#[case::not_a_number(json!("500"), 200)]
+#[case::recorded(json!(404), 404)]
+fn a_recorded_status_that_is_not_a_status_code_replays_as_ok(
+    #[case] status: serde_json::Value,
+    #[case] replayed: u16,
+) {
+    let cache = ReplayCache::from_events(
+        &[egress(
+            "a",
+            json!({"host":"h","path":"p","status":status,"response_body":"x"}),
+        )],
+        ReplayMode::Loose,
+    );
+    assert_eq!(
+        cache
+            .egress("a", "POST", "h", "p", &request("s"))
+            .unwrap()
+            .status,
+        replayed
+    );
 }
 
 #[test]
-fn strict_replay_matches_the_request_body_and_query() {
-    let recorded = |sha: &str, query: Option<&str>, body: &str| {
-        egress(
-            "a",
-            serde_json::json!({"method":"POST","host":"h","path":"p","request_sha256":sha,"query":query,"response_body":body}),
-        )
-    };
+fn strict_replay_answers_the_first_recording_of_the_same_request() {
     let cache = ReplayCache::from_events(
         &[
-            recorded("s1", None, "one"),
-            recorded("s2", Some("x=1"), "two"),
-            recorded("s1", None, "three"),
+            hashed("s1", None, "one"),
+            hashed("s2", Some("x=1"), "two"),
+            hashed("s1", None, "three"),
         ],
         ReplayMode::Strict,
     );
     let ask = |sha: &str, query: Option<&str>| {
         cache.egress("a", "POST", "h", "p", &Request { sha256: sha, query })
     };
-    assert_eq!(ask("s2", Some("x=1")).unwrap().body, "two");
+    let two = ask("s2", Some("x=1")).unwrap();
+    assert_eq!(two.body, "two");
+    assert_eq!(two.request_sha256.as_deref(), Some("s2"));
+    assert_eq!(two.query.as_deref(), Some("x=1"));
     assert_eq!(ask("s1", None).unwrap().body, "one");
-    let wrong_body = ask("s9", None).unwrap_err();
-    assert_eq!(wrong_body.differed, "request_body");
-    assert_eq!(wrong_body.expected_sha256.as_deref(), Some("s1"));
-    assert_eq!(ask("s1", Some("y=2")).unwrap_err().differed, "query");
     assert_eq!(ask("s1", None).unwrap().body, "three");
     assert_eq!(ask("s1", None).unwrap_err().differed, "no_recording");
+}
+
+#[rstest]
+#[case::other_body("s9", None, "request_body")]
+#[case::other_query("s1", Some("y=2"), "query")]
+#[case::query_missing("s2", None, "query")]
+fn strict_replay_names_what_differs_from_the_next_recording(
+    #[case] sha: &str,
+    #[case] query: Option<&str>,
+    #[case] differed: &'static str,
+) {
+    let cache = ReplayCache::from_events(
+        &[hashed("s1", None, "one"), hashed("s2", Some("x=1"), "two")],
+        ReplayMode::Strict,
+    );
+    assert_eq!(
+        cache.egress("a", "POST", "h", "p", &Request { sha256: sha, query }),
+        Err(Divergence {
+            differed,
+            expected_sha256: Some("s1".into()),
+            expected_query: None,
+        })
+    );
     assert_eq!(
         cache
-            .egress("a", "POST", "h", "other", &request("s1"))
-            .unwrap_err()
-            .differed,
-        "no_recording"
+            .egress("a", "POST", "h", "p", &request("s1"))
+            .unwrap()
+            .body,
+        "one",
+        "a divergence takes nothing from the recording"
     );
+}
+
+#[test]
+fn strict_replay_names_the_next_recordings_query() {
+    let cache = ReplayCache::from_events(&[hashed("s2", Some("x=1"), "two")], ReplayMode::Strict);
+    assert_eq!(
+        cache.egress("a", "POST", "h", "p", &request("s9")),
+        Err(Divergence {
+            differed: "request_body",
+            expected_sha256: Some("s2".into()),
+            expected_query: Some("x=1".into()),
+        })
+    );
+}
+
+#[test]
+fn strict_replay_has_no_recording_for_another_target() {
+    let cache = ReplayCache::from_events(&[hashed("s1", None, "one")], ReplayMode::Strict);
+    for (agent, method, path) in [
+        ("b", "POST", "p"),
+        ("a", "GET", "p"),
+        ("a", "POST", "other"),
+    ] {
+        assert_eq!(
+            cache.egress(agent, method, "h", path, &request("s1")),
+            Err(Divergence {
+                differed: "no_recording",
+                expected_sha256: None,
+                expected_query: None,
+            }),
+            "{agent} {method} {path}"
+        );
+    }
 }
 
 #[test]
 fn recordings_without_hashes_only_replay_loosely() {
     let events = [egress(
         "a",
-        serde_json::json!({"host":"h","path":"p","response_body":"old"}),
+        json!({"host":"h","path":"p","response_body":"old"}),
     )];
     let strict = ReplayCache::from_events(&events, ReplayMode::Strict);
     assert_eq!(
@@ -112,23 +256,22 @@ fn recordings_without_hashes_only_replay_loosely() {
         "unhashed_recording"
     );
     let loose = ReplayCache::from_events(&events, ReplayMode::Loose);
-    assert!(loose.egress("a", "POST", "h", "p", &request("s")).is_ok());
+    assert_eq!(
+        loose
+            .egress("a", "POST", "h", "p", &request("s"))
+            .unwrap()
+            .body,
+        "old"
+    );
 }
 
 #[test]
 fn only_successful_tool_calls_with_results_are_replayed() {
-    let tool = |outcome: &str, body: Option<&str>| {
-        event(
-            EventKind::ToolCall,
-            "a",
-            serde_json::json!({"tool":"search","outcome":outcome,"request_sha256":"s","response_body":body}),
-        )
-    };
     let cache = ReplayCache::from_events(
         &[
-            tool("denied_budget", Some("no")),
-            tool("ok", Some("hits")),
-            tool("ok", None),
+            tool_call("denied_budget", Some("no")),
+            tool_call("ok", Some("hits")),
+            tool_call("ok", None),
         ],
         ReplayMode::Strict,
     );
@@ -142,5 +285,97 @@ fn only_successful_tool_calls_with_results_are_replayed() {
             .unwrap_err()
             .differed,
         "no_recording"
+    );
+}
+
+#[test]
+fn tool_results_are_kept_per_agent_and_tool() {
+    let cache = ReplayCache::from_events(&[tool_call("ok", Some("hits"))], ReplayMode::Loose);
+    assert!(cache.tool("b", "search", &request("s")).is_err());
+    assert!(cache.tool("a", "fetch", &request("s")).is_err());
+    assert_eq!(
+        cache.tool("a", "search", &request("other")).unwrap().body,
+        "hits",
+        "loose replay ignores the request"
+    );
+}
+
+#[tokio::test]
+async fn a_replayed_response_carries_the_recorded_status_body_and_content_type() {
+    let response = respond(Ok(recording("data: 1")));
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "text/event-stream"
+    );
+    assert_eq!(response.headers()[REPLAY_HEADER], "1");
+    assert_eq!(body_of(response).await, "data: 1");
+}
+
+#[rstest]
+#[case::none(None)]
+#[case::not_a_header_value(Some("bad\ntype"))]
+fn a_replayed_response_without_a_usable_content_type_is_json(#[case] content_type: Option<&str>) {
+    let response = respond(Ok(Recorded {
+        content_type: content_type.map(String::from),
+        ..recording("{}")
+    }));
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        RECORDED_CONTENT_TYPE_DEFAULT
+    );
+}
+
+#[test]
+fn a_recorded_status_out_of_range_replays_as_ok() {
+    let response = respond(Ok(Recorded {
+        status: 42,
+        ..recording("{}")
+    }));
+    assert_eq!(response.status(), RECORDED_STATUS_DEFAULT);
+}
+
+#[tokio::test]
+async fn a_truncated_recording_is_refused_rather_than_replayed_in_part() {
+    let response = respond(Ok(Recorded {
+        truncated: true,
+        ..recording("partial")
+    }));
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(response.headers().get(REPLAY_HEADER).is_none());
+    let body = body_of(response).await;
+    assert!(body.contains("truncated"), "{body}");
+    assert!(!body.contains("partial"), "{body}");
+}
+
+#[tokio::test]
+async fn an_exhausted_recording_is_gone() {
+    let response = respond(Err(Divergence {
+        differed: "exhausted",
+        expected_sha256: None,
+        expected_query: None,
+    }));
+    assert_eq!(response.status(), StatusCode::GONE);
+    assert!(body_of(response).await.contains("replay cache exhausted"));
+}
+
+#[tokio::test]
+async fn a_divergence_is_a_conflict_naming_what_the_recording_expected() {
+    let response = respond(Err(Divergence {
+        differed: "query",
+        expected_sha256: Some("s1".into()),
+        expected_query: Some("x=1".into()),
+    }));
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(response.headers().get(REPLAY_HEADER).is_none());
+    let body: serde_json::Value = serde_json::from_str(&body_of(response).await).unwrap();
+    assert_eq!(
+        body["error"]["detail"],
+        json!({"differed":"query","expected_sha256":"s1","expected_query":"x=1"})
+    );
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("(query)") && message.contains("--loose"),
+        "{message}"
     );
 }
