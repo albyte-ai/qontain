@@ -313,7 +313,7 @@ impl EgressBroker {
 
     fn with_scheme(usage: UsageStore, upstream_scheme: &'static str) -> Self {
         if let Err(e) = usage.preload() {
-            tracing::error!(error = %e, "Could not load recorded usage; budgets start from zero");
+            tracing::error!(error = %e, "Could not load recorded usage; budgeted requests are refused until it can be read");
         }
         let destinations = Arc::new(destination::Destinations::from_env().unwrap_or_else(|e| {
             tracing::error!(error = %e, "Ignoring the private egress allowance");

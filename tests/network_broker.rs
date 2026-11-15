@@ -666,7 +666,7 @@ async fn only_the_first_flight_recorder_attached_records() {
 }
 
 #[tokio::test]
-async fn a_ledger_that_cannot_be_read_is_logged_and_budgets_start_from_zero() {
+async fn a_ledger_that_cannot_be_read_is_logged_and_budgeted_requests_are_refused() {
     let (logs, _logging) = common::logs::capture();
     let upstream = RecordingUpstream::start(Reply::new("text/plain", "ok")).await;
     let files = BrokerFiles::new();
@@ -696,8 +696,8 @@ async fn a_ledger_that_cannot_be_read_is_logged_and_budgets_start_from_zero() {
         .await
         .unwrap();
 
-    assert_eq!(response.status(), 200);
-    assert_eq!(upstream.hits(), 1);
+    assert_eq!(response.status(), 500);
+    assert_eq!(upstream.hits(), 0);
     let logged = logs.lines_with("Could not load recorded usage");
     assert_eq!(logged.len(), 1, "{}", logs.text());
     assert!(logged[0].contains("ERROR"), "{logged:?}");
