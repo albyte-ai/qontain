@@ -104,7 +104,7 @@ fn an_unknown_run_or_no_runs_at_all_is_an_error() {
     let s = Sandbox::new();
     fails(s.cmd().args(["events", "run-nope"]));
     let stderr = fails(s.cmd().arg("events"));
-    assert!(stderr.contains("No recorded runs"), "{stderr}");
+    assert!(stderr.contains("no recorded runs"), "{stderr}");
 }
 
 #[test]

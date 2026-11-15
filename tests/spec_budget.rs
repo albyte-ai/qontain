@@ -134,7 +134,7 @@ fn recorded_usage_accumulates_and_saturates() {
 #[case(BudgetViolation::TokensExceeded { used: 1500, limit: 1000 }, "Token budget exceeded: 1500/1000")]
 #[case(BudgetViolation::CostExceeded { used: 1.5, limit: 1.0 }, "Cost budget exceeded: $1.5000/$1.0000")]
 #[case(BudgetViolation::ToolCallsExceeded { used: 150, limit: 100 }, "Tool call budget exceeded: 150/100")]
-#[case(BudgetViolation::DurationExceeded { elapsed_secs: 7200, limit: 3600 }, "Duration exceeded: 7200s/3600s")]
+#[case(BudgetViolation::DurationExceeded { elapsed_secs: 7200, limit: 3600 }, "Duration budget exceeded: 7200s/3600s")]
 fn a_violation_says_what_was_used_of_which_limit(
     #[case] violation: BudgetViolation,
     #[case] text: &str,

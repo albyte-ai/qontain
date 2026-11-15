@@ -1,10 +1,9 @@
 ---
 source: tests/spec_broker.rs
-assertion_line: 41
 expression: report
 ---
 ## broker unknown field
-Failed to parse broker config: unknown field `agentz`, expected one of `agents`, `wires`, `max_total_cost_usd`, `prices`, `budget_store`
+cannot parse broker config: unknown field `agentz`, expected one of `agents`, `wires`, `max_total_cost_usd`, `prices`, `budget_store`
 
 ## broker agent without source ips
 agent 'a' has no source_ips, so no request could be attributed to it

@@ -12,7 +12,7 @@ fn the_report_shows_fixes_and_counts() {
         "ok   cgroup v2\n\
          warn ip6tables is not installed\n     install it\n\
          FAIL iptables is not installed\n     install iptables\n\
-         \n1 ok, 1 warnings, 1 failures\n"
+         \n1 ok, 1 warning(s), 1 failure(s)\n"
     );
 }
 

@@ -1,5 +1,6 @@
 use super::{check, validate};
-use serde_json::json;
+use rstest::rstest;
+use serde_json::{Value, json};
 
 #[test]
 fn accepts_matching_object() {
@@ -160,18 +161,40 @@ fn unsupported_keywords_are_rejected() {
     }
 }
 
+#[rstest]
+#[case::unknown_type(json!({"type": "strng"}), "$: unknown type \"strng\"")]
+#[case::empty_type_list(json!({"type": []}), "$: 'type'")]
+#[case::numeric_type(json!({"type": 7}), "$: 'type'")]
+#[case::not_a_schema(json!("string"), "$: a schema must be an object or a boolean")]
+#[case::empty_enum(json!({"enum": []}), "$: 'enum' must be a non-empty array")]
+#[case::non_object_properties(json!({"properties": []}), "$: 'properties' must be an object")]
+#[case::malformed_property(json!({"properties": {"x": 5}}), "$.x: a schema must be")]
+#[case::required_not_names(json!({"required": "topic"}), "$: 'required' must be an array of property names")]
+#[case::required_non_strings(json!({"required": [1]}), "$: 'required' must be an array of property names")]
+#[case::malformed_additional(json!({"additionalProperties": 1}), "$.additionalProperties: a schema must be")]
+#[case::tuple_items(json!({"items": [{"type": "string"}]}), "tuple form is not supported")]
+#[case::malformed_items(json!({"items": 1}), "$[]: a schema must be")]
+#[case::negative_length(json!({"minLength": -1}), "$: 'minLength' must be a non-negative integer")]
+#[case::fractional_count(json!({"maxItems": 1.5}), "$: 'maxItems' must be a non-negative integer")]
+#[case::textual_bound(json!({"minimum": "1"}), "$: 'minimum' must be a number")]
+#[case::non_string_pattern(json!({"pattern": 1}), "$: 'pattern' must be a string")]
+#[case::invalid_pattern(json!({"pattern": "("}), "$: invalid pattern")]
+fn malformed_schemas_are_rejected_with_where_and_why(#[case] schema: Value, #[case] message: &str) {
+    let err = check(&schema).unwrap_err().to_string();
+    assert!(err.contains(message), "{schema}: {err}");
+}
+
 #[test]
-fn malformed_schemas_are_rejected() {
-    for schema in [
-        json!({"type": "strng"}),
-        json!({"type": []}),
-        json!({"type": 7}),
-        json!({"required": "topic"}),
-        json!({"items": [{"type": "string"}]}),
-        json!({"minLength": -1}),
-        json!({"enum": []}),
-        json!("string"),
-    ] {
-        assert!(check(&schema).is_err(), "{schema} accepted");
-    }
+fn well_formed_schemas_with_every_keyword_and_annotation_pass() {
+    check(&json!(true)).unwrap();
+    check(&json!({
+        "title": "t", "description": "d",
+        "type": ["object", "null"], "enum": [1], "const": 1,
+        "properties": {"x": {"type": "string", "minLength": 0, "maxLength": 3, "pattern": "^a"}},
+        "required": ["x"], "additionalProperties": false,
+        "items": {"type": "number", "minimum": 0, "maximum": 1.5,
+                  "exclusiveMinimum": -1, "exclusiveMaximum": 2},
+        "minItems": 0, "maxItems": 2,
+    }))
+    .unwrap();
 }

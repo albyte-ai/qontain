@@ -27,7 +27,7 @@ fn without_a_log_the_error_says_which_agents_keep_one() {
 fn a_name_that_is_not_an_agent_name_is_refused_before_any_path_is_built() {
     let s = Sandbox::new();
     let stderr = fails(s.cmd().args(["logs", "../../etc/passwd"]));
-    assert!(stderr.contains("Invalid agent name"), "{stderr}");
+    assert!(stderr.contains("invalid agent name"), "{stderr}");
 }
 
 #[test]

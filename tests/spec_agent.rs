@@ -179,7 +179,7 @@ model: claude-sonnet-4-6
 entrypoint: agent.py
 "#;
     let err = AgentSpec::parse(yaml).unwrap_err();
-    assert!(err.to_string().contains("Agent name is required"));
+    assert!(err.to_string().contains("agent name is required"));
 }
 
 #[test]
@@ -196,7 +196,7 @@ fn names_are_restricted_to_safe_ascii() {
             "name: \"{name}\"\nversion: \"1.0\"\nruntime:\n  base: python:3.12\nmodel: m\nentrypoint: a.py\n"
         );
         let err = AgentSpec::parse(&yaml).unwrap_err().to_string();
-        assert!(err.contains("Invalid agent name"), "{name}: {err}");
+        assert!(err.contains("invalid agent name"), "{name}: {err}");
     }
 }
 
@@ -243,7 +243,7 @@ model: ""
 entrypoint: agent.py
 "#;
     let err = AgentSpec::parse(yaml).unwrap_err();
-    assert!(err.to_string().contains("Model is required"));
+    assert!(err.to_string().contains("model is required"));
 }
 
 #[test]
@@ -257,7 +257,7 @@ model: test-model
 entrypoint: ""
 "#;
     let err = AgentSpec::parse(yaml).unwrap_err();
-    assert!(err.to_string().contains("Entrypoint is required"));
+    assert!(err.to_string().contains("entrypoint is required"));
 }
 
 #[test]
@@ -275,24 +275,24 @@ fn reject_duplicate_host_ports() {
     let err = rejected(
         "ports:\n  - host: 8080\n    container: 8080\n  - host: 8080\n    container: 9090\n",
     );
-    assert!(err.contains("Duplicate host port: 8080"), "{err}");
+    assert!(err.contains("duplicate host port: 8080"), "{err}");
 }
 
 #[test]
 fn reject_duplicate_container_ports() {
     let err =
         rejected("ports:\n  - host: 8080\n    container: 80\n  - host: 8081\n    container: 80\n");
-    assert!(err.contains("Duplicate container port: 80"), "{err}");
+    assert!(err.contains("duplicate container port: 80"), "{err}");
 }
 
 #[test]
 fn reject_zero_ports() {
     assert!(
-        rejected("ports:\n  - host: 0\n    container: 8080\n").contains("Host port cannot be 0")
+        rejected("ports:\n  - host: 0\n    container: 8080\n").contains("host port cannot be 0")
     );
     assert!(
         rejected("ports:\n  - host: 8080\n    container: 0\n")
-            .contains("Container port cannot be 0")
+            .contains("container port cannot be 0")
     );
 }
 

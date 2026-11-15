@@ -51,6 +51,8 @@ const TYPES: &[&str] = &[
 /// Largest compiled `pattern`, so a schema cannot make the broker build an
 /// enormous automaton.
 const PATTERN_SIZE_LIMIT: usize = 1 << 20;
+/// Compiled patterns kept before the cache starts over.
+const PATTERN_CACHE_CAPACITY: usize = 256;
 
 /// Check that `schema` only uses supported keywords with well-formed values.
 pub fn check(schema: &Value) -> anyhow::Result<()> {
@@ -360,7 +362,7 @@ fn compile(pattern: &str) -> Result<regex::Regex, regex::Error> {
         .size_limit(PATTERN_SIZE_LIMIT)
         .build()?;
     if let Ok(mut cache) = cache.lock() {
-        if cache.len() >= 256 {
+        if cache.len() >= PATTERN_CACHE_CAPACITY {
             cache.clear();
         }
         cache.insert(pattern.to_string(), re.clone());

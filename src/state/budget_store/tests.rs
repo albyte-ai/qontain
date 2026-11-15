@@ -151,8 +151,16 @@ async fn admission_contract(name: &str, store: &dyn BudgetStore, local: &UsageSt
         Reserve::Exhausted,
         "{name}: an estimate past the budget"
     );
+    assert!(
+        store.refresh_egress("a", first),
+        "{name}: a live reservation is refreshed"
+    );
     store.release_egress("a", first);
     store.release_egress("a", first);
+    assert!(
+        !store.refresh_egress("a", first),
+        "{name}: a released reservation is not held"
+    );
     let Reserve::Admitted(second) = reserve(store, &b, 600, 0.01).await else {
         panic!("{name}: a release frees the estimate")
     };

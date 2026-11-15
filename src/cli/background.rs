@@ -92,13 +92,5 @@ pub fn log_contains(log: &Path, needle: &str) -> bool {
         .is_ok_and(|lines| lines.iter().any(|l| l.contains(needle)))
 }
 
-/// FNV-1a: a hash that, unlike `DefaultHasher`, is the same in every build,
-/// for file names derived from paths.
-pub fn stable_hash(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
-        (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
-    })
-}
-
 #[cfg(test)]
 mod tests;

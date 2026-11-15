@@ -2,11 +2,11 @@
 source: tests/cli.rs
 expression: "ok(s.cmd().args(*sub).arg(\"--help\"))"
 ---
-Start all agents defined in the compose file
+Start every agent in the compose file
 
 Usage: qontain compose up [OPTIONS]
 
 Options:
-  -f, --file <FILE>  Path to compose file [default: qontain-compose.yaml]
-  -d, --detach       Run in detached mode
+  -f, --file <FILE>  Path to the compose file [default: qontain-compose.yaml]
+  -d, --detach       Run in the background
   -h, --help         Print help

@@ -59,7 +59,7 @@ fn rejects_duplicate_and_invalid_agent_names() {
             .contains("declared twice")
     );
     assert!(
-        err("agents:\n  - name: ../a\n    source_ips: [10.0.0.1]\n").contains("Invalid agent name")
+        err("agents:\n  - name: ../a\n    source_ips: [10.0.0.1]\n").contains("invalid agent name")
     );
 }
 

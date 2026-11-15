@@ -37,7 +37,7 @@ fn a_corrupt_document_is_moved_aside_and_reported_once() {
     let store = JsonFileStore::<Doc>::new(path.clone()).unwrap();
 
     let err = store.load().unwrap_err().to_string();
-    assert!(err.contains("Corrupt"), "{err}");
+    assert!(err.contains("corrupt"), "{err}");
     assert_eq!(
         fs::read_to_string(corrupt_path(&path)).unwrap(),
         "{ not json"

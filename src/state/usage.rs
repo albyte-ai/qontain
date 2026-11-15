@@ -12,7 +12,8 @@
 //! Reservations are process-local: an in-flight request belongs to the
 //! broker serving it, and dies with it.
 
-use super::budget_store::Reserve;
+use super::budget_store::{Reserve, finite_sum};
+use super::clock::now_ms;
 use super::store::JsonFileStore;
 use crate::spec::BudgetPeriod;
 use anyhow::Result;
@@ -37,6 +38,7 @@ pub struct AgentUsage {
 }
 
 impl AgentUsage {
+    /// Prompt plus completion tokens, saturating.
     pub fn total_tokens(&self) -> u64 {
         self.prompt_tokens.saturating_add(self.completion_tokens)
     }
@@ -48,18 +50,12 @@ impl AgentUsage {
         self.completion_tokens = self
             .completion_tokens
             .saturating_add(other.completion_tokens);
-        self.cost_usd = add_cost(self.cost_usd, other.cost_usd);
+        self.cost_usd = finite_sum(self.cost_usd, other.cost_usd);
         self.requests = self.requests.saturating_add(other.requests);
         self.bytes_in = self.bytes_in.saturating_add(other.bytes_in);
         self.bytes_out = self.bytes_out.saturating_add(other.bytes_out);
         self.tool_calls = self.tool_calls.saturating_add(other.tool_calls);
     }
-}
-
-/// Costs only grow, and never become NaN or infinite.
-fn add_cost(a: f64, b: f64) -> f64 {
-    let b = if b.is_nan() || b < 0.0 { 0.0 } else { b };
-    (a + b).min(f64::MAX)
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -146,8 +142,8 @@ pub struct ReservationId(pub(crate) u64);
 
 /// An aggregate cost ceiling over some agents, checked at admission against
 /// their recorded cost plus their live reservations. Both are running
-/// totals: the recorded one is summed again after the ledger's base may
-/// have changed under it, and both are before a request is refused.
+/// totals; when the ledger's base may have changed under them (`stale`),
+/// both are summed again before a request is refused.
 struct Ceiling {
     agents: HashSet<String>,
     limit: f64,
@@ -201,7 +197,7 @@ impl LedgerState {
             *total = if cost < 0.0 {
                 (*total + cost).max(0.0)
             } else {
-                add_cost(*total, cost)
+                finite_sum(*total, cost)
             };
         }
     }
@@ -248,7 +244,7 @@ impl LedgerState {
         bucket.retain(|_, r| {
             let live = now.saturating_sub(r.created_ms) < ttl_ms;
             if !live {
-                expired = add_cost(expired, r.cost);
+                expired = finite_sum(expired, r.cost);
             }
             live
         });
@@ -260,7 +256,7 @@ impl LedgerState {
     fn recorded_cost(&self, agents: &HashSet<String>) -> f64 {
         agents
             .iter()
-            .fold(0.0, |sum, a| add_cost(sum, self.view(a).cost_usd))
+            .fold(0.0, |sum, a| finite_sum(sum, self.view(a).cost_usd))
     }
 
     fn reserved_cost(&self, agents: &HashSet<String>) -> f64 {
@@ -268,7 +264,7 @@ impl LedgerState {
             .iter()
             .filter_map(|a| self.egress.get(a))
             .flat_map(|bucket| bucket.values())
-            .fold(0.0, |sum, r| add_cost(sum, r.cost))
+            .fold(0.0, |sum, r| finite_sum(sum, r.cost))
     }
 
     /// Whether ceiling `id` has room for `agent` to spend `est_cost` more.
@@ -282,7 +278,8 @@ impl LedgerState {
         now: u64,
         ttl_ms: u64,
     ) -> bool {
-        let fits = |c: &Ceiling| add_cost(add_cost(c.committed, c.reserved), est_cost) <= c.limit;
+        let fits =
+            |c: &Ceiling| finite_sum(finite_sum(c.committed, c.reserved), est_cost) <= c.limit;
         match self.ceilings.get(&id) {
             Some(c) if c.agents.contains(agent) => {
                 if !c.stale && fits(c) {
@@ -316,10 +313,10 @@ impl LedgerState {
         let held_tokens = bucket
             .values()
             .fold(0u64, |sum, r| sum.saturating_add(r.tokens));
-        let held_cost = bucket.values().fold(0.0, |sum, r| add_cost(sum, r.cost));
+        let held_cost = bucket.values().fold(0.0, |sum, r| finite_sum(sum, r.cost));
         (
             recorded.total_tokens().saturating_add(held_tokens),
-            add_cost(recorded.cost_usd, held_cost),
+            finite_sum(recorded.cost_usd, held_cost),
         )
     }
 
@@ -456,13 +453,6 @@ fn ledger_for(path: &Path) -> Result<Arc<Ledger>> {
     Ok(ledger)
 }
 
-pub(crate) fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 pub(crate) fn next_reservation_id() -> u64 {
     static SEQ: AtomicU64 = AtomicU64::new(1);
     SEQ.fetch_add(1, Ordering::Relaxed)
@@ -477,6 +467,7 @@ pub struct UsageStore {
 }
 
 impl UsageStore {
+    /// The store at `~/.qontain/usage.json`.
     pub fn new() -> Result<Self> {
         Self::with_path(Self::default_path()?)
     }
@@ -486,6 +477,7 @@ impl UsageStore {
         Ok(super::paths::qontain_dir()?.join("usage.json"))
     }
 
+    /// The store at `path`, sharing the ledger of every store open on it.
     pub fn with_path(path: PathBuf) -> Result<Self> {
         Ok(Self {
             ledger: ledger_for(&path)?,
@@ -530,6 +522,7 @@ impl UsageStore {
         state.ceilings.insert(id, ceiling);
     }
 
+    /// Whether this store enforces an aggregate cost ceiling.
     pub fn has_cost_ceiling(&self) -> bool {
         self.ceiling.is_some()
     }
@@ -540,6 +533,7 @@ impl UsageStore {
         self
     }
 
+    /// How long an unrefreshed reservation counts against the budget.
     pub fn reservation_ttl(&self) -> std::time::Duration {
         std::time::Duration::from_millis(self.reservation_ttl_ms)
     }
@@ -554,6 +548,7 @@ impl UsageStore {
         self.ledger.flush()
     }
 
+    /// Add one metered response to the agent's usage in this run.
     pub fn record(
         &self,
         agent: &str,
@@ -615,6 +610,7 @@ impl UsageStore {
         self.ledger.state().view(&period_key(agent, period))
     }
 
+    /// Count one tool call.
     pub fn record_tool_call(&self, agent: &str) -> Result<()> {
         let mut state = self.ledger.state();
         let calls = &mut state.pending_mut(agent).add.tool_calls;
@@ -741,7 +737,8 @@ impl UsageStore {
             let (tokens, cost) = state.projected(&key, agent, now, ttl);
             if b.max_tokens
                 .is_some_and(|max| tokens.saturating_add(est_tokens) > max)
-                || b.max_cost.is_some_and(|max| add_cost(cost, est_cost) > max)
+                || b.max_cost
+                    .is_some_and(|max| finite_sum(cost, est_cost) > max)
             {
                 return Ok(Reserve::Exhausted);
             }

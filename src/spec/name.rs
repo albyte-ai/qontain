@@ -17,13 +17,14 @@ const MAX_VERSION_LEN: usize = 128;
 pub struct AgentName(String);
 
 impl AgentName {
+    /// Check `name` against the agent name alphabet and length.
     pub fn parse(name: &str) -> anyhow::Result<Self> {
         if name.is_empty() {
-            anyhow::bail!("Agent name is required");
+            anyhow::bail!("agent name is required");
         }
         if name.len() > MAX_AGENT_NAME_LEN {
             anyhow::bail!(
-                "Agent name must be {MAX_AGENT_NAME_LEN} characters or fewer, got {}",
+                "agent name must be {MAX_AGENT_NAME_LEN} characters or fewer, got {}",
                 name.len()
             );
         }
@@ -31,19 +32,20 @@ impl AgentName {
         let first = chars.next().unwrap_or_default();
         if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
             anyhow::bail!(
-                "Invalid agent name {:?}: must start with a lowercase letter or digit",
+                "invalid agent name {:?}: must start with a lowercase letter or digit",
                 name
             );
         }
         if !chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_') {
             anyhow::bail!(
-                "Invalid agent name {:?}: only lowercase letters, digits, '-' and '_' are allowed",
+                "invalid agent name {:?}: only lowercase letters, digits, '-' and '_' are allowed",
                 name
             );
         }
         Ok(Self(name.to_string()))
     }
 
+    /// The name.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -101,9 +103,9 @@ pub fn validate_channel_name(channel: &str) -> anyhow::Result<()> {
 pub fn parse_wire_source(from: &str) -> anyhow::Result<(AgentName, String)> {
     let (agent, channel) = from
         .split_once('.')
-        .ok_or_else(|| anyhow::anyhow!("Wire 'from' must be 'agent.channel', got '{from}'"))?;
-    let agent = AgentName::parse(agent).map_err(|e| anyhow::anyhow!("Wire '{from}': {e}"))?;
-    validate_channel_name(channel).map_err(|e| anyhow::anyhow!("Wire '{from}': {e}"))?;
+        .ok_or_else(|| anyhow::anyhow!("wire 'from' must be 'agent.channel', got '{from}'"))?;
+    let agent = AgentName::parse(agent).map_err(|e| anyhow::anyhow!("wire '{from}': {e}"))?;
+    validate_channel_name(channel).map_err(|e| anyhow::anyhow!("wire '{from}': {e}"))?;
     Ok((agent, channel.to_string()))
 }
 

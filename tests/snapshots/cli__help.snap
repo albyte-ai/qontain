@@ -18,12 +18,12 @@ Commands:
   inspect    Inspect an agent's ports, metered usage, budget and tool calls
   stop       Stop a running agent
   events     Show the flight recorder for a run (egress, tool calls, channel messages)
-  top        Live per-agent usage: tokens, cost, requests, tool calls, budget left
-  broker     Run the egress broker standalone as a sidecar (ECS/k8s/EC2), config-driven
-  kill-all   Global kill switch: stop every agent and supervisor on this host
-  dashboard  Read-only web dashboard on a loopback address
+  top        Show live per-agent usage: tokens, cost, requests, tool calls and budget left
+  broker     Run the egress broker standalone from a config file, as a sidecar (ECS, Kubernetes, EC2)
+  kill-all   Stop every agent and supervisor on this host (the global kill switch)
+  dashboard  Serve a read-only web dashboard on a loopback address
   doctor     Check that this host and build can run agents, and say what to fix
-  init       Initialize a new Qontainfile in the current directory
+  init       Create a Qontainfile.yaml in the current directory
   help       Print this message or the help of the given subcommand(s)
 
 Options:

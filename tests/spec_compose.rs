@@ -68,7 +68,7 @@ fn unknown_fields_are_rejected_by_name() {
 fn agent_names_are_validated() {
     for name in ["Researcher", "-rm", "\"../up\"", "a.b", "\"has space\""] {
         let err = rejected(&format!("agents:\n  {name}:\n    image: a:1\n"));
-        assert!(err.contains("Invalid agent name"), "{name}: {err}");
+        assert!(err.contains("invalid agent name"), "{name}: {err}");
     }
 }
 
@@ -93,9 +93,9 @@ fn ports_are_compared_numerically() {
     let err = rejected(
         "agents:\n  a:\n    image: a:1\n    ports: [\"080:80\"]\n  b:\n    image: b:1\n    ports: [\"80:81\"]\n",
     );
-    assert!(err.contains("Duplicate host port '80'"), "{err}");
+    assert!(err.contains("duplicate host port '80'"), "{err}");
     let err = rejected("agents:\n  a:\n    image: a:1\n    ports: [\"8080:80\", \"8081:080\"]\n");
-    assert!(err.contains("Duplicate container port"), "{err}");
+    assert!(err.contains("duplicate container port"), "{err}");
     for bad in ["0:80", "80:0", "65536:80"] {
         let err = rejected(&format!(
             "agents:\n  a:\n    image: a:1\n    ports: [\"{bad}\"]\n"
@@ -200,7 +200,7 @@ fn services_become_validated_agent_specs() {
         .to_agent_spec("../worker")
         .unwrap_err()
         .to_string();
-    assert!(err.contains("Invalid agent name"), "{err}");
+    assert!(err.contains("invalid agent name"), "{err}");
 }
 
 #[test]
@@ -275,7 +275,7 @@ agents:
     image: b:latest
     depends_on: [a]
 "#;
-    assert!(rejected(yaml).contains("Circular dependency"));
+    assert!(rejected(yaml).contains("circular dependency"));
 }
 
 #[test]
@@ -319,7 +319,7 @@ agents: {}
     let err = ComposeSpec::parse(yaml).unwrap_err();
     assert!(
         err.to_string()
-            .contains("At least one agent must be defined")
+            .contains("at least one agent must be defined")
     );
 }
 
@@ -346,7 +346,7 @@ agents:
     ports: ["8080:9090"]
 "#;
     let err = ComposeSpec::parse(yaml).unwrap_err();
-    assert!(err.to_string().contains("Duplicate host port"));
+    assert!(err.to_string().contains("duplicate host port"));
 }
 
 #[test]
@@ -403,7 +403,7 @@ agents:
     ports: ["abc:8080"]
 "#;
     let err = ComposeSpec::parse(yaml).unwrap_err();
-    assert!(err.to_string().contains("Invalid host port"));
+    assert!(err.to_string().contains("invalid host port"));
 }
 
 #[test]
@@ -415,7 +415,7 @@ agents:
     ports: ["8080:xyz"]
 "#;
     let err = ComposeSpec::parse(yaml).unwrap_err();
-    assert!(err.to_string().contains("Invalid container port"));
+    assert!(err.to_string().contains("invalid container port"));
 }
 
 #[test]
@@ -684,7 +684,7 @@ fn dependency_cycles_are_refused_when_the_file_is_parsed() {
     )
     .unwrap_err()
     .to_string();
-    assert!(err.contains("Circular dependency"), "{err}");
+    assert!(err.contains("circular dependency"), "{err}");
 }
 
 fn error_of<T>(result: anyhow::Result<T>) -> String {

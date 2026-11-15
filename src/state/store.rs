@@ -19,6 +19,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use super::paths::{PRIVATE_FILE_MODE, create_private_dir, hand_to_state_owner};
 
+/// A JSON document of type `T` at a path, shared by processes.
 pub struct JsonFileStore<T> {
     path: PathBuf,
     _doc: PhantomData<fn() -> T>,
@@ -33,6 +34,7 @@ impl<T> std::fmt::Debug for JsonFileStore<T> {
 }
 
 impl<T: Serialize + DeserializeOwned + Default> JsonFileStore<T> {
+    /// The document at `path`, creating its directory.
     pub fn new(path: PathBuf) -> Result<Self> {
         if let Some(parent) = path.parent() {
             create_private_dir(parent)?;
@@ -43,6 +45,7 @@ impl<T: Serialize + DeserializeOwned + Default> JsonFileStore<T> {
         })
     }
 
+    /// Where the document is.
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -74,11 +77,11 @@ impl<T: Serialize + DeserializeOwned + Default> JsonFileStore<T> {
             .truncate(false)
             .mode(PRIVATE_FILE_MODE)
             .open(&lock_path)
-            .with_context(|| format!("Failed to open the lock for {}", self.path.display()))?;
+            .with_context(|| format!("cannot open the lock for {}", self.path.display()))?;
         // The user a sudo run works for must be able to take the lock later.
         hand_to_state_owner(&lock_file, &lock_path)?;
         let file = nix::fcntl::Flock::lock(lock_file, nix::fcntl::FlockArg::LockExclusive)
-            .map_err(|(_, e)| anyhow::anyhow!("Failed to lock {}: {e}", self.path.display()))?;
+            .map_err(|(_, e)| anyhow::anyhow!("cannot lock {}: {e}", self.path.display()))?;
         Ok(FileLock {
             _file: file,
             _process: process,
@@ -93,7 +96,7 @@ impl<T: Serialize + DeserializeOwned + Default> JsonFileStore<T> {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
             Err(e) => {
-                return Err(e).with_context(|| format!("Failed to read {}", self.path.display()));
+                return Err(e).with_context(|| format!("cannot read {}", self.path.display()));
             }
         };
         match serde_json::from_slice(&content) {
@@ -108,7 +111,7 @@ impl<T: Serialize + DeserializeOwned + Default> JsonFileStore<T> {
                 })?;
                 tracing::error!(path = %self.path.display(), moved_to = %aside.display(), error = %parse, "Corrupt state file moved aside");
                 anyhow::bail!(
-                    "Corrupt state file {} ({parse}); moved to {} and starting empty",
+                    "corrupt state file {} ({parse}); moved to {} and starting empty",
                     self.path.display(),
                     aside.display()
                 )
@@ -132,6 +135,7 @@ fn path_mutex(path: &Path) -> &'static Mutex<()> {
         .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
 }
 
+/// Where a corrupt document at `path` is moved: `<path>.corrupt`.
 pub fn corrupt_path(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".corrupt");
@@ -167,7 +171,7 @@ pub fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
     if written.is_err() {
         let _ = fs::remove_file(&tmp);
     }
-    written.with_context(|| format!("Failed to write {}", path.display()))
+    written.with_context(|| format!("cannot write {}", path.display()))
 }
 
 #[cfg(test)]

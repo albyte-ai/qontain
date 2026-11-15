@@ -19,7 +19,7 @@ pub struct EventsArgs {
     #[arg(short, long, value_enum)]
     pub kind: Option<EventKind>,
 
-    /// Output JSON: one event per line, or an array of runs with --list
+    /// Output as JSON: one event per line, or an array of runs with --list
     #[arg(long, default_value_t = false)]
     pub json: bool,
 
@@ -85,10 +85,9 @@ pub async fn execute(args: EventsArgs) -> anyhow::Result<()> {
 
     let run_id = match args.run_id {
         Some(id) => id,
-        None => EventLog::list_runs()?
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("No recorded runs found"))?,
+        None => EventLog::list_runs()?.into_iter().next().ok_or_else(|| {
+            anyhow::anyhow!("no recorded runs; start an agent or `qontain compose up` first")
+        })?,
     };
 
     if args.verify {

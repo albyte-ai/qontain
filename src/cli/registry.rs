@@ -59,8 +59,11 @@ pub fn images(args: ImagesArgs) -> anyhow::Result<()> {
     }
     println!("{:<60} DIGEST", "IMAGE");
     for (reference, digest) in images {
-        let short = digest.trim_start_matches("sha256:");
-        println!("{:<60} {}", reference, &short[..short.len().min(12)]);
+        println!(
+            "{:<60} {}",
+            reference,
+            super::text::short_id(digest.trim_start_matches("sha256:"))
+        );
     }
     Ok(())
 }

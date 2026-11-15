@@ -35,12 +35,14 @@ pub struct OutboundRule {
 }
 
 impl OutboundRule {
+    /// The broker allowlist entry for this rule.
     pub fn compile(&self) -> Result<AllowEntry, String> {
         AllowEntry::rule(&self.host, self.methods.as_deref(), self.paths.as_deref())
     }
 }
 
 impl OutboundEntry {
+    /// The broker allowlist entry for this entry.
     pub fn compile(&self) -> Result<AllowEntry, String> {
         match self {
             OutboundEntry::Host(host) => AllowEntry::host(host),

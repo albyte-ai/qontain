@@ -195,7 +195,7 @@ impl Amounts {
 }
 
 /// Costs only grow, and never become NaN or infinite.
-fn finite_sum(a: f64, b: f64) -> f64 {
+pub(crate) fn finite_sum(a: f64, b: f64) -> f64 {
     let b = if b.is_nan() || b < 0.0 { 0.0 } else { b };
     (a + b).min(f64::MAX)
 }
@@ -209,6 +209,7 @@ pub struct Limits {
 }
 
 impl Limits {
+    /// The limits of `budget` that leases share.
     pub fn of(budget: &Budget) -> Self {
         Self {
             tokens: budget.max_tokens,
@@ -227,6 +228,7 @@ impl Limits {
         ]
     }
 
+    /// Limits as stored, one field per limit; an empty field is no limit.
     pub fn decode(fields: &[String; 3]) -> Self {
         Self {
             tokens: fields[0].parse().ok(),
@@ -235,6 +237,7 @@ impl Limits {
         }
     }
 
+    /// Whether no limit is set.
     pub fn is_empty(&self) -> bool {
         *self == Limits::default()
     }
@@ -353,17 +356,20 @@ pub fn budget_key(group: &str, agent: &str) -> String {
     format!("qontain/{group}/{agent}")
 }
 
+/// Longest budget group name.
+const MAX_GROUP_LEN: usize = 128;
+
 /// A group name: what agent names allow, plus `.` and uppercase. Never `/`,
 /// so groups cannot reach into each other's keys.
 pub fn validate_group(group: &str) -> Result<()> {
     let valid = !group.is_empty()
-        && group.len() <= 128
+        && group.len() <= MAX_GROUP_LEN
         && group
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
     if !valid {
         anyhow::bail!(
-            "budget_store group {group:?} must be 1-128 letters, digits, '-', '_' or '.'"
+            "budget_store group {group:?} must be 1-{MAX_GROUP_LEN} letters, digits, '-', '_' or '.'"
         );
     }
     Ok(())

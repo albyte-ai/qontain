@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+/// Limits on an agent's spend, calls, time and request rate.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {
@@ -51,11 +52,13 @@ impl BudgetPeriod {
         }
     }
 
+    /// The key of the period containing now.
     pub fn current_key(self) -> String {
         self.key_at(crate::state::clock::now_secs())
     }
 }
 
+/// What happens when a budget is used up.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum BudgetAction {
@@ -210,6 +213,7 @@ impl std::fmt::Display for BudgetRemaining {
     }
 }
 
+/// An agent's usage, checked against its [`Budget`].
 #[derive(Debug, Clone, Default)]
 pub struct UsageTracker {
     pub tokens_used: u64,
@@ -219,6 +223,7 @@ pub struct UsageTracker {
 }
 
 impl UsageTracker {
+    /// The first limit used up, checking tokens, cost, tool calls, then duration.
     pub fn check_budget(&self, budget: &Budget) -> Option<BudgetViolation> {
         if let Some(max_tokens) = budget.max_tokens
             && self.tokens_used >= max_tokens
@@ -258,21 +263,25 @@ impl UsageTracker {
         None
     }
 
+    /// Add tokens, saturating.
     pub fn record_tokens(&mut self, prompt: u64, completion: u64) {
         self.tokens_used = self
             .tokens_used
             .saturating_add(prompt.saturating_add(completion));
     }
 
+    /// Add a cost in USD.
     pub fn record_cost(&mut self, cost: f64) {
         self.cost_usd += cost;
     }
 
+    /// Count one tool call, saturating.
     pub fn record_tool_call(&mut self) {
         self.tool_calls = self.tool_calls.saturating_add(1);
     }
 }
 
+/// A budget limit that was reached, with what was used.
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::enum_variant_names)]
 pub enum BudgetViolation {
@@ -298,7 +307,7 @@ impl std::fmt::Display for BudgetViolation {
                 elapsed_secs,
                 limit,
             } => {
-                write!(f, "Duration exceeded: {elapsed_secs}s/{limit}s")
+                write!(f, "Duration budget exceeded: {elapsed_secs}s/{limit}s")
             }
         }
     }

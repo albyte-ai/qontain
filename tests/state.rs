@@ -195,7 +195,7 @@ fn a_corrupt_state_file_fails_once_and_is_kept_for_inspection() {
     let (store, dir) = test_store();
     std::fs::write(dir.path().join("state.json"), "{ broken").unwrap();
     let err = store.list_agents().unwrap_err().to_string();
-    assert!(err.contains("Corrupt"), "{err}");
+    assert!(err.contains("corrupt"), "{err}");
     assert!(dir.path().join("state.json.corrupt").exists());
     assert!(store.list_agents().unwrap().is_empty());
     store.register_agent(agent("fresh", 0)).unwrap();

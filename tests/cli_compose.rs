@@ -129,7 +129,7 @@ fn replaying_a_run_without_an_event_log_is_an_error() {
             s.mock()
                 .args(["compose", "replay", "run-missing", "--file", "compose.yaml"]),
         );
-    assert!(stderr.contains("No event log"), "{stderr}");
+    assert!(stderr.contains("no event log"), "{stderr}");
 }
 
 #[test]
@@ -229,7 +229,7 @@ fn a_local_image_that_cannot_be_read_is_an_error_not_a_registry_image() {
     let (out, stdout, stderr) = run(s.mock().args(["compose", "up", "-d"]));
     assert_eq!(out.status.code(), Some(1), "{stdout}");
     assert!(
-        stderr.contains("Agent 'solo': local image solo:latest"),
+        stderr.contains("agent 'solo': local image solo:latest"),
         "{stderr}"
     );
     assert!(!stdout.contains("All agents started"), "{stdout}");

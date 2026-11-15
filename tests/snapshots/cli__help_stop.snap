@@ -10,6 +10,6 @@ Arguments:
   <AGENT>  Agent name or ID
 
 Options:
-  -f, --force              Force stop (kill immediately)
-  -t, --timeout <TIMEOUT>  Timeout in seconds before force kill [default: 10]
+  -f, --force              Kill the agent immediately
+  -t, --timeout <TIMEOUT>  Seconds to wait for the agent to stop before killing it [default: 10]
   -h, --help               Print help

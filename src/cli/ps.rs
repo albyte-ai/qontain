@@ -1,10 +1,10 @@
-use super::text::sanitize;
+use super::text::{sanitize, short_id};
 use clap::Args;
 use qontain::runtime::{AgentInstance, PortInfo, Runtime};
 
 #[derive(Args)]
 pub struct PsArgs {
-    /// Show all agents (including stopped)
+    /// Show all agents, including stopped ones
     #[arg(short, long, default_value_t = false)]
     pub all: bool,
 
@@ -55,7 +55,7 @@ fn table_header() -> String {
 fn table_row(agent: &AgentInstance) -> String {
     format!(
         "{:<12} {:<20} {:<10} {:<15} {:<20}",
-        &agent.id[..agent.id.len().min(12)],
+        short_id(&agent.id),
         agent.name,
         agent.status,
         ports_display(&agent.ports),

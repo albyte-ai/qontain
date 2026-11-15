@@ -26,7 +26,9 @@ use std::fs;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
+/// Mode of every directory qontain creates for its state.
 pub const PRIVATE_DIR_MODE: u32 = 0o700;
+/// Mode of every state file qontain creates.
 pub const PRIVATE_FILE_MODE: u32 = 0o600;
 
 /// Names the state directory explicitly, overriding every other rule.
@@ -72,6 +74,7 @@ pub struct StateEnv {
 }
 
 impl StateEnv {
+    /// The variables of this process's environment.
     pub fn from_process() -> Self {
         Self {
             qontain_home: std::env::var_os(QONTAIN_HOME_ENV),
@@ -234,15 +237,13 @@ pub fn ensure_state_root(location: &StateLocation) -> Result<()> {
             .recursive(true)
             .mode(PRIVATE_DIR_MODE)
             .create(parent)
-            .with_context(|| format!("Failed to create {}", parent.display()))?;
+            .with_context(|| format!("cannot create {}", parent.display()))?;
     }
     let dir = secure_dir(location, &location.dir)?;
     let mode = dir.metadata()?.permissions().mode() & 0o777;
     if mode != PRIVATE_DIR_MODE {
         dir.set_permissions(fs::Permissions::from_mode(PRIVATE_DIR_MODE))
-            .with_context(|| {
-                format!("Failed to restrict {} to its owner", location.dir.display())
-            })?;
+            .with_context(|| format!("cannot restrict {} to its owner", location.dir.display()))?;
     }
     Ok(())
 }
@@ -254,7 +255,7 @@ pub fn secure_dir(location: &StateLocation, dir: &Path) -> Result<fs::File> {
     let created = match fs::DirBuilder::new().mode(PRIVATE_DIR_MODE).create(dir) {
         Ok(()) => true,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
-        Err(e) => return Err(e).with_context(|| format!("Failed to create {}", dir.display())),
+        Err(e) => return Err(e).with_context(|| format!("cannot create {}", dir.display())),
     };
     let refuse = |why: &str| {
         anyhow::anyhow!(
@@ -262,8 +263,8 @@ pub fn secure_dir(location: &StateLocation, dir: &Path) -> Result<fs::File> {
             dir.display()
         )
     };
-    let meta = fs::symlink_metadata(dir)
-        .with_context(|| format!("Failed to inspect {}", dir.display()))?;
+    let meta =
+        fs::symlink_metadata(dir).with_context(|| format!("cannot inspect {}", dir.display()))?;
     if meta.file_type().is_symlink() {
         return Err(refuse("it is a symlink"));
     }
@@ -277,7 +278,7 @@ pub fn secure_dir(location: &StateLocation, dir: &Path) -> Result<fs::File> {
         .map_err(|e| match e.raw_os_error() {
             Some(nix::libc::ELOOP) => refuse("it is a symlink"),
             Some(nix::libc::ENOTDIR) => refuse("it is not a directory"),
-            _ => anyhow::Error::new(e).context(format!("Failed to open {}", dir.display())),
+            _ => anyhow::Error::new(e).context(format!("cannot open {}", dir.display())),
         })?;
     let uid = opened.metadata()?.uid();
     if uid != location.user_uid && uid != 0 {
@@ -288,7 +289,7 @@ pub fn secure_dir(location: &StateLocation, dir: &Path) -> Result<fs::File> {
     }
     if created && let Some(owner) = location.hand_to {
         std::os::unix::fs::fchown(&opened, Some(owner.uid), Some(owner.gid))
-            .with_context(|| format!("Failed to hand {} to uid {}", dir.display(), owner.uid))?;
+            .with_context(|| format!("cannot hand {} to uid {}", dir.display(), owner.uid))?;
     }
     Ok(opened)
 }
@@ -314,7 +315,7 @@ pub fn create_private_dir(dir: &Path) -> Result<()> {
         .recursive(true)
         .mode(PRIVATE_DIR_MODE)
         .create(dir)
-        .with_context(|| format!("Failed to create {}", dir.display()))
+        .with_context(|| format!("cannot create {}", dir.display()))
 }
 
 /// The state location and the part of `path` below it, when `path` lies in
@@ -333,7 +334,7 @@ pub fn hand_to_state_owner(file: &fs::File, path: &Path) -> Result<()> {
         && let Some(owner) = location.hand_to
     {
         std::os::unix::fs::fchown(file, Some(owner.uid), Some(owner.gid))
-            .with_context(|| format!("Failed to hand {} to uid {}", path.display(), owner.uid))?;
+            .with_context(|| format!("cannot hand {} to uid {}", path.display(), owner.uid))?;
     }
     Ok(())
 }
@@ -347,9 +348,21 @@ pub fn open_private_append(path: &Path) -> Result<fs::File> {
         .mode(PRIVATE_FILE_MODE)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
         .open(path)
-        .with_context(|| format!("Failed to open {}", path.display()))?;
+        .with_context(|| format!("cannot open {}", path.display()))?;
     hand_to_state_owner(&file, path)?;
     Ok(file)
+}
+
+/// FNV-1a offset basis and prime, 64-bit.
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// FNV-1a of `bytes`: unlike `DefaultHasher`, the same in every build, for
+/// file names derived from paths.
+pub fn stable_hash(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(FNV_OFFSET_BASIS, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(FNV_PRIME)
+    })
 }
 
 #[cfg(test)]

@@ -16,9 +16,8 @@ use super::{
     Amounts, BudgetStore, FLEET_BUDGET, Fleet, LeaseBackend, Limits, Registration, Report, Reserve,
 };
 use crate::spec::Budget;
-use crate::state::usage::{
-    RESERVATION_TTL_MS, ReservationId, UsageStore, next_reservation_id, now_ms,
-};
+use crate::state::clock::now_ms;
+use crate::state::usage::{RESERVATION_TTL_MS, ReservationId, UsageStore, next_reservation_id};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,6 +36,7 @@ pub enum StoreLoss {
     Local,
 }
 
+/// Timing and sizing of the leases a broker takes from the store.
 #[derive(Debug, Clone)]
 pub struct LeaseOptions {
     /// A lease not renewed for this long is the store's again.
@@ -51,14 +51,24 @@ pub struct LeaseOptions {
     pub on_store_loss: StoreLoss,
 }
 
+const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
+const DEFAULT_REPORT_INTERVAL: Duration = Duration::from_secs(1);
+const DEFAULT_TOP_UP_WAIT: Duration = Duration::from_millis(250);
+const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_LEASE_SLICE: f64 = 0.1;
+
+/// The fraction of a lease spent or reserved past which it is topped up
+/// before the next report is due.
+const LOW_LEASE_FRACTION: f64 = 0.75;
+
 impl Default for LeaseOptions {
     fn default() -> Self {
         Self {
-            ttl: Duration::from_secs(30),
-            report_every: Duration::from_secs(1),
-            top_up_wait: Duration::from_millis(250),
-            call_timeout: Duration::from_secs(2),
-            slice: 0.1,
+            ttl: DEFAULT_LEASE_TTL,
+            report_every: DEFAULT_REPORT_INTERVAL,
+            top_up_wait: DEFAULT_TOP_UP_WAIT,
+            call_timeout: DEFAULT_CALL_TIMEOUT,
+            slice: DEFAULT_LEASE_SLICE,
             on_store_loss: StoreLoss::Refuse,
         }
     }
@@ -166,11 +176,13 @@ impl AgentLease {
                 .is_none_or(|_| need.tool_calls <= free.tool_calls)
     }
 
-    /// More than three quarters of a limited lease is spent or reserved.
+    /// More than [`LOW_LEASE_FRACTION`] of a limited lease is spent or
+    /// reserved.
     fn running_low(&mut self) -> bool {
         let mut used = self.unreported;
         used.add(&self.reserved(now_ms()));
-        let low = |limited: bool, used: f64, lease: f64| limited && used * 4.0 > lease * 3.0;
+        let low =
+            |limited: bool, used: f64, lease: f64| limited && used > lease * LOW_LEASE_FRACTION;
         low(
             self.limits.tokens.is_some(),
             used.tokens as f64,

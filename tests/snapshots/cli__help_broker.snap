@@ -2,12 +2,12 @@
 source: tests/cli.rs
 expression: "ok(s.cmd().args(*sub).arg(\"--help\"))"
 ---
-Run the egress broker standalone as a sidecar (ECS/k8s/EC2), config-driven
+Run the egress broker standalone from a config file, as a sidecar (ECS, Kubernetes, EC2)
 
 Usage: qontain broker [OPTIONS]
 
 Options:
   -c, --config <CONFIG>       Path to the broker config (agents + wires) [default: qontain-broker.yaml]
-  -b, --bind <BIND>           Address to bind. Containers in one ECS task or Kubernetes pod share a network namespace, so a sidecar reaches it on loopback [default: 127.0.0.1:9900]
+  -b, --bind <BIND>           Address to bind (ip:port); containers in one ECS task or Kubernetes pod share a network namespace, so a sidecar is reached on loopback [default: 127.0.0.1:9900]
       --insecure-public-bind  Allow a non-loopback --bind without QONTAIN_BROKER_TOKEN, leaving the broker's control endpoints open to the network
   -h, --help                  Print help

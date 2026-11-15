@@ -7,6 +7,7 @@
 //! are refused, which stops DNS-rebinding pages from reading it.
 
 use crate::spec::{Budget, ComposeSpec};
+use crate::state::clock::now_ms;
 use crate::state::events::{Event, EventLog};
 use crate::state::usage::UsageStore;
 use crate::state::{StateStore, supervisor};
@@ -24,12 +25,15 @@ const APP_JS: &str = include_str!("assets/app.js");
 const APP_CSS: &str = include_str!("assets/app.css");
 const MARK_SVG: &str = include_str!("assets/mark.svg");
 const DEFAULT_EVENT_LIMIT: usize = 200;
+/// How long a broker gets to say whether its breaker is tripped.
+const BREAKER_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const MAX_EVENT_LIMIT: usize = 2000;
 /// Most of an event log read per request; recorded bodies make lines long.
 const MAX_EVENT_BYTES: u64 = 32 << 20;
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; \
                    connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
+/// Everything the dashboard shows, read from the state files at one time.
 #[derive(Debug, Serialize)]
 pub struct Snapshot {
     pub generated_at_ms: u64,
@@ -39,6 +43,7 @@ pub struct Snapshot {
     pub recordings: Vec<String>,
 }
 
+/// An agent in the state file, and whether its process is alive.
 #[derive(Debug, Serialize)]
 pub struct AgentRow {
     pub id: String,
@@ -50,6 +55,7 @@ pub struct AgentRow {
     pub ports: Vec<(u16, u16)>,
 }
 
+/// An agent's metered usage and the budget it runs under.
 #[derive(Debug, Serialize)]
 pub struct UsageRow {
     pub agent: String,
@@ -61,6 +67,7 @@ pub struct UsageRow {
     pub budget: Option<Budget>,
 }
 
+/// A compose run: its supervisor and broker.
 #[derive(Debug, Serialize)]
 pub struct RunRow {
     pub compose_file: String,
@@ -163,7 +170,7 @@ fn owned_by_current_user(pid: u32) -> bool {
 /// QONTAIN_BROKER_TOKEN when set, since the control endpoint is auth-gated.
 async fn breaker_tripped(port: u16) -> Option<bool> {
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(2))
+        .timeout(BREAKER_QUERY_TIMEOUT)
         .build()
         .ok()?;
     let mut request = client.get(format!("http://127.0.0.1:{port}/control/breaker"));
@@ -180,6 +187,7 @@ async fn breaker_tripped(port: u16) -> Option<bool> {
     body.get("tripped").and_then(serde_json::Value::as_bool)
 }
 
+/// Query string of the events endpoint: `?limit=N`.
 #[derive(serde::Deserialize)]
 pub struct EventQuery {
     limit: Option<usize>,
@@ -192,7 +200,7 @@ pub fn recent_events(run_id: &str, limit: usize) -> Result<Vec<Event>> {
     EventLog::validate_run_id(run_id)?;
     let path = EventLog::events_dir()?.join(format!("{run_id}.jsonl"));
     if !path.exists() {
-        bail!("No event log for run {run_id}");
+        bail!("no event log for run {run_id}");
     }
     let lines = crate::tail::last_lines(&path, limit.min(MAX_EVENT_LIMIT), MAX_EVENT_BYTES)?;
     Ok(lines
@@ -207,6 +215,7 @@ pub fn recent_events(run_id: &str, limit: usize) -> Result<Vec<Event>> {
         .collect())
 }
 
+/// The dashboard: its page, assets and JSON API, for loopback clients only.
 pub fn router() -> axum::Router {
     use axum::routing::get;
     axum::Router::new()
@@ -305,6 +314,7 @@ pub async fn serve(addr: SocketAddr) -> Result<()> {
     Ok(())
 }
 
+/// Listen on `addr`, which must be a loopback address.
 pub async fn bind(addr: SocketAddr) -> Result<tokio::net::TcpListener> {
     if !addr.ip().is_loopback() {
         bail!(
@@ -314,13 +324,6 @@ pub async fn bind(addr: SocketAddr) -> Result<tokio::net::TcpListener> {
         );
     }
     Ok(tokio::net::TcpListener::bind(addr).await?)
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

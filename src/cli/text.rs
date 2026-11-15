@@ -26,5 +26,14 @@ fn is_unsafe(c: char) -> bool {
         )
 }
 
+/// Characters of an agent id or image digest shown in tables and status
+/// lines.
+const SHORT_ID_LEN: usize = 12;
+
+/// The first [`SHORT_ID_LEN`] characters of an id or digest.
+pub fn short_id(id: &str) -> &str {
+    id.get(..SHORT_ID_LEN).unwrap_or(id)
+}
+
 #[cfg(test)]
 mod tests;

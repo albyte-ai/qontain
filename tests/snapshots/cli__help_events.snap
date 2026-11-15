@@ -13,6 +13,6 @@ Options:
   -l, --list           List available runs instead of showing events
   -a, --agent <AGENT>  Filter by agent name
   -k, --kind <KIND>    Filter by event kind [possible values: egress, egress_denied, tool_call, channel_message, tunnel, recorder_truncated, replay_divergence]
-      --json           Output JSON: one event per line, or an array of runs with --list
+      --json           Output as JSON: one event per line, or an array of runs with --list
       --verify         Check the run's hash chain instead of showing its events; fails if a line was edited, removed or reordered
   -h, --help           Print help

@@ -32,6 +32,13 @@ end
 return {'joined'}
 ";
 
+/// Each store call is bounded well inside a lease's lifetime: a store that
+/// does not answer counts as lost rather than stalling admission.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(1);
+const RECONNECT_RETRIES: usize = 1;
+const RECONNECT_MAX_DELAY: Duration = Duration::from_millis(200);
+
 /// The same computation as `MemoryBackend::report`; see `lease_after`.
 const REPORT: &str = r"
 local budget, leases, fleet = KEYS[1], KEYS[2], KEYS[3]
@@ -116,6 +123,7 @@ return {'ok', redis.call('HGET', KEYS[1], 'tripped') or '0', redis.call('HGET', 
   redis.call('HGET', KEYS[1], 'committed_cost') or '0'}
 ";
 
+/// Redis as the [`LeaseBackend`], shared by brokers on many hosts.
 pub struct RedisBackend {
     conn: ConnectionManager,
     register: Script,
@@ -148,10 +156,10 @@ impl RedisBackend {
         }
         .context("budget store client")?;
         let config = ConnectionManagerConfig::new()
-            .set_connection_timeout(Some(Duration::from_secs(1)))
-            .set_response_timeout(Some(Duration::from_secs(1)))
-            .set_number_of_retries(1)
-            .set_max_delay(Duration::from_millis(200));
+            .set_connection_timeout(Some(CONNECT_TIMEOUT))
+            .set_response_timeout(Some(RESPONSE_TIMEOUT))
+            .set_number_of_retries(RECONNECT_RETRIES)
+            .set_max_delay(RECONNECT_MAX_DELAY);
         let conn = ConnectionManager::new_lazy_with_config(client, config)
             .context("budget store connection")?;
         Ok(Self {

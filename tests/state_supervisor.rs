@@ -61,7 +61,7 @@ fn supervisor_state_lifecycle() {
     let path = supervisor::state_path(c).unwrap();
     std::fs::write(&path, "definitely not json").unwrap();
     let err = supervisor::read(c).unwrap_err().to_string();
-    assert!(err.contains("Corrupt supervisor state"), "{err}");
+    assert!(err.contains("corrupt supervisor state"), "{err}");
     // kill-all still reaches every readable supervisor.
     assert_eq!(supervisor::list_all().unwrap().len(), 1);
     std::fs::remove_file(&path).unwrap();

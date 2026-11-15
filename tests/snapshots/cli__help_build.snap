@@ -7,7 +7,7 @@ Build an agent image from a Qontainfile
 Usage: qontain build [OPTIONS]
 
 Options:
-  -f, --file <FILE>  Path to the Qontainfile (default: ./Qontainfile.yaml) [default: Qontainfile.yaml]
+  -f, --file <FILE>  Path to the Qontainfile [default: Qontainfile.yaml]
   -t, --tag <TAG>    Tag for the built image
-      --no-cache     Don't use cache when building
+      --no-cache     Build without the layer cache
   -h, --help         Print help

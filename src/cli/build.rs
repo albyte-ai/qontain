@@ -5,7 +5,7 @@ use qontain::spec::agent::looks_like_secret;
 
 #[derive(Args)]
 pub struct BuildArgs {
-    /// Path to the Qontainfile (default: ./Qontainfile.yaml)
+    /// Path to the Qontainfile
     #[arg(short, long, default_value = "Qontainfile.yaml")]
     pub file: String,
 
@@ -13,7 +13,7 @@ pub struct BuildArgs {
     #[arg(short, long)]
     pub tag: Option<String>,
 
-    /// Don't use cache when building
+    /// Build without the layer cache
     #[arg(long, default_value_t = false)]
     pub no_cache: bool,
 }
@@ -31,8 +31,8 @@ pub async fn execute(args: BuildArgs) -> anyhow::Result<()> {
     println!("Building agent image: {}", tag);
     println!("  Agent: {}", spec.name);
     println!("  Model: {}", spec.model);
-    println!("  Tools: {:?}", spec.tools);
-    println!("  Ports: {:?}", spec.port_args());
+    println!("  Tools: {}", spec.tools.join(", "));
+    println!("  Ports: {}", spec.port_args().join(", "));
 
     // Pull the base now so a bad base image fails the build, not the run.
     ImageBuilder::new()?
@@ -50,7 +50,7 @@ pub async fn execute(args: BuildArgs) -> anyhow::Result<()> {
         context,
     )?;
 
-    println!("\nSuccessfully built image: {} ({})", tag, digest);
+    println!("\nBuilt image {tag} ({digest})");
     Ok(())
 }
 

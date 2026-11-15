@@ -37,13 +37,13 @@ fn the_image_is_tagged_name_version_unless_a_tag_is_given() {
     s.write("Qontainfile.yaml", AGENT);
     let stdout = ok(s.mock().args(["build", "--file", "Qontainfile.yaml"]));
     assert!(
-        stdout.contains("Successfully built image: test-agent:1.0 (sha256:"),
+        stdout.contains("Built image test-agent:1.0 (sha256:"),
         "{stdout}"
     );
 
     let stdout = ok(s.mock().args(["build", "--tag", "custom:v99"]));
     assert!(
-        stdout.contains("Successfully built image: custom:v99 (sha256:"),
+        stdout.contains("Built image custom:v99 (sha256:"),
         "{stdout}"
     );
 }

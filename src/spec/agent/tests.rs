@@ -14,7 +14,7 @@ fn port_args_are_parsed_and_validated_as_a_set() {
     for twice in [["8080:80", "8080:81"], ["8080:80", "8081:80"]] {
         let args: Vec<String> = twice.iter().map(|s| s.to_string()).collect();
         let err = parse_port_args(&args).unwrap_err().to_string();
-        assert!(err.contains("Duplicate"), "{twice:?}: {err}");
+        assert!(err.contains("duplicate"), "{twice:?}: {err}");
     }
 }
 
@@ -87,7 +87,7 @@ fn memory_formats() {
     assert_eq!(mb("2G").unwrap(), 2048);
     assert_eq!(mb("256").unwrap(), 256);
     assert_eq!(mb("  512m  ").unwrap(), 512);
-    // 4194304g is 2^32 MiB, which used to wrap to a limit of 0.
+    // 4194304g is 2^32 MiB: multiplied in u32 it wraps to a limit of 0.
     for bad in [
         "0", "0m", "0g", "1.5g", "-1m", "lots", "", "m", "512mb", "9999999g", "4194304g",
     ] {
@@ -199,7 +199,7 @@ fn an_image_without_an_entrypoint_keeps_it_empty_so_validation_refuses_it() {
         spec.validate()
             .unwrap_err()
             .to_string()
-            .contains("Entrypoint is required")
+            .contains("entrypoint is required")
     );
 }
 

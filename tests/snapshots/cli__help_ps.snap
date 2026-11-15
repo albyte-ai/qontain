@@ -7,6 +7,6 @@ List running agents
 Usage: qontain ps [OPTIONS]
 
 Options:
-  -a, --all   Show all agents (including stopped)
+  -a, --all   Show all agents, including stopped ones
       --json  Output as JSON
   -h, --help  Print help

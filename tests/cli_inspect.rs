@@ -37,17 +37,17 @@ fn inspect_shows_recorded_usage_and_only_this_agents_tool_calls() {
         "Agent: mock-researcher",
         "Status: running",
         "=== Network ===",
-        "Bytes In (via broker): 4096",
+        "Bytes in (via broker): 4096",
         "=== Usage ===",
-        "Tokens Used: 5000",
-        "=== Tool Calls (run run-insp) ===",
+        "Tokens used: 5000",
+        "=== Tool calls (run run-insp) ===",
         "web-search -> ok",
     ] {
         assert!(stdout.contains(line), "{line}: {stdout}");
     }
     assert!(!stdout.contains("Connections"), "no fabricated count");
     assert!(
-        !stdout.contains("Budget Remaining"),
+        !stdout.contains("Budget remaining"),
         "no budget is known, so none is shown: {stdout}"
     );
     assert!(!stdout.contains("not-mine"), "{stdout}");
@@ -57,7 +57,7 @@ fn inspect_shows_recorded_usage_and_only_this_agents_tool_calls() {
 fn without_records_inspect_shows_zero_usage_and_no_tool_calls() {
     let s = Sandbox::new();
     let stdout = ok(s.mock().args(["inspect", "mock-researcher"]));
-    assert!(stdout.contains("Tokens Used: 0"), "{stdout}");
+    assert!(stdout.contains("Tokens used: 0"), "{stdout}");
     assert!(stdout.contains("(none recorded)"), "{stdout}");
 }
 
@@ -81,10 +81,10 @@ fn a_section_flag_shows_only_that_section() {
     for (flag, shown) in [
         ("--network", "=== Network ==="),
         ("--usage", "=== Usage ==="),
-        ("--tools", "=== Tool Calls"),
+        ("--tools", "=== Tool calls"),
     ] {
         let stdout = ok(s.mock().args(["inspect", flag, "mock-researcher"]));
-        for section in ["=== Network ===", "=== Usage ===", "=== Tool Calls"] {
+        for section in ["=== Network ===", "=== Usage ===", "=== Tool calls"] {
             assert_eq!(
                 stdout.contains(section),
                 section == shown,

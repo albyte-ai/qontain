@@ -2,9 +2,6 @@ use super::supervisors::{self, Stopped};
 use clap::Args;
 use std::time::Duration;
 
-/// Global kill switch: stop EVERY qontain agent and supervisor on this host,
-/// across all runs/compose files. For incident response when a per-run
-/// `compose down` isn't enough (or you don't know which runs are live).
 #[derive(Args)]
 pub struct KillAllArgs {
     /// Skip the confirmation prompt (required when stdin is not a terminal)
@@ -26,12 +23,12 @@ pub async fn execute(args: KillAllArgs) -> anyhow::Result<()> {
     let agents = store.list_agents()?;
 
     if supervisors.is_empty() && agents.is_empty() {
-        println!("Nothing to kill: no supervisors or agents recorded.");
+        println!("Nothing to kill: no supervisors or agents recorded");
         return Ok(());
     }
 
     println!(
-        "About to kill {} supervisor(s) and {} agent(s) across ALL runs.",
+        "About to kill {} supervisor(s) and {} agent(s) across all runs",
         supervisors.len(),
         agents.len()
     );
@@ -89,7 +86,7 @@ pub async fn execute(args: KillAllArgs) -> anyhow::Result<()> {
     }
 
     println!(
-        "Stopped {} supervisor(s) ({} with SIGKILL) and {} agent(s).",
+        "Stopped {} supervisor(s) ({} with SIGKILL) and {} agent(s)",
         report.stopped + report.killed,
         report.killed,
         agents.len().saturating_sub(remaining)
@@ -129,7 +126,7 @@ impl Report {
         }
         let mut lines = Vec::new();
         for failure in &self.failures {
-            lines.push(format!("  failed to stop {failure}"));
+            lines.push(format!("  cannot stop {failure}"));
         }
         for survivor in &self.survivors {
             lines.push(format!("  still running: {survivor}"));

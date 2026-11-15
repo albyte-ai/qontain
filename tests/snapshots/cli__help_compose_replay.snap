@@ -10,7 +10,7 @@ Arguments:
   <RUN_ID>  Run ID from `qontain events --list`
 
 Options:
-  -f, --file <FILE>  [default: qontain-compose.yaml]
-  -d, --detach       
+  -f, --file <FILE>  Path to the compose file [default: qontain-compose.yaml]
+  -d, --detach       Run in the background
       --loose        Answer each target's recorded responses in order, whatever the request; by default a request that differs from the recording is refused (409) and recorded as a replay_divergence
   -h, --help         Print help

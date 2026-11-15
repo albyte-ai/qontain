@@ -13,18 +13,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-/// Run the egress broker standalone — as a sidecar next to agents in an ECS
-/// task, a k8s pod, or on a bare EC2 host — WITHOUT compose or the
-/// supervisor. Agents point their LLM SDK base URL at this broker and get
-/// attribution, allowlist, budget admission, metering, and flight recording.
 #[derive(Args)]
 pub struct BrokerArgs {
     /// Path to the broker config (agents + wires)
     #[arg(short, long, default_value = "qontain-broker.yaml")]
     pub config: String,
 
-    /// Address to bind. Containers in one ECS task or Kubernetes pod share
-    /// a network namespace, so a sidecar reaches it on loopback.
+    /// Address to bind (ip:port); containers in one ECS task or Kubernetes
+    /// pod share a network namespace, so a sidecar is reached on loopback
     #[arg(short, long, default_value = "127.0.0.1:9900")]
     pub bind: String,
 
@@ -226,13 +222,13 @@ async fn shared_budgets(
 
 pub async fn execute(args: BrokerArgs) -> anyhow::Result<()> {
     let raw = std::fs::read_to_string(&args.config)
-        .map_err(|e| anyhow::anyhow!("Failed to read broker config {}: {}", args.config, e))?;
+        .map_err(|e| anyhow::anyhow!("cannot read broker config {}: {e}", args.config))?;
     let config = BrokerConfig::parse(&raw).map_err(|e| anyhow::anyhow!("{}: {e}", args.config))?;
 
     let addr: SocketAddr = args
         .bind
         .parse()
-        .map_err(|e| anyhow::anyhow!("Invalid --bind address {:?}: {}", args.bind, e))?;
+        .map_err(|e| anyhow::anyhow!("invalid --bind address {:?}: {e}", args.bind))?;
 
     // The token comes from the environment, not the config file or the
     // command line, so it does not show up in logs or `ps`.
@@ -291,7 +287,7 @@ pub async fn execute(args: BrokerArgs) -> anyhow::Result<()> {
             match r {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => return Err(e),
-                Err(e) => return Err(anyhow::anyhow!("broker task panicked: {}", e)),
+                Err(e) => return Err(anyhow::anyhow!("broker task panicked: {e}")),
             }
         }
     }

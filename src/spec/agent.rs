@@ -53,6 +53,7 @@ pub struct AgentSpec {
     pub healthcheck: Option<HealthCheck>,
 }
 
+/// The sandbox an agent runs in: base image, isolation and resources.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeConfig {
@@ -63,6 +64,7 @@ pub struct RuntimeConfig {
     pub resources: ResourceLimits,
 }
 
+/// How an agent is isolated from the host.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum IsolationType {
@@ -74,6 +76,7 @@ pub enum IsolationType {
 }
 
 impl IsolationType {
+    /// Refuse isolation types that are not implemented.
     pub fn validate(&self) -> anyhow::Result<()> {
         if *self == IsolationType::Wasm {
             anyhow::bail!("isolation: wasm is not supported; use microvm or container");
@@ -86,6 +89,7 @@ fn default_isolation() -> IsolationType {
     IsolationType::MicroVM
 }
 
+/// Memory, CPU and GPU given to an agent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResourceLimits {
@@ -140,6 +144,7 @@ impl ResourceLimits {
         Ok(mb)
     }
 
+    /// Refuse a memory size, CPU count or GPU request that cannot be applied.
     pub fn validate(&self) -> anyhow::Result<()> {
         self.memory_mb()?;
         if !(self.cpus.is_finite() && self.cpus > 0.0) {
@@ -155,12 +160,17 @@ impl ResourceLimits {
     }
 }
 
+/// Memory an agent gets when its spec does not say.
+const DEFAULT_MEMORY: &str = "512m";
+/// CPUs an agent gets when its spec does not say.
+const DEFAULT_CPUS: f32 = 1.0;
+
 fn default_memory() -> String {
-    "512m".to_string()
+    DEFAULT_MEMORY.to_string()
 }
 
 fn default_cpus() -> f32 {
-    1.0
+    DEFAULT_CPUS
 }
 
 /// A published port: `host` on 127.0.0.1 forwarded to `container`.
@@ -177,6 +187,7 @@ pub struct PortMapping {
     pub label: Option<String>,
 }
 
+/// What a published port carries; only TCP is forwarded.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum PortProtocol {
@@ -191,12 +202,12 @@ impl PortMapping {
     /// `host:container`, both 1-65535.
     pub fn parse(mapping: &str) -> anyhow::Result<Self> {
         let (host, container) = mapping.split_once(':').ok_or_else(|| {
-            anyhow::anyhow!("Invalid port mapping '{mapping}' (expected format 'host:container')")
+            anyhow::anyhow!("invalid port mapping '{mapping}' (expected format 'host:container')")
         })?;
         let port = |text: &str, side: &str| {
             text.parse::<u16>().ok().filter(|p| *p != 0).ok_or_else(|| {
                 anyhow::anyhow!(
-                    "Invalid {side} port '{text}' in '{mapping}' (must be a number 1-65535)"
+                    "invalid {side} port '{text}' in '{mapping}' (must be a number 1-65535)"
                 )
             })
         };
@@ -208,12 +219,13 @@ impl PortMapping {
         })
     }
 
+    /// Refuse port 0 and protocols other than TCP.
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.host == 0 {
-            anyhow::bail!("Host port cannot be 0");
+            anyhow::bail!("host port cannot be 0");
         }
         if self.container == 0 {
-            anyhow::bail!("Container port cannot be 0");
+            anyhow::bail!("container port cannot be 0");
         }
         if self.protocol != PortProtocol::Tcp {
             anyhow::bail!(
@@ -231,6 +243,7 @@ impl PortMapping {
         format!("{}:{}", self.host, self.container)
     }
 
+    /// `(host, container)`.
     pub fn pair(&self) -> (u16, u16) {
         (self.host, self.container)
     }
@@ -254,10 +267,10 @@ pub fn validate_ports(ports: &[PortMapping]) -> anyhow::Result<()> {
     for port in ports {
         port.validate()?;
         if !hosts.insert(port.host) {
-            anyhow::bail!("Duplicate host port: {}", port.host);
+            anyhow::bail!("duplicate host port: {}", port.host);
         }
         if !containers.insert(port.container) {
-            anyhow::bail!("Duplicate container port: {}", port.container);
+            anyhow::bail!("duplicate container port: {}", port.container);
         }
     }
     Ok(())
@@ -273,6 +286,7 @@ pub struct VolumeMount {
 }
 
 impl VolumeMount {
+    /// Parse and check `host:container[:ro|rw]`; the container path must be absolute.
     pub fn parse(volume: &str) -> anyhow::Result<Self> {
         let parts: Vec<&str> = volume.split(':').collect();
         let (host, container, read_only) = match parts.as_slice() {
@@ -314,6 +328,7 @@ impl std::fmt::Display for VolumeMount {
     }
 }
 
+/// What an agent may reach beyond its sandbox.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Permissions {
@@ -326,6 +341,7 @@ pub struct Permissions {
     pub tools_allowed: Vec<String>,
 }
 
+/// Hosts, tools and credentials the broker allows an agent.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkPermissions {
@@ -352,6 +368,7 @@ pub struct NetworkPermissions {
     pub unmetered: Vec<String>,
 }
 
+/// Not implemented; refused by validation.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct FilesystemPermissions {
@@ -361,6 +378,7 @@ pub struct FilesystemPermissions {
     pub write: Vec<String>,
 }
 
+/// An HTTP endpoint polled to tell when an agent is ready and healthy.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HealthCheck {
@@ -376,6 +394,7 @@ pub struct HealthCheck {
 }
 
 impl HealthCheck {
+    /// Refuse an empty endpoint or a zero interval.
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.endpoint.trim().is_empty() {
             anyhow::bail!("healthcheck endpoint is required");
@@ -393,16 +412,23 @@ impl HealthCheck {
     }
 }
 
+/// Seconds between health checks when the spec does not say.
+const DEFAULT_HEALTHCHECK_INTERVAL_SECS: u64 = 30;
+/// Seconds one health check may take when the spec does not say.
+const DEFAULT_HEALTHCHECK_TIMEOUT_SECS: u64 = 5;
+/// Seconds an agent gets to become healthy when the spec does not say.
+const DEFAULT_HEALTHCHECK_START_PERIOD_SECS: u64 = 60;
+
 fn default_interval() -> u64 {
-    30
+    DEFAULT_HEALTHCHECK_INTERVAL_SECS
 }
 
 fn default_timeout() -> u64 {
-    5
+    DEFAULT_HEALTHCHECK_TIMEOUT_SECS
 }
 
 fn default_start_period() -> u64 {
-    60
+    DEFAULT_HEALTHCHECK_START_PERIOD_SECS
 }
 
 /// Where an image's build context is mounted inside the sandbox.
@@ -453,12 +479,14 @@ pub fn requested_grants(
 }
 
 impl AgentSpec {
+    /// Read and validate the Qontainfile at `path`; errors name the file.
     pub fn from_file(path: &str) -> anyhow::Result<Self> {
         let content = std::fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("cannot read {path}: {e}"))?;
         Self::parse(&content).map_err(|e| anyhow::anyhow!("{path}: {e}"))
     }
 
+    /// Parse and validate a Qontainfile.
     pub fn parse(content: &str) -> anyhow::Result<Self> {
         let spec: AgentSpec = serde_yaml::from_str(content)?;
         spec.validate()?;
@@ -591,10 +619,10 @@ impl AgentSpec {
     pub fn validate(&self) -> anyhow::Result<()> {
         validate_version(&self.version)?;
         if self.model.is_empty() {
-            anyhow::bail!("Model is required");
+            anyhow::bail!("model is required");
         }
         if self.entrypoint.is_empty() {
-            anyhow::bail!("Entrypoint is required");
+            anyhow::bail!("entrypoint is required");
         }
         self.validate_runnable()
     }

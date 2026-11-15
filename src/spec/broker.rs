@@ -11,6 +11,10 @@ use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
+/// Longest `budget_store.run`.
+const MAX_RUN_LEN: usize = 128;
+
+/// The standalone broker's config file (`qontain broker --config`).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BrokerConfig {
@@ -79,8 +83,8 @@ impl BudgetStoreConfig {
         if self.password_file.is_some() && self.password_env.is_some() {
             anyhow::bail!("budget_store: set at most one of password_file and password_env");
         }
-        if self.run.len() > 128 {
-            anyhow::bail!("budget_store.run must be 128 characters or fewer");
+        if self.run.len() > MAX_RUN_LEN {
+            anyhow::bail!("budget_store.run must be {MAX_RUN_LEN} characters or fewer");
         }
         Ok(())
     }
@@ -105,6 +109,7 @@ impl BudgetStoreConfig {
     }
 }
 
+/// An agent the standalone broker serves, recognised by its source IPs.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentConfig {
@@ -131,19 +136,20 @@ pub struct AgentConfig {
     pub record: RecordMode,
 }
 
+/// A channel the standalone broker delivers, signed with its key.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WireConfig {
-    /// "agent.channel"
+    /// The source, `agent.channel`.
     pub from: String,
-    /// destination agent name
+    /// The destination agent.
     pub to: String,
-    /// destination address "host:port"
+    /// The destination's address, `host:port`.
     pub to_addr: String,
     #[serde(default)]
     pub schema: Option<serde_json::Value>,
-    /// Where the key deliveries are signed with is read from. The
-    /// destination agent must be given the same key as `QONTAIN_WIRE_KEY`.
+    /// Where the key that signs deliveries is read from. The destination
+    /// agent must be given the same key as `QONTAIN_WIRE_KEY`.
     pub key: WireKeySource,
 }
 
@@ -200,11 +206,12 @@ impl BrokerConfig {
     /// Parse and validate a broker config from YAML text.
     pub fn parse(yaml: &str) -> anyhow::Result<Self> {
         let config: BrokerConfig = serde_yaml::from_str(yaml)
-            .map_err(|e| anyhow::anyhow!("Failed to parse broker config: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("cannot parse broker config: {e}"))?;
         config.validate()?;
         Ok(config)
     }
 
+    /// Check agents, wires, prices and the budget store against each other.
     pub fn validate(&self) -> anyhow::Result<()> {
         if let Some(ceiling) = self.max_total_cost_usd
             && !(ceiling.is_finite() && ceiling > 0.0)

@@ -12,7 +12,7 @@ fn agent_names_of_the_safe_alphabet_are_accepted(#[case] name: &str) {
 }
 
 #[rstest]
-#[case::empty("", "Agent name is required")]
+#[case::empty("", "agent name is required")]
 #[case::too_long(&"a".repeat(MAX_AGENT_NAME_LEN + 1), "63 characters or fewer, got 64")]
 #[case::leading_dash("-rm", "must start with a lowercase letter or digit")]
 #[case::leading_underscore("_x", "must start with a lowercase letter or digit")]
@@ -52,8 +52,8 @@ fn a_wire_source_splits_into_agent_and_channel() {
 #[rstest]
 #[case::no_dot("nodot", "must be 'agent.channel'")]
 #[case::empty_channel("a.", "channel name is empty")]
-#[case::empty_agent(".c", "Agent name is required")]
-#[case::bad_agent("A.c", "Invalid agent name")]
+#[case::empty_agent(".c", "agent name is required")]
+#[case::bad_agent("A.c", "invalid agent name")]
 #[case::bad_channel("a.C", "invalid channel name")]
 #[case::dotted_channel("a.b.c", "invalid channel name")]
 #[case::spaced_channel("a.b c", "invalid channel name")]

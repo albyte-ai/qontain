@@ -33,11 +33,11 @@ pub struct RunArgs {
     #[arg(short, long)]
     pub volume: Vec<String>,
 
-    /// Token budget limit
+    /// Most tokens the agent may use
     #[arg(long)]
     pub budget_tokens: Option<u64>,
 
-    /// Cost budget limit (USD)
+    /// Most the agent may spend, in USD
     #[arg(long)]
     pub budget_cost: Option<f64>,
 
@@ -45,7 +45,7 @@ pub struct RunArgs {
     #[arg(long, hide = true)]
     pub network: Option<String>,
 
-    /// Run in detached mode
+    /// Run in the background
     #[arg(short, long, default_value_t = false)]
     pub detach: bool,
 
@@ -53,9 +53,9 @@ pub struct RunArgs {
     #[arg(short, long)]
     pub file: Option<String>,
 
-    /// Grant an image the outbound hosts and tools its own spec asks for.
-    /// Without it, an image asking for any is refused; a Qontainfile
-    /// passed with --file is the operator's own and needs no flag
+    /// Grant the outbound hosts and tools an image's own spec asks for;
+    /// without it such an image is refused (a Qontainfile given with
+    /// --file is the operator's own and needs no grant)
     #[arg(long, default_value_t = false)]
     pub accept_image_policy: bool,
 }
@@ -74,7 +74,7 @@ pub async fn execute(args: RunArgs) -> anyhow::Result<()> {
         "  Image: {}",
         args.image.as_deref().or(args.file.as_deref()).unwrap_or("")
     );
-    println!("  Ports: {:?}", prepared.ports);
+    println!("  Ports: {}", prepared.ports.join(", "));
     if let Some(grants) = &prepared.image_grants {
         println!("  Image policy (accepted): {grants}");
     }
@@ -146,7 +146,7 @@ pub async fn execute(args: RunArgs) -> anyhow::Result<()> {
         .await?;
     }
 
-    let short_id = &container_id[..container_id.len().min(12)];
+    let short_id = super::text::short_id(&container_id);
     if args.detach {
         println!("Agent started in background: {short_id}");
     } else {
@@ -159,7 +159,9 @@ pub async fn execute(args: RunArgs) -> anyhow::Result<()> {
             }
         };
         // The broker lives in this process, so the agent stops with it.
-        let _ = runtime.stop_agent(&container_id, false, 3).await;
+        let _ = runtime
+            .stop_agent(&container_id, false, AGENT_STOP_TIMEOUT_SECS)
+            .await;
         attached?;
     }
 
@@ -376,12 +378,15 @@ async fn spawn_background_run(args: &RunArgs, name: &AgentName) -> anyhow::Resul
     .await?;
     println!(
         "Agent started in background: {} (supervisor pid {}, log {})",
-        &id[..id.len().min(12)],
+        super::text::short_id(&id),
         child.id(),
         log_path.display()
     );
     Ok(())
 }
+
+/// Seconds a foreground agent gets to stop when qontain exits.
+const AGENT_STOP_TIMEOUT_SECS: u64 = 3;
 
 /// Covers a first-time image pull.
 const BACKGROUND_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);

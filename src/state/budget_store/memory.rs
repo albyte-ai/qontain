@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+/// An in-process [`LeaseBackend`], for one host and for tests.
 #[derive(Default)]
 pub struct MemoryBackend {
     state: Mutex<State>,

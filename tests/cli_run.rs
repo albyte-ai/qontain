@@ -103,11 +103,11 @@ fn the_spec_ports_apply_unless_p_replaces_them() {
         &format!("{AGENT}ports:\n  - host: 18080\n    container: 8080\n"),
     );
     let stdout = ok(s.mock().args(["run", "--file", "agent.yaml", "-d"]));
-    assert!(stdout.contains(r#"Ports: ["18080:8080"]"#), "{stdout}");
+    assert!(stdout.contains("Ports: 18080:8080\n"), "{stdout}");
     let stdout = ok(s
         .mock()
         .args(["run", "--file", "agent.yaml", "-d", "-p", "19090:90"]));
-    assert!(stdout.contains(r#"Ports: ["19090:90"]"#), "{stdout}");
+    assert!(stdout.contains("Ports: 19090:90\n"), "{stdout}");
 }
 
 #[test]
@@ -121,14 +121,14 @@ fn bad_names_ports_budgets_env_and_network_are_refused() {
     };
     for name in ["../../tmp/x", "-rm", "Bad", "a/b"] {
         let stderr = run(&[&format!("--name={name}")]);
-        assert!(stderr.contains("Invalid agent name"), "{name}: {stderr}");
+        assert!(stderr.contains("invalid agent name"), "{name}: {stderr}");
     }
     for port in ["0:80", "80:0", "8080", "x:80"] {
         let stderr = run(&["-p", port]);
         assert!(stderr.contains("port"), "{port}: {stderr}");
     }
     let stderr = run(&["-p", "080:80", "-p", "80:81"]);
-    assert!(stderr.contains("Duplicate host port: 80"), "{stderr}");
+    assert!(stderr.contains("duplicate host port: 80"), "{stderr}");
     for cost in ["NaN", "inf", "0", "-1"] {
         let stderr = run(&[&format!("--budget-cost={cost}")]);
         assert!(stderr.contains("max_cost_usd"), "{cost}: {stderr}");

@@ -2,7 +2,7 @@
 source: tests/cli.rs
 expression: "ok(s.cmd().args(*sub).arg(\"--help\"))"
 ---
-Global kill switch: stop every agent and supervisor on this host
+Stop every agent and supervisor on this host (the global kill switch)
 
 Usage: qontain kill-all [OPTIONS]
 

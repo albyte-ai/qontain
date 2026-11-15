@@ -55,17 +55,17 @@ pub enum Command {
     Stop(stop::StopArgs),
     /// Show the flight recorder for a run (egress, tool calls, channel messages)
     Events(events::EventsArgs),
-    /// Live per-agent usage: tokens, cost, requests, tool calls, budget left
+    /// Show live per-agent usage: tokens, cost, requests, tool calls and budget left
     Top(top::TopArgs),
-    /// Run the egress broker standalone as a sidecar (ECS/k8s/EC2), config-driven
+    /// Run the egress broker standalone from a config file, as a sidecar (ECS, Kubernetes, EC2)
     Broker(broker::BrokerArgs),
-    /// Global kill switch: stop every agent and supervisor on this host
+    /// Stop every agent and supervisor on this host (the global kill switch)
     KillAll(kill_all::KillAllArgs),
-    /// Read-only web dashboard on a loopback address
+    /// Serve a read-only web dashboard on a loopback address
     Dashboard(dashboard::DashboardArgs),
     /// Check that this host and build can run agents, and say what to fix
     Doctor(doctor::DoctorArgs),
-    /// Initialize a new Qontainfile in the current directory
+    /// Create a Qontainfile.yaml in the current directory
     Init,
 }
 

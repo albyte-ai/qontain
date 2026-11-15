@@ -38,13 +38,3 @@ async fn readiness_wins_and_timeouts_fail() {
     child.kill().unwrap();
     child.wait().unwrap();
 }
-
-#[test]
-fn stable_hash_is_fixed() {
-    assert_eq!(stable_hash(b""), 0xcbf2_9ce4_8422_2325);
-    assert_eq!(stable_hash(b"a"), 0xaf63_dc4c_8601_ec8c);
-    assert_ne!(
-        stable_hash(b"/a/qontain-compose.yaml"),
-        stable_hash(b"/b/qontain-compose.yaml")
-    );
-}

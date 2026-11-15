@@ -69,7 +69,7 @@ pub fn render(checks: &[Check]) -> String {
     }
     let count = |s| checks.iter().filter(|c| c.status == s).count();
     out.push_str(&format!(
-        "\n{} ok, {} warnings, {} failures\n",
+        "\n{} ok, {} warning(s), {} failure(s)\n",
         count(Status::Ok),
         count(Status::Warn),
         count(Status::Fail)

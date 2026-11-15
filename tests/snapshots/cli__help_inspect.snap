@@ -11,7 +11,7 @@ Arguments:
 
 Options:
       --network  Show ports and broker traffic
-      --usage    Show token/cost usage and budget
+      --usage    Show token and cost usage and the budget
       --tools    Show recorded tool calls
       --json     Output as JSON
   -h, --help     Print help

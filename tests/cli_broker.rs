@@ -37,7 +37,7 @@ fn a_missing_config_is_named_in_the_error() {
     let s = Sandbox::new();
     let stderr = fails(s.cmd().args(["broker", "--config", "/nonexistent/x.yaml"]));
     assert!(
-        stderr.contains("Failed to read broker config /nonexistent/x.yaml"),
+        stderr.contains("cannot read broker config /nonexistent/x.yaml"),
         "{stderr}"
     );
 }

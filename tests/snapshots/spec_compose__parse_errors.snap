@@ -1,6 +1,5 @@
 ---
 source: tests/spec_compose.rs
-assertion_line: 709
 expression: report
 ---
 ## compose empty
@@ -13,16 +12,16 @@ unsupported compose version "2"; only "1" exists
 agents.a: unknown field `budjet`, expected one of `image`, `build`, `ports`, `env`, `volumes`, `depends_on`, `tools`, `networks`, `budget`, `replicas`, `entrypoint`, `healthcheck`, `outbound`, `accept_image_policy`, `isolation`, `credentials`, `unmetered`, `record` at line 5 column 5
 
 ## compose dependency cycle
-Circular dependency detected involving 'a'
+circular dependency involving 'a'
 
 ## compose unknown dependency
-Agent 'a' depends on 'ghost' which is not defined
+agent 'a' depends on 'ghost' which is not defined
 
 ## compose wire to nobody
-Wire 'a.out' references destination agent 'ghost' which is not defined
+wire 'a.out' references destination agent 'ghost' which is not defined
 
 ## compose bad wire source
-Wire 'from' must be 'agent.channel', got 'a'
+wire 'from' must be 'agent.channel', got 'a'
 
 ## compose unsupported schema keyword
-Wire 'a.out' schema: $: unsupported schema keyword 'oneOf'; supported: type, enum, const, properties, required, additionalProperties, items, minItems, maxItems, minLength, maxLength, minimum, maximum, exclusiveMinimum, exclusiveMaximum, pattern
+wire 'a.out' schema: $: unsupported schema keyword 'oneOf'; supported: type, enum, const, properties, required, additionalProperties, items, minItems, maxItems, minLength, maxLength, minimum, maximum, exclusiveMinimum, exclusiveMaximum, pattern

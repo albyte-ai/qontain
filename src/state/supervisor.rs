@@ -28,16 +28,11 @@ fn supervisors_dir() -> Result<PathBuf> {
 /// every spelling of the same path finds the same file.
 pub fn state_path(compose_file: &Path) -> Result<PathBuf> {
     let canonical = fs::canonicalize(compose_file).unwrap_or_else(|_| compose_file.to_path_buf());
-    let hash = fnv1a64(canonical.as_os_str().as_bytes());
+    let hash = super::paths::stable_hash(canonical.as_os_str().as_bytes());
     Ok(supervisors_dir()?.join(format!("{hash:016x}.json")))
 }
 
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
-        (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
-}
-
+/// Record a supervisor, atomically, under its compose file's state path.
 pub fn write(state: &SupervisorState) -> Result<()> {
     let path = state_path(Path::new(&state.compose_file))?;
     super::store::write_atomic(&path, &serde_json::to_vec_pretty(state)?)
@@ -51,10 +46,10 @@ pub fn read(compose_file: &Path) -> Result<Option<SupervisorState>> {
     let content = match fs::read(&path) {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("Failed to read {}", path.display())),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
     };
     let mut state: SupervisorState = serde_json::from_slice(&content)
-        .with_context(|| format!("Corrupt supervisor state {}", path.display()))?;
+        .with_context(|| format!("corrupt supervisor state {}", path.display()))?;
     state.state_file = Some(path);
     Ok(Some(state))
 }

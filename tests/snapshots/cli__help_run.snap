@@ -14,9 +14,9 @@ Options:
   -p, --port <PORT>                    Port mappings host:container, published on 127.0.0.1 (default: the spec's `ports`)
   -e, --env <ENV>                      Environment variables KEY=VALUE
   -v, --volume <VOLUME>                Host mounts host:container[:ro|rw] (host paths must exist)
-      --budget-tokens <BUDGET_TOKENS>  Token budget limit
-      --budget-cost <BUDGET_COST>      Cost budget limit (USD)
-  -d, --detach                         Run in detached mode
+      --budget-tokens <BUDGET_TOKENS>  Most tokens the agent may use
+      --budget-cost <BUDGET_COST>      Most the agent may spend, in USD
+  -d, --detach                         Run in the background
   -f, --file <FILE>                    Run from a Qontainfile instead of an image
-      --accept-image-policy            Grant an image the outbound hosts and tools its own spec asks for. Without it, an image asking for any is refused; a Qontainfile passed with --file is the operator's own and needs no flag
+      --accept-image-policy            Grant the outbound hosts and tools an image's own spec asks for; without it such an image is refused (a Qontainfile given with --file is the operator's own and needs no grant)
   -h, --help                           Print help

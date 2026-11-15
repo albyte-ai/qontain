@@ -1,3 +1,4 @@
+use super::clock::now_ms;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -25,11 +26,13 @@ pub struct Event {
 }
 
 impl Event {
+    /// The outcome recorded in `detail`, if any.
     pub fn outcome(&self) -> Option<Outcome> {
         serde_json::from_value(self.detail.get("outcome")?.clone()).ok()
     }
 }
 
+/// What an event records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventKind {
@@ -48,6 +51,7 @@ pub enum EventKind {
 }
 
 impl EventKind {
+    /// Every kind.
     pub const ALL: [EventKind; 7] = [
         EventKind::Egress,
         EventKind::EgressDenied,
@@ -58,6 +62,7 @@ impl EventKind {
         EventKind::ReplayDivergence,
     ];
 
+    /// The kind as written in the log.
     pub fn as_str(self) -> &'static str {
         match self {
             EventKind::Egress => "egress",
@@ -126,6 +131,7 @@ pub enum Outcome {
 }
 
 impl Outcome {
+    /// Every outcome.
     pub const ALL: [Outcome; 14] = [
         Outcome::Ok,
         Outcome::AllowedOverBudget,
@@ -143,6 +149,7 @@ impl Outcome {
         Outcome::ReplayDiverged,
     ];
 
+    /// Whether the request or message was refused.
     pub fn is_denial(self) -> bool {
         matches!(
             self,
@@ -162,6 +169,9 @@ impl Outcome {
 /// The agent of events the recorder writes about itself. Agent names cannot
 /// contain `<`.
 pub const RECORDER_AGENT: &str = "<recorder>";
+
+/// Longest run id.
+pub const MAX_RUN_ID_LEN: usize = 128;
 
 /// `prev_hash` of a log's first event.
 pub const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -199,6 +209,7 @@ pub struct Verification {
 }
 
 impl Verification {
+    /// Whether the chain has no breaks.
     pub fn intact(&self) -> bool {
         self.problems.is_empty()
     }
@@ -291,27 +302,25 @@ fn drop_bodies(detail: &mut serde_json::Value) {
 }
 
 impl EventLog {
+    /// `~/.qontain/events`, created.
     pub fn events_dir() -> Result<PathBuf> {
         super::paths::qontain_subdir("events")
     }
 
-    /// Validate a run id before it is ever used to build a filesystem path.
-    /// A run id maps directly to `events/<run_id>.jsonl`, so without this an
-    /// absolute or `..`-bearing id would let `create`/`read` write or read
-    /// arbitrary files (PathBuf::join replaces the base on an absolute rhs).
-    /// Allow only the shapes qontain itself generates: alphanumerics, '-',
-    /// '_', bounded length.
+    /// Check that `run_id` is a run id qontain could have generated
+    /// (ASCII letters, digits, `-` and `_`, at most [`MAX_RUN_ID_LEN`]), so
+    /// it names a file inside the events directory: `PathBuf::join` with an
+    /// absolute or `..` id would leave it.
     pub fn validate_run_id(run_id: &str) -> Result<()> {
-        if run_id.is_empty() || run_id.len() > 128 {
-            anyhow::bail!("Invalid run id '{}': must be 1-128 characters", run_id);
+        if run_id.is_empty() || run_id.len() > MAX_RUN_ID_LEN {
+            anyhow::bail!("invalid run id '{run_id}': must be 1-{MAX_RUN_ID_LEN} characters");
         }
         if !run_id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         {
             anyhow::bail!(
-                "Invalid run id '{}': only alphanumerics, '-', and '_' are allowed",
-                run_id
+                "invalid run id '{run_id}': only alphanumerics, '-', and '_' are allowed"
             );
         }
         Ok(())
@@ -399,6 +408,7 @@ impl EventLog {
         self
     }
 
+    /// The run this log records.
     pub fn run_id(&self) -> &str {
         &self.run_id
     }
@@ -483,9 +493,10 @@ impl EventLog {
         Self::read_at(&path)
     }
 
+    /// Every event in the log at `path`; cut-off and corrupt lines are skipped.
     pub fn read_at(path: &PathBuf) -> Result<Vec<Event>> {
         if !path.exists() {
-            anyhow::bail!("No event log at {}", path.display());
+            anyhow::bail!("no event log at {}", path.display());
         }
         let content = fs::read(path)
             .map_err(|e| anyhow::anyhow!("cannot read event log {}: {e}", path.display()))?;
@@ -508,7 +519,7 @@ impl EventLog {
     /// carries its hash), or a log rewritten as a whole.
     pub fn verify_at(path: &std::path::Path) -> Result<Verification> {
         let content = fs::read(path)
-            .map_err(|e| anyhow::anyhow!("Cannot read event log {}: {e}", path.display()))?;
+            .map_err(|e| anyhow::anyhow!("cannot read event log {}: {e}", path.display()))?;
         let mut result = Verification::default();
         let mut prev_hash = GENESIS_HASH.to_string();
         let mut prev_seq: Option<u64> = None;
@@ -566,13 +577,6 @@ impl EventLog {
         runs.sort_by_key(|r| std::cmp::Reverse(r.1));
         Ok(runs.into_iter().map(|(r, _)| r).collect())
     }
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
 }
 
 #[cfg(test)]

@@ -1,6 +1,5 @@
 ---
 source: tests/spec_agent.rs
-assertion_line: 575
 expression: report
 ---
 ## empty
@@ -16,7 +15,7 @@ missing field `entrypoint`
 unknown field `budjet`, expected one of `name`, `version`, `description`, `runtime`, `model`, `tools`, `ports`, `permissions`, `budget`, `record`, `env`, `volumes`, `entrypoint`, `workdir`, `healthcheck` at line 8 column 1
 
 ## bad name
-Invalid agent name "Bad_Name!": must start with a lowercase letter or digit
+invalid agent name "Bad_Name!": must start with a lowercase letter or digit
 
 ## bad version
 version is required
@@ -37,7 +36,7 @@ budget max_cost_usd must be positive and finite, got -1
 budget.on_exceed: unknown variant `explode`, expected one of `stop`, `warn`, `pause` at line 10 column 14
 
 ## bad port
-Host port cannot be 0
+host port cannot be 0
 
 ## bad memory
 resources.memory "lots" is invalid: use megabytes with an optional m or g suffix, e.g. 512m or 2g
