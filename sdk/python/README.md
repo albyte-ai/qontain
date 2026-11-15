@@ -67,8 +67,9 @@ signed: anything that can reach the port can call them.
 
 `Agent` routes on the path without its query string, answers request bodies
 over 8 MiB with 413 and a bad `Content-Length` with 400. Raise
-`AgentError(status, message)` from a handler to reply with that status; any
-other exception is logged (logger `qontain.agent`) and the caller gets a 500
+`AgentError(status, message)` from a handler to reply with that status (500 if
+it is not 100-999); any other exception, including a return value that is not
+JSON-serializable, is logged (logger `qontain.agent`) and the caller gets a 500
 with a generic message.
 
 The three SDKs side by side:

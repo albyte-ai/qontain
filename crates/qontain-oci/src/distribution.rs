@@ -4,14 +4,15 @@
 
 use crate::ImageReference;
 use crate::blobs::BlobStore;
-use crate::digest::validate_digest;
+use crate::digest::{is_digest, validate_digest};
 use crate::error::{OciError, integrity, invalid};
-use crate::reference::normalize_registry;
+use crate::reference::{is_loopback_host, normalize_registry};
 use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use reqwest::header::{
-    ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, LOCATION, WWW_AUTHENTICATE,
+    ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderValue, LOCATION,
+    WWW_AUTHENTICATE,
 };
 use reqwest::{Method, StatusCode, Url};
 use std::path::{Path, PathBuf};
@@ -33,6 +34,11 @@ const MAX_TOKEN_BYTES: u64 = 1 << 20;
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Longest wait for the next bytes of a response.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// Docker's credential file, relative to `$HOME`.
+const DOCKER_CONFIG: &str = ".docker/config.json";
+const BLOB_CONTENT_TYPE: &str = "application/octet-stream";
+const PULL: &str = "pull";
+const PULL_PUSH: &str = "pull,push";
 
 fn shared_http() -> reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
@@ -80,7 +86,7 @@ impl Credentials {
     pub fn lookup(registry: &str) -> CredentialLookup {
         let docker = std::env::var("HOME")
             .ok()
-            .and_then(|home| std::fs::read_to_string(format!("{home}/.docker/config.json")).ok());
+            .and_then(|home| std::fs::read_to_string(Path::new(&home).join(DOCKER_CONFIG)).ok());
         Self::lookup_from(
             registry,
             |name| std::env::var(name).ok().filter(|v| !v.is_empty()),
@@ -210,7 +216,7 @@ impl RegistryClient {
         note: Option<String>,
         push: bool,
     ) -> Self {
-        let actions = if push { "pull,push" } else { "pull" };
+        let actions = if push { PULL_PUSH } else { PULL };
         let origin = Url::parse(&reference.api_base()).expect("validated reference is a URL");
         Self {
             http: shared_http(),
@@ -265,7 +271,7 @@ impl RegistryClient {
             .map_err(|e| invalid(format!("bad upload location {location:?}: {e}")))?;
         url.query_pairs_mut().append_pair("digest", digest);
         let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, "application/octet-stream".parse()?);
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static(BLOB_CONTENT_TYPE));
         headers.insert(CONTENT_LENGTH, std::fs::metadata(path)?.len().into());
         let response = self
             .send(Method::PUT, url.as_str(), headers, Body::File(path))
@@ -281,7 +287,7 @@ impl RegistryClient {
 
     pub async fn put_manifest(&self, manifest: &[u8]) -> Result<()> {
         let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, OCI_MANIFEST.parse()?);
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static(OCI_MANIFEST));
         let response = self
             .send(
                 Method::PUT,
@@ -315,11 +321,7 @@ impl RegistryClient {
                 Body::Empty,
             )
             .await?;
-        let separator = if reference.starts_with("sha256:") {
-            '@'
-        } else {
-            ':'
-        };
+        let separator = if is_digest(reference) { '@' } else { ':' };
         let what = format!(
             "manifest {}/{}{separator}{reference}",
             self.reference.registry, self.reference.repository
@@ -328,7 +330,7 @@ impl RegistryClient {
             return Err(status_error(response.status(), &format!("fetching {what}")));
         }
         let raw = read_capped(response, MAX_MANIFEST_BYTES, &what).await?;
-        if reference.starts_with("sha256:") && sha256_digest(&raw) != reference {
+        if is_digest(reference) && sha256_digest(&raw) != reference {
             return Err(integrity(format!("{what} does not match its digest")));
         }
         Ok(raw)
@@ -441,6 +443,7 @@ impl RegistryClient {
         request.send().await.map_err(|e| transport(&e, url))
     }
 
+    /// The Authorization value that answers a 401's challenge.
     async fn answer(&self, challenge: &str) -> Result<String> {
         let (scheme, params) = challenge.split_once(' ').unwrap_or((challenge, ""));
         if scheme.eq_ignore_ascii_case("basic") {
@@ -457,18 +460,28 @@ impl RegistryClient {
                 "unsupported registry auth challenge: {challenge:?}"
             )));
         }
-        let params = parse_challenge(params);
-        let realm = params
-            .iter()
-            .find(|(k, _)| k == "realm")
-            .map(|(_, v)| v.as_str())
+        let token = self.bearer_token(&parse_challenge(params)).await?;
+        Ok(format!("Bearer {token}"))
+    }
+
+    /// A token for this client's scope from the challenge's realm.
+    async fn bearer_token(&self, params: &[(String, String)]) -> Result<String> {
+        let param = |name: &str| {
+            params
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+        };
+        let realm = param("realm")
             .ok_or_else(|| self.auth_error("bearer challenge without a realm".into()))?;
         let realm = Url::parse(realm)
             .map_err(|e| self.auth_error(format!("bad token realm {realm:?}: {e}")))?;
         check_realm(&realm, self.reference.is_loopback())?;
-        let mut query: Vec<(String, String)> =
-            params.into_iter().filter(|(k, _)| k == "service").collect();
-        query.push(("scope".into(), self.scope.clone()));
+        let mut query: Vec<(&str, &str)> = param("service")
+            .map(|service| ("service", service))
+            .into_iter()
+            .collect();
+        query.push(("scope", &self.scope));
         let mut request = self.http.get(realm.clone()).query(&query);
         if let Some(creds) = &self.credentials {
             request = request.header(AUTHORIZATION, basic(creds));
@@ -491,12 +504,12 @@ impl RegistryClient {
         let body = read_capped(response, MAX_TOKEN_BYTES, "registry token").await?;
         let token: serde_json::Value = serde_json::from_slice(&body)
             .map_err(|e| self.auth_error(format!("registry token response is not JSON: {e}")))?;
-        let token = token
+        token
             .get("token")
             .or_else(|| token.get("access_token"))
             .and_then(|t| t.as_str())
-            .ok_or_else(|| self.auth_error("registry token response has no token".into()))?;
-        Ok(format!("Bearer {token}"))
+            .map(str::to_string)
+            .ok_or_else(|| self.auth_error("registry token response has no token".into()))
     }
 
     fn auth_error(&self, message: String) -> anyhow::Error {
@@ -514,12 +527,13 @@ fn same_origin(url: &Url, origin: &Url) -> bool {
         && url.port_or_known_default() == origin.port_or_known_default()
 }
 
-/// Credentials go to the token realm, so it must be https unless the
-/// registry itself is on this machine.
+/// Credentials go to the token realm, so it must be https unless both the
+/// registry and the realm are on this machine.
 fn check_realm(realm: &Url, registry_is_loopback: bool) -> Result<()> {
+    let realm_is_loopback = realm.host_str().is_some_and(is_loopback_host);
     match realm.scheme() {
         "https" => Ok(()),
-        "http" if registry_is_loopback => Ok(()),
+        "http" if registry_is_loopback && realm_is_loopback => Ok(()),
         _ => Err(OciError::Auth(format!("refusing token realm {realm}: not https")).into()),
     }
 }
@@ -547,8 +561,12 @@ fn status_error(status: StatusCode, what: &str) -> anyhow::Error {
 
 async fn read_capped(mut response: reqwest::Response, cap: u64, what: &str) -> Result<Vec<u8>> {
     let too_big = || invalid(format!("{what} is larger than {cap} bytes"));
-    if response.content_length().is_some_and(|len| len > cap) {
-        return Err(too_big());
+    if let Some(declared) = response.content_length()
+        && declared > cap
+    {
+        return Err(invalid(format!(
+            "{what} is {declared} bytes, more than {cap}"
+        )));
     }
     let url = response.url().clone();
     let mut data = Vec::new();
@@ -591,111 +609,4 @@ fn parse_challenge(params: &str) -> Vec<(String, String)> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_bearer_challenge_parameters() {
-        let params = parse_challenge(
-            r#"realm="https://auth.example.com/token",service="registry.example.com",scope="repository:a/b:pull""#,
-        );
-        assert_eq!(
-            params,
-            vec![
-                ("realm".into(), "https://auth.example.com/token".into()),
-                ("service".into(), "registry.example.com".into()),
-                ("scope".into(), "repository:a/b:pull".into()),
-            ]
-        );
-    }
-
-    #[test]
-    fn reads_docker_config_auths() {
-        let config = r#"{"auths": {"https://index.docker.io/v1/": {"auth": "dXNlcjpwYXNz"},
-                          "ghcr.io": {"auth": "Z2g6dG9rZW4="}}}"#;
-        let hub = Credentials::from_docker_config(config, "registry-1.docker.io").unwrap();
-        assert_eq!(
-            (hub.username.as_str(), hub.password.as_str()),
-            ("user", "pass")
-        );
-        let ghcr = Credentials::from_docker_config(config, "ghcr.io").unwrap();
-        assert_eq!(
-            (ghcr.username.as_str(), ghcr.password.as_str()),
-            ("gh", "token")
-        );
-        assert!(Credentials::from_docker_config(config, "quay.io").is_none());
-        assert_eq!(basic(&hub), "Basic dXNlcjpwYXNz");
-    }
-
-    fn env<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
-        move |name| {
-            vars.iter()
-                .find(|(k, _)| *k == name)
-                .map(|(_, v)| v.to_string())
-        }
-    }
-
-    #[test]
-    fn env_credentials_only_go_to_their_host() {
-        let vars = [(USER_ENV, "u"), (PASSWORD_ENV, "p"), (HOST_ENV, "ghcr.io")];
-        let found = Credentials::lookup_from("ghcr.io", env(&vars), None);
-        assert_eq!(found.credentials.unwrap().username, "u");
-        let other = Credentials::lookup_from("registry.evil.example", env(&vars), None);
-        assert!(other.credentials.is_none() && other.note.is_none());
-
-        let hub = [
-            (USER_ENV, "u"),
-            (PASSWORD_ENV, "p"),
-            (HOST_ENV, "docker.io"),
-        ];
-        assert!(
-            Credentials::lookup_from("registry-1.docker.io", env(&hub), None)
-                .credentials
-                .is_some()
-        );
-
-        let unscoped = [(USER_ENV, "u"), (PASSWORD_ENV, "p")];
-        let lookup = Credentials::lookup_from("ghcr.io", env(&unscoped), None);
-        assert!(lookup.credentials.is_none());
-        assert!(lookup.note.unwrap().contains(HOST_ENV));
-    }
-
-    #[test]
-    fn credential_helpers_are_reported() {
-        let config = r#"{"auths": {}, "credsStore": "desktop",
-                         "credHelpers": {"123.dkr.ecr.us-east-1.amazonaws.com": "ecr-login"}}"#;
-        let ecr = Credentials::lookup_from(
-            "123.dkr.ecr.us-east-1.amazonaws.com",
-            env(&[]),
-            Some(config),
-        );
-        assert!(ecr.credentials.is_none());
-        assert!(ecr.note.unwrap().contains("docker-credential-ecr-login"));
-        let other = Credentials::lookup_from("ghcr.io", env(&[]), Some(config));
-        assert!(other.note.unwrap().contains("docker-credential-desktop"));
-    }
-
-    #[test]
-    fn token_realms_must_be_https_unless_the_registry_is_local() {
-        let http = Url::parse("http://auth.example.com/token").unwrap();
-        let https = Url::parse("https://auth.example.com/token").unwrap();
-        assert!(check_realm(&https, false).is_ok());
-        assert!(check_realm(&http, true).is_ok());
-        let err = check_realm(&http, false).unwrap_err();
-        assert!(matches!(OciError::find(&err), Some(OciError::Auth(_))));
-    }
-
-    #[test]
-    fn statuses_map_to_error_kinds() {
-        let kind = |code| {
-            OciError::find(&status_error(StatusCode::from_u16(code).unwrap(), "x"))
-                .unwrap()
-                .clone()
-        };
-        assert!(matches!(kind(404), OciError::NotFound(_)));
-        assert!(matches!(kind(401), OciError::Auth(_)));
-        assert!(matches!(kind(429), OciError::Transport(_)));
-        assert!(matches!(kind(503), OciError::Transport(_)));
-        assert!(matches!(kind(400), OciError::Invalid(_)));
-    }
-}
+mod tests;

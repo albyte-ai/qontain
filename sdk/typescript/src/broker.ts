@@ -3,9 +3,13 @@ import { BROKER_ENV, BrokerError, BrokerNotConfigured, BrokerTransportError, err
 export { BROKER_ENV };
 export const TOKEN_ENV = "QONTAIN_BROKER_TOKEN";
 export const TOKEN_HEADER = "x-qontain-token";
+export const DEFAULT_TIMEOUT_MS = 60_000;
 
+/** How a {@link Broker} authenticates and how long it waits for a reply. */
 export interface BrokerOptions {
+  /** Sent as `x-qontain-token`; empty means none. */
   token?: string;
+  /** Default {@link DEFAULT_TIMEOUT_MS}. */
   timeoutMs?: number;
 }
 
@@ -18,9 +22,10 @@ export class Broker {
   constructor(url: string, options: BrokerOptions = {}) {
     this.url = url.replace(/\/+$/, "");
     this.token = options.token || undefined;
-    this.timeoutMs = options.timeoutMs ?? 60_000;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   }
 
+  /** A client for the broker in `QONTAIN_BROKER`, with `QONTAIN_BROKER_TOKEN`. */
   static fromEnv(env: Record<string, string | undefined> = process.env, timeoutMs?: number): Broker {
     const url = env[BROKER_ENV];
     if (!url) throw new BrokerNotConfigured();

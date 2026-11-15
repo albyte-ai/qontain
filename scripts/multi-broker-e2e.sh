@@ -20,7 +20,7 @@ provider_port=${QONTAIN_E2E_PROVIDER_PORT:-19441}
 broker_ports=(19451 19452 19453)
 pids=()
 cleanup() {
-  for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+  for pid in ${pids[@]+"${pids[@]}"}; do kill "$pid" 2>/dev/null || true; done
   wait 2>/dev/null || true
   docker rm -f "$redis_name" > /dev/null 2>&1 || true
   rm -rf "$work"

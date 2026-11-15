@@ -5,8 +5,16 @@
 # Usage: ./deploy.sh            create + execute a change set
 #        ./deploy.sh --plan     create the change set and print it only
 set -euo pipefail
+
+case "${1:-}" in
+  "" | --plan) ;;
+  *) echo "usage: ./deploy.sh [--plan]" >&2; exit 2 ;;
+esac
 cd "$(dirname "$0")"
-set -a; . ./.env; set +a
+set -a
+# shellcheck source=/dev/null # .env is local and not in the repository
+. ./.env
+set +a
 stack=${TESTBED_STACK:-QontainKvmTestbed}
 
 rm -rf cdk.out
@@ -37,7 +45,7 @@ for asset in manifest["files"].values():
 EOF
 
 aws cloudformation deploy --stack-name "$stack" \
-  --template-file cdk.out/$stack.template.json \
+  --template-file "cdk.out/$stack.template.json" \
   --capabilities CAPABILITY_IAM --tags project=qontain-testbed \
   --no-execute-changeset >/dev/null
 

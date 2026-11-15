@@ -5,8 +5,12 @@
 # Usage: sudo scripts/broker-e2e.sh [path/to/qontain]
 set -euo pipefail
 
+die() { printf 'error: %s\n' "$*" >&2; exit 2; }
+
 qontain=$(realpath "${1:-target/release/qontain}")
-[ -c /dev/kvm ] || { echo "/dev/kvm not available" >&2; exit 2; }
+[ -x "$qontain" ] || die "qontain binary not found: $qontain"
+[ "$(id -u)" = 0 ] || die "run as root (sudo): the native sandbox needs it"
+[ -c /dev/kvm ] || die "/dev/kvm not available"
 
 subnet_prefix=$(echo "${QONTAIN_SUBNET:-10.200.0.0/16}" | cut -d. -f1-2)
 
@@ -15,7 +19,7 @@ chmod 755 "$work"
 tool_port=19201
 pids=()
 cleanup() {
-  for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+  for pid in ${pids[@]+"${pids[@]}"}; do kill "$pid" 2>/dev/null || true; done
   wait 2>/dev/null || true
   rm -rf "$work"
 }

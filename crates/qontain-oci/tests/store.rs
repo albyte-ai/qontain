@@ -95,6 +95,30 @@ async fn an_oversized_blob_is_refused_while_streaming() {
 }
 
 #[tokio::test]
+async fn a_blob_declaring_more_than_its_descriptor_is_refused_before_streaming() {
+    let server = Server::start().await;
+    {
+        let mut reg = server.reg();
+        let big = layer(&[("big", &vec![7u8; 4096])]);
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&reg.image_manifest(host_config(&[]), &[big])).unwrap();
+        raw["layers"][0]["size"] = 10.into();
+        reg.manifest("1.0", &serde_json::to_vec(&raw).unwrap());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let err = ImageStore::new(dir.path())
+        .unwrap()
+        .pull_image(&format!("{}/team/base:1.0", server.host))
+        .await
+        .unwrap_err();
+    assert!(matches!(kind(&err), OciError::Integrity(_)), "{err:#}");
+    assert!(
+        format!("{err:#}").ends_with("bytes, its descriptor says 10"),
+        "{err:#}"
+    );
+}
+
+#[tokio::test]
 async fn a_failed_extraction_leaves_no_rootfs_and_the_next_pull_retries() {
     let server = served(&[]).await;
     let dir = tempfile::tempdir().unwrap();
@@ -364,5 +388,135 @@ async fn oversized_manifests_are_refused() {
         .pull_image(&format!("{}/team/base:1", server.host))
         .await
         .unwrap_err();
-    assert!(format!("{err:#}").contains("larger than"), "{err:#}");
+    assert!(
+        format!("{err:#}").ends_with("bytes, more than 4194304"),
+        "{err:#}"
+    );
+}
+
+/// An index whose only entry for this host is `entry`.
+fn index_with(entry: serde_json::Value) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": OCI_INDEX,
+        "manifests": [entry],
+    }))
+    .unwrap()
+}
+
+fn host_entry(digest: &str, size: u64) -> serde_json::Value {
+    let host = host_config(&[]);
+    serde_json::json!({"mediaType": OCI_MANIFEST, "digest": digest, "size": size,
+                       "platform": {"os": host["os"], "architecture": host["architecture"]}})
+}
+
+async fn pull_error(server: &Server, tag: &str) -> anyhow::Error {
+    let dir = tempfile::tempdir().unwrap();
+    ImageStore::new(dir.path())
+        .unwrap()
+        .pull_image(&format!("{}/team/base:{tag}", server.host))
+        .await
+        .unwrap_err()
+}
+
+#[tokio::test]
+async fn an_index_without_an_image_for_this_host_is_invalid() {
+    let server = Server::start().await;
+    let other = serde_json::json!({"mediaType": OCI_MANIFEST, "digest": format!("sha256:{}", "f".repeat(64)),
+                                   "size": 1, "platform": {"os": "linux", "architecture": "wrongarch"}});
+    server.reg().manifest("1", &index_with(other));
+    let err = pull_error(&server, "1").await;
+    assert!(matches!(kind(&err), OciError::Invalid(_)), "{err:#}");
+    assert!(format!("{err:#}").contains("has no linux/"), "{err:#}");
+}
+
+#[tokio::test]
+async fn an_index_entry_declaring_an_oversized_manifest_is_not_fetched() {
+    let server = Server::start().await;
+    let digest = format!("sha256:{}", "e".repeat(64));
+    server
+        .reg()
+        .manifest("1", &index_with(host_entry(&digest, (4 << 20) + 1)));
+    let err = pull_error(&server, "1").await;
+    assert_eq!(
+        format!("{err:#}"),
+        format!("manifest {digest} is {} bytes", (4 << 20) + 1)
+    );
+    assert!(
+        !server
+            .reg()
+            .seen
+            .iter()
+            .any(|(_, path, _)| path.ends_with(&digest))
+    );
+}
+
+#[tokio::test]
+async fn an_index_inside_an_index_is_invalid() {
+    let server = Server::start().await;
+    let inner = index_with(host_entry(&format!("sha256:{}", "e".repeat(64)), 1));
+    let inner_digest = server.reg().manifest("inner", &inner);
+    server.reg().manifest(
+        "1",
+        &index_with(host_entry(&inner_digest, inner.len() as u64)),
+    );
+    let err = pull_error(&server, "1").await;
+    assert_eq!(
+        format!("{err:#}"),
+        format!("{inner_digest} is an index inside an index")
+    );
+}
+
+#[tokio::test]
+async fn an_image_config_that_is_not_json_is_invalid() {
+    let server = Server::start().await;
+    {
+        let mut reg = server.reg();
+        let raw = reg.image_manifest(host_config(&[]), &[layer(&[("x", b"x")])]);
+        let mut manifest: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let (digest, size) = reg.blob(b"not json");
+        manifest["config"]["digest"] = digest.into();
+        manifest["config"]["size"] = size.into();
+        reg.manifest("1", &serde_json::to_vec(&manifest).unwrap());
+    }
+    let err = pull_error(&server, "1").await;
+    assert!(matches!(kind(&err), OciError::Invalid(_)), "{err:#}");
+    assert!(
+        format!("{err:#}").starts_with("image config is not JSON"),
+        "{err:#}"
+    );
+}
+
+#[tokio::test]
+async fn a_layer_missing_from_the_registry_is_not_found() {
+    let server = served(&[]).await;
+    let layer_digest = {
+        let reg = server.reg();
+        let manifest: serde_json::Value = serde_json::from_slice(&reg.manifests["1.0"]).unwrap();
+        manifest["layers"][1]["digest"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    server.reg().blobs.remove(&layer_digest);
+    let err = pull_error(&server, "1.0").await;
+    assert!(matches!(kind(&err), OciError::NotFound(_)), "{err:#}");
+    assert!(
+        format!("{err:#}").starts_with(&format!("fetching blob {layer_digest} failed (HTTP 404")),
+        "{err:#}"
+    );
+}
+
+#[tokio::test]
+async fn a_blob_cut_off_mid_download_is_a_transport_error_and_leaves_nothing() {
+    let server = served(&[]).await;
+    server.reg().broken = true;
+    let dir = tempfile::tempdir().unwrap();
+    let err = ImageStore::new(dir.path())
+        .unwrap()
+        .pull_image(&format!("{}/team/base:1.0", server.host))
+        .await
+        .unwrap_err();
+    assert!(matches!(kind(&err), OciError::Transport(_)), "{err:#}");
+    assert!(files_in(&dir.path().join("blobs/sha256")).is_empty());
 }

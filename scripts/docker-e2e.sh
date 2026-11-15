@@ -5,13 +5,22 @@
 # Usage: sudo scripts/docker-e2e.sh [path/to/qontain]
 set -euo pipefail
 
+TOOL_PORT=19501
+PUBLISHED_PORT=18611
+RUN_TIMEOUT_SECS=90
+START_TIMEOUT_SECS=60
+# INPUT rules qontain installs for one agent's bridge, its reject last.
+BRIDGE_RULES=3
+
+die() { printf 'error: %s\n' "$*" >&2; exit 2; }
+
 qontain=$(realpath "${1:-target/release/qontain}")
-[ "$(id -u)" = 0 ] || { echo "run as root: the host firewall needs iptables" >&2; exit 2; }
-docker info > /dev/null 2>&1 || { echo "docker daemon not reachable" >&2; exit 2; }
+[ "$(id -u)" = 0 ] || die "run as root: the host firewall needs iptables"
+docker info > /dev/null 2>&1 || die "docker daemon not reachable"
 
 work=$(mktemp -d)
 chmod 755 "$work"
-tool_port=19501
+tool_port=$TOOL_PORT
 pids=()
 cleanup() {
   for pid in ${pids[@]+"${pids[@]}"}; do { kill "$pid" && wait "$pid"; } 2> /dev/null || true; done
@@ -72,20 +81,20 @@ budget:
 entrypoint: /probe/probe.sh
 EOF
 
-QONTAIN_TOOL_LOOKUP="http://127.0.0.1:$tool_port" timeout 90 "$qontain" run --file "$work/dock.yaml" \
-  --name dock -p 18611:8080 dock > "$work/out" 2>&1 &
+QONTAIN_TOOL_LOOKUP="http://127.0.0.1:$tool_port" timeout "$RUN_TIMEOUT_SECS" "$qontain" run --file "$work/dock.yaml" \
+  --name dock -p "$PUBLISHED_PORT:8080" dock > "$work/out" 2>&1 &
 run_pid=$!
 pids+=("$run_pid")
-for _ in $(seq 60); do grep -q serving "$work/out" && break; sleep 1; done
+for _ in $(seq "$START_TIMEOUT_SECS"); do grep -q serving "$work/out" && break; sleep 1; done
 
 failures=0
 pass() { echo "ok   $1"; }
 fail() { echo "FAIL $1"; failures=$((failures + 1)); }
 probe_port() { # host -> reply or "refused"
-  python3 - "$1" << 'PYEOF'
+  python3 - "$1" "$PUBLISHED_PORT" << 'PYEOF'
 import socket, sys
 try:
-    s = socket.create_connection((sys.argv[1], 18611), timeout=4)
+    s = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=4)
     s.sendall(b"ping\n")
     print(s.recv(16).decode().strip() or "empty")
 except OSError:
@@ -93,8 +102,11 @@ except OSError:
 PYEOF
 }
 bridge_rules=$(iptables -S INPUT | grep -c -- '-i br-' || true)
-[ "$bridge_rules" -ge 3 ] && pass "host firewall rules installed for the agent's bridge" \
-  || fail "expected host firewall rules, found $bridge_rules"
+if [ "$bridge_rules" -ge "$BRIDGE_RULES" ]; then
+  pass "host firewall rules installed for the agent's bridge"
+else
+  fail "expected host firewall rules, found $bridge_rules"
+fi
 # Drift: the agent's catch-all reject, deleted behind qontain's back, is put
 # back within a few seconds, below the agent's accepts.
 reject=$(iptables -S INPUT | grep -- '-i br-' | grep -- '-j REJECT' | head -1 || true)
@@ -107,16 +119,24 @@ if [ -n "$reject" ] && eval "iptables -D ${reject#-A }"; then
   done
   last=$(iptables -S INPUT | grep -- "-i $bridge " | tail -1 || true)
   count=$(iptables -S INPUT | grep -c -- "-i $bridge " || true)
-  [ "$restored" = yes ] && [ "$last" = "$reject" ] && [ "$count" -eq 3 ] \
-    && pass "a deleted host firewall rule is restored in place" \
-    || fail "deleted host firewall rule not restored in place (restored=$restored, $count rules)"
+  if [ "$restored" = yes ] && [ "$last" = "$reject" ] && [ "$count" -eq "$BRIDGE_RULES" ]; then
+    pass "a deleted host firewall rule is restored in place"
+  else
+    fail "deleted host firewall rule not restored in place (restored=$restored, $count rules)"
+  fi
 else
   fail "could not delete the agent's reject rule"
 fi
-[ "$(probe_port 127.0.0.1)" = pong ] && pass "published port answers on 127.0.0.1" \
-  || fail "published port not answering on 127.0.0.1"
-[ "$(probe_port "$host_ip")" = refused ] && pass "published port refused on $host_ip" \
-  || fail "published port reachable on $host_ip"
+if [ "$(probe_port 127.0.0.1)" = pong ]; then
+  pass "published port answers on 127.0.0.1"
+else
+  fail "published port not answering on 127.0.0.1"
+fi
+if [ "$(probe_port "$host_ip")" = refused ]; then
+  pass "published port refused on $host_ip"
+else
+  fail "published port reachable on $host_ip"
+fi
 
 wait "$run_pid" 2> /dev/null || true
 expect() { # key value what
@@ -138,7 +158,11 @@ else
 fi
 left=$(( $(iptables -S INPUT | grep -c -- '-i br-' || true) + $(docker ps -aq --filter name=dock | wc -l) \
   + $(docker network ls -q --filter name=qontain-dock | wc -l) ))
-[ "$left" -eq 0 ] && pass "no leftover rules, containers or networks" || fail "$left leftovers"
+if [ "$left" -eq 0 ]; then
+  pass "no leftover rules, containers or networks"
+else
+  fail "$left leftovers"
+fi
 
 if [ "$failures" -ne 0 ]; then
   echo "--- output"; cat "$work/out"

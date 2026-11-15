@@ -18,6 +18,16 @@ SIGNATURE_HEADER = "x-qontain-signature"
 WIRE_KEY_ENV = "QONTAIN_WIRE_KEY"
 MAX_SKEW_SECS = 300
 MAX_BODY_BYTES = 8 << 20
+DEFAULT_PORT = 8080
+# All interfaces: the broker reaches the agent from outside its sandbox.
+DEFAULT_HOST = "0.0.0.0"
+
+_SIGNED_HEADERS = (SOURCE_HEADER, CHANNEL_HEADER, TIMESTAMP_HEADER, DELIVERY_HEADER, SIGNATURE_HEADER)
+_SIGNATURE_DOMAIN = "qontain-wire-v1"
+_SIGNATURE_VERSION = "v1="
+_SEEN_RETENTION_SECS = 2 * MAX_SKEW_SECS
+_VALID_STATUSES = range(100, 1000)
+_INTERNAL_ERROR = 500
 
 Handler = Callable[[Any], Any]
 ChannelHandler = Callable[[Any, Optional[str]], Any]
@@ -26,7 +36,9 @@ log = logging.getLogger("qontain.agent")
 
 
 class AgentError(Exception):
-    """Raise from a handler to reply `status` with `message` to the caller."""
+    """Raise from a handler to reply `status` with `message` to the caller.
+
+    A status outside 100-999 is replied as 500."""
 
     def __init__(self, status: int, message: str):
         super().__init__(f"{message} (HTTP {status})")
@@ -39,9 +51,9 @@ def sign_delivery(
 ) -> str:
     """The signature the broker sends with a wire delivery."""
     canonical = "\n".join(
-        ["qontain-wire-v1", method, path, sender, channel, timestamp, delivery, hashlib.sha256(body).hexdigest()]
+        [_SIGNATURE_DOMAIN, method, path, sender, channel, timestamp, delivery, hashlib.sha256(body).hexdigest()]
     )
-    return "v1=" + hmac.new(key.encode(), canonical.encode(), hashlib.sha256).hexdigest()
+    return _SIGNATURE_VERSION + hmac.new(key.encode(), canonical.encode(), hashlib.sha256).hexdigest()
 
 
 def _single(headers: Any, name: str) -> Optional[str]:
@@ -68,12 +80,10 @@ class WireVerifier:
         """None if the delivery is authentic, else why it is refused."""
         if self._key is None:
             return f"{WIRE_KEY_ENV} is not set: wire deliveries cannot be verified"
-        sender, channel, timestamp, delivery, signature = (
-            _single(headers, h) for h in (SOURCE_HEADER, CHANNEL_HEADER, TIMESTAMP_HEADER, DELIVERY_HEADER, SIGNATURE_HEADER)
-        )
+        sender, channel, timestamp, delivery, signature = (_single(headers, h) for h in _SIGNED_HEADERS)
         if not (sender and channel and timestamp and delivery and signature):
             return "unsigned wire delivery"
-        if not timestamp.isdigit():
+        if not (timestamp.isascii() and timestamp.isdigit()):
             return "invalid wire delivery timestamp"
         now = time.time() if now is None else now
         if abs(now - int(timestamp)) > MAX_SKEW_SECS:
@@ -81,8 +91,11 @@ class WireVerifier:
         expected = sign_delivery(self._key, method, path, sender, channel, timestamp, delivery, body)
         if not hmac.compare_digest(expected.encode(), signature.encode()):
             return "invalid wire delivery signature"
+        return self._remember(delivery, now)
+
+    def _remember(self, delivery: str, now: float) -> Optional[str]:
         with self._lock:
-            self._seen = {d: t for d, t in self._seen.items() if now - t <= 2 * MAX_SKEW_SECS}
+            self._seen = {d: t for d, t in self._seen.items() if now - t <= _SEEN_RETENTION_SECS}
             if delivery in self._seen:
                 return "replayed wire delivery"
             self._seen[delivery] = now
@@ -97,7 +110,7 @@ class Agent:
     `QONTAIN_WIRE_KEY` qontain sets) before the handler runs; without a key
     every delivery is refused."""
 
-    def __init__(self, name: str, port: int = 8080, wire_key: Optional[str] = None):
+    def __init__(self, name: str, port: int = DEFAULT_PORT, wire_key: Optional[str] = None):
         self.name = name
         self.port = port
         self._routes: Dict[str, Tuple[bool, Callable[[Any, Optional[str]], Any]]] = {}
@@ -131,89 +144,107 @@ class Agent:
             raise ValueError(f"duplicate handler path {path!r}")
         self._routes[path] = (signed, fn)
 
-    def server(self, host: str = "0.0.0.0", port: Optional[int] = None) -> ThreadingHTTPServer:
+    def server(self, host: str = DEFAULT_HOST, port: Optional[int] = None) -> ThreadingHTTPServer:
         """A bound, not yet serving, HTTP server (port 0 picks a free port)."""
-        routes = dict(self._routes)
-        verifier = self._verifier
+        handler = type("RequestHandler", (_RequestHandler,), {"routes": dict(self._routes), "verifier": self._verifier})
+        return ThreadingHTTPServer((host, self.port if port is None else port), handler)
 
-        class RequestHandler(BaseHTTPRequestHandler):
-            def do_GET(self) -> None:
-                if _path(self.path) == HEALTH_PATH:
-                    self._reply(200, b"ok", "text/plain")
-                else:
-                    self._reply(404, b"", "text/plain")
-
-            def do_POST(self) -> None:
-                route = routes.get(_path(self.path))
-                if route is None:
-                    self._fail(404, "no such route")
-                    return
-                signed, handler = route
-                if "chunked" in (self.headers.get("transfer-encoding") or "").lower():
-                    self._fail(411, "content-length required")
-                    return
-                try:
-                    length = int(self.headers.get("content-length") or 0)
-                except ValueError:
-                    length = -1
-                if length < 0:
-                    self._fail(400, "invalid content-length")
-                    return
-                if length > MAX_BODY_BYTES:
-                    self._fail(413, f"request body over {MAX_BODY_BYTES} bytes")
-                    return
-                raw = self.rfile.read(length)
-                source = None
-                if signed:
-                    refused = verifier.check("POST", _path(self.path), self.headers, raw)
-                    if refused is not None:
-                        log.warning("refused a wire delivery to %s: %s", _path(self.path), refused)
-                        self._error(401, refused)
-                        return
-                    source = self.headers.get(SOURCE_HEADER)
-                body = _decode(raw)
-                try:
-                    result = handler(body, source)
-                except AgentError as e:
-                    self._error(e.status, e.message)
-                    return
-                except Exception:
-                    log.exception("handler for %s failed", _path(self.path))
-                    self._error(500, "internal error")
-                    return
-                if result is None:
-                    self._reply(204, b"", "text/plain")
-                elif isinstance(result, bytes):
-                    self._reply(200, result, "application/octet-stream")
-                elif isinstance(result, str):
-                    self._reply(200, result.encode(), "text/plain; charset=utf-8")
-                else:
-                    self._reply(200, json.dumps(result).encode(), "application/json")
-
-            def _fail(self, status: int, message: str) -> None:
-                self.close_connection = True
-                self._error(status, message)
-
-            def _error(self, status: int, message: str) -> None:
-                error = {"error": {"type": "agent_error", "message": message}}
-                self._reply(status, json.dumps(error).encode(), "application/json")
-
-            def _reply(self, status: int, body: bytes, content_type: str) -> None:
-                self.send_response(status)
-                self.send_header("content-type", content_type)
-                self.send_header("content-length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, *args: Any) -> None:
-                pass
-
-        return ThreadingHTTPServer((host, self.port if port is None else port), RequestHandler)
-
-    def serve(self, host: str = "0.0.0.0") -> None:
+    def serve(self, host: str = DEFAULT_HOST) -> None:
         """Serve forever on `self.port`."""
         with self.server(host) as httpd:
             httpd.serve_forever()
+
+
+class _RequestHandler(BaseHTTPRequestHandler):
+    routes: Dict[str, Tuple[bool, Callable[[Any, Optional[str]], Any]]]
+    verifier: WireVerifier
+
+    def do_GET(self) -> None:
+        if _path(self.path) == HEALTH_PATH:
+            self._reply(200, b"ok", "text/plain")
+        else:
+            self._reply(404, b"", "text/plain")
+
+    def do_POST(self) -> None:
+        path = _path(self.path)
+        route = self.routes.get(path)
+        if route is None:
+            self._fail(404, "no such route")
+            return
+        signed, handler = route
+        raw = self._read_body()
+        if raw is None:
+            return
+        source = None
+        if signed:
+            refused = self.verifier.check("POST", path, self.headers, raw)
+            if refused is not None:
+                log.warning("refused a wire delivery to %s: %s", path, refused)
+                self._error(401, refused)
+                return
+            source = self.headers.get(SOURCE_HEADER)
+        self._run(path, handler, _decode(raw), source)
+
+    def _read_body(self) -> Optional[bytes]:
+        """The request body, or None once an error reply has been sent."""
+        if "chunked" in (self.headers.get("transfer-encoding") or "").lower():
+            self._fail(411, "content-length required")
+            return None
+        try:
+            length = int(self.headers.get("content-length") or 0)
+        except ValueError:
+            length = -1
+        if length < 0:
+            self._fail(400, "invalid content-length")
+            return None
+        if length > MAX_BODY_BYTES:
+            self._fail(413, f"request body over {MAX_BODY_BYTES} bytes")
+            return None
+        return self.rfile.read(length)
+
+    def _run(self, path: str, handler: Callable[[Any, Optional[str]], Any], body: Any, source: Optional[str]) -> None:
+        try:
+            status, payload, content_type = _encode(handler(body, source))
+        except AgentError as e:
+            self._error(e.status, e.message)
+            return
+        except Exception:
+            log.exception("handler for %s failed", path)
+            self._error(_INTERNAL_ERROR, "internal error")
+            return
+        self._reply(status, payload, content_type)
+
+    def _fail(self, status: int, message: str) -> None:
+        self.close_connection = True
+        self._error(status, message)
+
+    def _error(self, status: int, message: str) -> None:
+        error = {"error": {"type": "agent_error", "message": message}}
+        self._reply(_reply_status(status), json.dumps(error).encode(), "application/json")
+
+    def _reply(self, status: int, body: bytes, content_type: str) -> None:
+        self.send_response(status)
+        self.send_header("content-type", content_type)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args: Any) -> None:
+        pass
+
+
+def _encode(result: Any) -> Tuple[int, bytes, str]:
+    if result is None:
+        return 204, b"", "text/plain"
+    if isinstance(result, bytes):
+        return 200, result, "application/octet-stream"
+    if isinstance(result, str):
+        return 200, result.encode(), "text/plain; charset=utf-8"
+    return 200, json.dumps(result).encode(), "application/json"
+
+
+def _reply_status(status: Any) -> int:
+    return status if isinstance(status, int) and status in _VALID_STATUSES else _INTERNAL_ERROR
 
 
 def _path(target: str) -> str:

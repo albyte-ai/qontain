@@ -6,8 +6,8 @@
 //! - `index/`: what each image reference last resolved to
 
 use crate::ImageReference;
-use crate::blobs::BlobStore;
-use crate::digest::{sha256_hex, validate_digest};
+use crate::blobs::{BLOBS_DIR, BlobStore};
+use crate::digest::{hex_of, sha256_hex, validate_digest};
 use crate::distribution::{MAX_MANIFEST_BYTES, RegistryClient};
 use crate::error::{OciError, invalid};
 use crate::install::install_dir;
@@ -15,7 +15,7 @@ use crate::manifest::{
     self, DOCKER_MANIFEST, DOCKER_MANIFEST_LIST, Descriptor, Fetched, ImageManifest,
     MAX_CONFIG_BYTES, OCI_INDEX, OCI_MANIFEST, Platform,
 };
-use crate::refs::{RefIndex, write_atomic};
+use crate::refs::{INDEX_DIR, RefIndex, write_atomic};
 use crate::rootfs::{Compression, ExtractOptions, Extractor};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,13 @@ use std::fs;
 use std::io::BufReader;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+
+const ROOTFS_DIR: &str = "rootfs";
+/// Per-config data, by config digest.
+const CONFIGS_DIR: &str = "images";
+/// Pulled images can carry secrets baked into their layers, so only the
+/// store's owner may read it.
+const STORE_MODE: u32 = 0o700;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PullOutcome {
@@ -66,22 +73,22 @@ impl ImageStore {
         if let Some(parent) = base_dir.parent() {
             fs::create_dir_all(parent)?;
         }
-        match fs::DirBuilder::new().mode(0o700).create(base_dir) {
+        match fs::DirBuilder::new().mode(STORE_MODE).create(base_dir) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                // Stores made by older versions were 0755; a store owned by
-                // another user (root, via sudo) cannot be changed and is
-                // still usable if readable.
-                let _ = fs::set_permissions(base_dir, fs::Permissions::from_mode(0o700));
+                // An existing store may be 0755. One owned by another user
+                // (root, via sudo) cannot be changed, and is still usable
+                // if readable.
+                let _ = fs::set_permissions(base_dir, fs::Permissions::from_mode(STORE_MODE));
             }
             Err(e) => return Err(e.into()),
         }
-        fs::create_dir_all(base_dir.join("rootfs"))?;
-        fs::create_dir_all(base_dir.join("images"))?;
+        fs::create_dir_all(base_dir.join(ROOTFS_DIR))?;
+        fs::create_dir_all(base_dir.join(CONFIGS_DIR))?;
         Ok(Self {
             base_dir: base_dir.to_path_buf(),
-            blobs: BlobStore::new(&base_dir.join("blobs"))?,
-            refs: RefIndex::new(&base_dir.join("index"))?,
+            blobs: BlobStore::new(&base_dir.join(BLOBS_DIR))?,
+            refs: RefIndex::new(&base_dir.join(INDEX_DIR))?,
             extract: ExtractOptions::image(),
         })
     }
@@ -126,7 +133,7 @@ impl ImageStore {
         if entry.rootfs.is_empty() || !entry.rootfs.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
-        let rootfs = self.base_dir.join("rootfs").join(&entry.rootfs);
+        let rootfs = self.base_dir.join(ROOTFS_DIR).join(&entry.rootfs);
         if !rootfs.is_dir() {
             return None;
         }
@@ -151,7 +158,7 @@ impl ImageStore {
         let env = manifest::config_env(&config);
 
         let rootfs_id = rootfs_id(&manifest.layers);
-        let rootfs = self.base_dir.join("rootfs").join(&rootfs_id);
+        let rootfs = self.base_dir.join(ROOTFS_DIR).join(&rootfs_id);
         if !rootfs.is_dir() {
             let mut layers = Vec::new();
             for (i, layer) in manifest.layers.iter().enumerate() {
@@ -213,11 +220,10 @@ impl ImageStore {
     }
 
     fn config_path(&self, digest: &str) -> Result<PathBuf> {
-        validate_digest(digest)?;
         Ok(self
             .base_dir
-            .join("images")
-            .join(format!("{}.json", &digest["sha256:".len()..])))
+            .join(CONFIGS_DIR)
+            .join(format!("{}.json", hex_of(digest)?)))
     }
 
     fn config_entry(&self, digest: &str) -> Result<ConfigEntry> {
@@ -267,33 +273,4 @@ fn rootfs_id(layers: &[Descriptor]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn store_root_is_private() {
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().join("images");
-        ImageStore::new(&base).unwrap();
-        let mode = fs::metadata(&base).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o700);
-    }
-
-    #[test]
-    fn cached_entries_with_hostile_ids_are_ignored() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = ImageStore::new(dir.path()).unwrap();
-        let reference = ImageReference::parse("evil").unwrap();
-        store
-            .refs
-            .set(
-                &reference,
-                RefEntry {
-                    config: format!("sha256:{}", "a".repeat(64)),
-                    rootfs: "../../etc".into(),
-                },
-            )
-            .unwrap();
-        assert!(store.cached("evil").unwrap().is_none());
-    }
-}
+mod tests;

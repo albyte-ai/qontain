@@ -3,12 +3,12 @@
 //! the spec is pulled separately at run time.
 
 use crate::ImageReference;
-use crate::blobs::BlobStore;
-use crate::digest::validate_digest;
+use crate::blobs::{BLOBS_DIR, BlobStore};
+use crate::digest::{hex_of, validate_digest};
 use crate::distribution::{Credentials, MAX_MANIFEST_BYTES, OCI_MANIFEST, RegistryClient};
 use crate::error::invalid;
 use crate::install::install_dir;
-use crate::refs::RefIndex;
+use crate::refs::{INDEX_DIR, RefIndex};
 use crate::rootfs::{Compression, ExtractOptions, Extractor, symlink_escapes};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,8 @@ pub const ARTIFACT_TYPE: &str = "application/vnd.qontain.agent.v1";
 pub const CONFIG_MEDIA_TYPE: &str = "application/vnd.qontain.agent.config.v1+json";
 pub const LAYER_MEDIA_TYPE: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
 pub const MAX_CONFIG_BYTES: u64 = 4 << 20;
+/// Extracted build contexts, by layer digest.
+const APPS_DIR: &str = "apps";
 
 /// Patterns in the build context's root, one per line, of files not to
 /// ship. See [`pack_context`].
@@ -94,11 +96,11 @@ pub struct AgentImageStore {
 
 impl AgentImageStore {
     pub fn new(root: &Path) -> Result<Self> {
-        std::fs::create_dir_all(root.join("apps"))?;
+        std::fs::create_dir_all(root.join(APPS_DIR))?;
         Ok(Self {
             root: root.to_path_buf(),
-            blobs: BlobStore::new(&root.join("blobs"))?,
-            refs: RefIndex::new(&root.join("index"))?,
+            blobs: BlobStore::new(&root.join(BLOBS_DIR))?,
+            refs: RefIndex::new(&root.join(INDEX_DIR))?,
         })
     }
 
@@ -145,8 +147,7 @@ impl AgentImageStore {
     /// The image's build context, extracted once per layer digest.
     pub fn app_dir(&self, image: &LocalImage) -> Result<PathBuf> {
         let digest = &image.manifest.layers[0].digest;
-        validate_digest(digest)?;
-        let dir = self.root.join("apps").join(&digest["sha256:".len()..]);
+        let dir = self.root.join(APPS_DIR).join(hex_of(digest)?);
         if dir.is_dir() {
             return Ok(dir);
         }
@@ -387,45 +388,4 @@ fn glob(pattern: &[u8], text: &[u8]) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn globs() {
-        assert!(glob(b"*.pyc", b"a.pyc"));
-        assert!(!glob(b"*.pyc", b"d/a.pyc"));
-        assert!(glob(b"**/*.pyc", b"d/e/a.pyc"));
-        assert!(glob(b"**/*.pyc", b"a.pyc"));
-        assert!(glob(b"data/**", b"data/x/y"));
-        assert!(glob(b"te?t", b"test"));
-        assert!(!glob(b"te?t", b"te/t"));
-    }
-
-    #[test]
-    fn ignore_rules() {
-        let ignore = Ignore::parse(DEFAULT_IGNORES.iter().copied().chain([
-            "# comment",
-            "*.log",
-            "build/",
-            "/docs/*.md",
-            "!keep.log",
-        ]));
-        let check = |path: &str, dir: bool| ignore.ignored(Path::new(path), dir);
-        assert!(check(".git", true));
-        assert!(check(".env", false));
-        assert!(!check("lib/.env", false), "defaults are anchored");
-        assert!(!check("lib/target", true), "defaults are anchored");
-        assert!(check("x/y.log", false));
-        assert!(!check("keep.log", false));
-        assert!(check("build", true));
-        assert!(
-            !check("build", false),
-            "trailing slash matches directories only"
-        );
-        assert!(check("docs/a.md", false));
-        assert!(!check("x/docs/a.md", false));
-
-        let reinclude = Ignore::parse(DEFAULT_IGNORES.iter().copied().chain(["!/.env"]));
-        assert!(!reinclude.ignored(Path::new(".env"), false));
-    }
-}
+mod tests;

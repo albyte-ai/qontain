@@ -23,10 +23,12 @@ pub enum OciError {
 }
 
 impl OciError {
+    /// The kind attached anywhere in `error`'s chain of causes.
     pub fn find(error: &anyhow::Error) -> Option<&OciError> {
         error.chain().find_map(|e| e.downcast_ref::<OciError>())
     }
 
+    /// Whether `error` is a [`OciError::Transport`], worth a retry.
     pub fn is_transport(error: &anyhow::Error) -> bool {
         matches!(Self::find(error), Some(OciError::Transport(_)))
     }
@@ -39,3 +41,6 @@ pub(crate) fn invalid(message: impl Into<String>) -> anyhow::Error {
 pub(crate) fn integrity(message: impl Into<String>) -> anyhow::Error {
     OciError::Integrity(message.into()).into()
 }
+
+#[cfg(test)]
+mod tests;

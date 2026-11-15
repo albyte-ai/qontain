@@ -6,12 +6,22 @@
 # Usage: sudo scripts/soak-native.sh [path/to/qontain] [cycles] [agents-per-cycle]
 set -euo pipefail
 
+DEFAULT_CYCLES=100
+DEFAULT_PARALLEL=4
+CENSUS_EVERY=10
+MAX_FAILURES=5
+
+die() { printf 'error: %s\n' "$*" >&2; exit 2; }
+
 qontain=$(realpath "${1:-target/release/qontain}")
-cycles=${2:-100}
-parallel=${3:-4}
-[ -x "$qontain" ] || { echo "qontain binary not found: $qontain" >&2; exit 2; }
-[ "$(id -u)" = 0 ] || { echo "run as root (sudo)" >&2; exit 2; }
-command -v iptables > /dev/null || { echo "needs iptables" >&2; exit 2; }
+cycles=${2:-$DEFAULT_CYCLES}
+parallel=${3:-$DEFAULT_PARALLEL}
+[ -x "$qontain" ] || die "qontain binary not found: $qontain"
+[ "$(id -u)" = 0 ] || die "run as root (sudo)"
+command -v iptables > /dev/null || die "needs iptables"
+case "$cycles$parallel" in
+  *[!0-9]* | "") die "cycles and agents-per-cycle must be numbers" ;;
+esac
 
 work=$(mktemp -d)
 chmod 755 "$work"
@@ -93,7 +103,7 @@ for cycle in $(seq "$cycles"); do
   for i in $(seq "$parallel"); do "$qontain" stop "churn-$i" > /dev/null 2>&1 & done
   wait
   for _ in $(seq 20); do pgrep -f 'run --name churn-' > /dev/null || break; sleep 1; done
-  if [ $((cycle % 10)) = 0 ] || [ "$cycle" = "$cycles" ]; then
+  if [ $((cycle % CENSUS_EVERY)) = 0 ] || [ "$cycle" = "$cycles" ]; then
     census > "$work/now"
     if ! diff -q "$work/before" "$work/now" > /dev/null; then
       echo "FAIL after cycle $cycle, leftovers changed:"
@@ -103,7 +113,7 @@ for cycle in $(seq "$cycles"); do
       echo "ok   cycle $cycle/$cycles: no leftovers ($(( $(date +%s) - started ))s)"
     fi
   fi
-  [ "$failures" -gt 5 ] && break
+  [ "$failures" -gt "$MAX_FAILURES" ] && break
 done
 
 if [ "$failures" -ne 0 ]; then

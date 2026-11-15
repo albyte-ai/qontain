@@ -1,17 +1,25 @@
+//! A libkrun microVM: configured from a [`MicroVMConfig`], then entered.
+
 use crate::ffi;
 use anyhow::{Result, anyhow, bail};
 use std::ffi::{CString, c_char};
 use std::ptr;
 
+/// libkrun's log level for "off".
+const LOG_LEVEL_OFF: u32 = 0;
+/// `krun_add_vsock` features: none, so no TSI socket redirection.
+const NO_TSI_FEATURES: u32 = 0;
+
+/// `value` as a C string, refusing an interior NUL: agent supplied strings
+/// must fail loudly, not panic or be cut short.
+fn cstring(value: &str, what: &str) -> Result<CString> {
+    CString::new(value).map_err(|_| anyhow!("{what} contains a NUL byte: {value:?}"))
+}
+
 /// Convert argv, envp or path-list entries, refusing interior NULs: agent
 /// supplied strings must fail loudly, not panic or vanish.
 fn cstrings(items: &[String], what: &str) -> Result<Vec<CString>> {
-    items
-        .iter()
-        .map(|item| {
-            CString::new(item.as_str()).map_err(|_| anyhow!("{what} contains a NUL byte: {item:?}"))
-        })
-        .collect()
+    items.iter().map(|item| cstring(item, what)).collect()
 }
 
 /// A NULL-terminated array of pointers into `items`, which must outlive it.
@@ -92,17 +100,18 @@ impl MicroVM {
     pub fn configure(config: &MicroVMConfig) -> Result<Self> {
         // Validate agent-supplied strings before creating any context.
         let exec = GuestExec {
-            path: CString::new(config.exec_path.as_str())
-                .map_err(|_| anyhow!("exec path contains a NUL byte: {:?}", config.exec_path))?,
+            path: cstring(&config.exec_path, "exec path")?,
             args: cstrings(&config.args, "argument")?,
             env: cstrings(&config.env, "environment entry")?,
             port_count: config.port_map.len(),
         };
+        // SAFETY: takes no pointers; only sets libkrun's global log level.
         unsafe {
-            ffi::krun_set_log_level(0);
+            ffi::krun_set_log_level(LOG_LEVEL_OFF);
         }
         request_guest_amx_permission();
 
+        // SAFETY: takes no arguments; a negative result is checked below.
         let ctx_id = unsafe { ffi::krun_create_ctx() };
         if ctx_id < 0 {
             bail!("Failed to create krun context (error code: {})", ctx_id);
@@ -128,6 +137,7 @@ impl MicroVM {
     }
 
     fn set_vm_config(&self, vcpus: u8, memory_mb: u32) -> Result<()> {
+        // SAFETY: `ctx_id` is a context this MicroVM created and has not freed.
         let ret = unsafe { ffi::krun_set_vm_config(self.ctx_id, vcpus, memory_mb) };
         if ret < 0 {
             bail!("Failed to set VM config (error code: {})", ret);
@@ -137,7 +147,10 @@ impl MicroVM {
     }
 
     fn set_root(&self, root_path: &str) -> Result<()> {
-        let path = CString::new(root_path)?;
+        let path = cstring(root_path, "root path")?;
+        // SAFETY: `ctx_id` is a live context this MicroVM owns, and every pointer
+        // is a NUL-terminated string (or NULL-terminated array of them) that
+        // outlives the call; libkrun copies what it keeps.
         let ret = unsafe { ffi::krun_set_root(self.ctx_id, path.as_ptr()) };
         if ret < 0 {
             bail!(
@@ -150,7 +163,10 @@ impl MicroVM {
     }
 
     fn set_workdir(&self, workdir: &str) -> Result<()> {
-        let path = CString::new(workdir)?;
+        let path = cstring(workdir, "workdir")?;
+        // SAFETY: `ctx_id` is a live context this MicroVM owns, and every pointer
+        // is a NUL-terminated string (or NULL-terminated array of them) that
+        // outlives the call; libkrun copies what it keeps.
         let ret = unsafe { ffi::krun_set_workdir(self.ctx_id, path.as_ptr()) };
         if ret < 0 {
             bail!("Failed to set workdir '{}' (error code: {})", workdir, ret);
@@ -162,6 +178,9 @@ impl MicroVM {
         let mappings: Vec<String> = ports.iter().map(PortMap::to_mapping_string).collect();
         let mappings = cstrings(&mappings, "port mapping")?;
         let ptrs = pointer_array(&mappings);
+        // SAFETY: `ctx_id` is a live context this MicroVM owns, and every pointer
+        // is a NUL-terminated string (or NULL-terminated array of them) that
+        // outlives the call; libkrun copies what it keeps.
         let ret = unsafe { ffi::krun_set_port_map(self.ctx_id, ptrs.as_ptr()) };
         if ret < 0 {
             bail!("Failed to set port map (error code: {})", ret);
@@ -170,16 +189,20 @@ impl MicroVM {
     }
 
     fn set_vsock_only(&self, ports: &[VsockPort]) -> Result<()> {
+        // SAFETY: `ctx_id` is a context this MicroVM created and has not freed.
         let ret = unsafe { ffi::krun_disable_implicit_vsock(self.ctx_id) };
         if ret < 0 {
             bail!("Failed to disable implicit vsock (error code: {})", ret);
         }
-        let ret = unsafe { ffi::krun_add_vsock(self.ctx_id, 0) };
+        // SAFETY: `ctx_id` is a context this MicroVM created and has not freed.
+        let ret = unsafe { ffi::krun_add_vsock(self.ctx_id, NO_TSI_FEATURES) };
         if ret < 0 {
             bail!("Failed to add vsock without TSI (error code: {})", ret);
         }
         for p in ports {
-            let path = CString::new(p.host_socket.as_str())?;
+            let path = cstring(&p.host_socket, "vsock socket path")?;
+            // SAFETY: as for the other setters: a live context and a
+            // NUL-terminated path that outlives the call.
             let ret = unsafe {
                 ffi::krun_add_vsock_port2(self.ctx_id, p.port, path.as_ptr(), p.host_connects)
             };
@@ -196,7 +219,10 @@ impl MicroVM {
     }
 
     fn add_share(&self, tag: &str, path: &str) -> Result<()> {
-        let (c_tag, c_path) = (CString::new(tag)?, CString::new(path)?);
+        let (c_tag, c_path) = (cstring(tag, "share tag")?, cstring(path, "share path")?);
+        // SAFETY: `ctx_id` is a live context this MicroVM owns, and every pointer
+        // is a NUL-terminated string (or NULL-terminated array of them) that
+        // outlives the call; libkrun copies what it keeps.
         let ret = unsafe { ffi::krun_add_virtiofs(self.ctx_id, c_tag.as_ptr(), c_path.as_ptr()) };
         if ret < 0 {
             bail!(
@@ -215,6 +241,9 @@ impl MicroVM {
         }
         let c_volumes = cstrings(volumes, "volume")?;
         let ptrs = pointer_array(&c_volumes);
+        // SAFETY: `ctx_id` is a live context this MicroVM owns, and every pointer
+        // is a NUL-terminated string (or NULL-terminated array of them) that
+        // outlives the call; libkrun copies what it keeps.
         let ret = unsafe { ffi::krun_set_mapped_volumes(self.ctx_id, ptrs.as_ptr()) };
         if ret < 0 {
             bail!("Failed to set mapped volumes (error code: {})", ret);
@@ -228,6 +257,9 @@ impl MicroVM {
     pub fn run(self) -> Result<()> {
         let exec = &self.exec;
         let (argv, envp) = (pointer_array(&exec.args), pointer_array(&exec.env));
+        // SAFETY: `ctx_id` is a live context this MicroVM owns, and every pointer
+        // is a NUL-terminated string (or NULL-terminated array of them) that
+        // outlives the call; libkrun copies what it keeps.
         let ret = unsafe {
             ffi::krun_set_exec(
                 self.ctx_id,
@@ -240,6 +272,8 @@ impl MicroVM {
             bail!("Failed to set exec {:?} (error code: {})", exec.path, ret);
         }
         tracing::info!(exec = ?exec.path, ports = exec.port_count, "Starting microVM");
+        // SAFETY: `ctx_id` is a fully configured context this MicroVM owns;
+        // on success libkrun does not return but exits the process.
         let ret = unsafe { ffi::krun_start_enter(self.ctx_id) };
         if ret < 0 {
             bail!("MicroVM exited with error code: {}", ret);
@@ -248,6 +282,7 @@ impl MicroVM {
     }
 
     pub fn shutdown_eventfd(&self) -> Result<i32> {
+        // SAFETY: `ctx_id` is a context this MicroVM created and has not freed.
         let fd = unsafe { ffi::krun_get_shutdown_eventfd(self.ctx_id) };
         if fd < 0 {
             bail!("Failed to get shutdown eventfd (error code: {})", fd);
@@ -264,6 +299,8 @@ impl MicroVM {
 fn request_guest_amx_permission() {
     const ARCH_REQ_XCOMP_GUEST_PERM: libc::c_long = 0x1025;
     const XFEATURE_XTILEDATA: libc::c_long = 18;
+    // SAFETY: arch_prctl with ARCH_REQ_XCOMP_GUEST_PERM takes an integer
+    // feature number, no pointers; failure is reported, not undefined.
     let ret = unsafe {
         libc::syscall(
             libc::SYS_arch_prctl,
@@ -284,6 +321,8 @@ fn request_guest_amx_permission() {}
 
 impl Drop for MicroVM {
     fn drop(&mut self) {
+        // SAFETY: `ctx_id` is a context this MicroVM created and has not freed, and
+        // is never used after this.
         unsafe {
             ffi::krun_free_ctx(self.ctx_id);
         }
@@ -291,15 +330,4 @@ impl Drop for MicroVM {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn nul_bytes_are_errors() {
-        assert!(cstrings(&["ok".into(), "bad\0".into()], "argument").is_err());
-        let items = cstrings(&["a".into(), "b".into()], "argument").unwrap();
-        let ptrs = pointer_array(&items);
-        assert_eq!(ptrs.len(), 3);
-        assert!(ptrs[2].is_null());
-    }
-}
+mod tests;

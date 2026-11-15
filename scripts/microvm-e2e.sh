@@ -5,9 +5,14 @@
 # Usage: sudo scripts/microvm-e2e.sh [path/to/qontain]
 set -euo pipefail
 
+DETACHED_AGENTS="bg-native bg-vm pub-vm pub-native crash"
+
+die() { printf 'error: %s\n' "$*" >&2; exit 2; }
+
 qontain=${1:-target/release/qontain}
-[ -x "$qontain" ] || { echo "qontain binary not found: $qontain" >&2; exit 2; }
-[ -c /dev/kvm ] || { echo "/dev/kvm not available" >&2; exit 2; }
+[ -x "$qontain" ] || die "qontain binary not found: $qontain"
+[ "$(id -u)" = 0 ] || die "run as root (sudo): the native sandbox needs it"
+[ -c /dev/kvm ] || die "/dev/kvm not available"
 
 # Agent addresses come from QONTAIN_SUBNET (a /16); its .0.1 is the broker.
 subnet=${QONTAIN_SUBNET:-10.200.0.0/16}
@@ -16,7 +21,11 @@ broker_ip="$subnet_prefix.0.1"
 export QONTAIN_SUBNET="$subnet"
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+cleanup() {
+  for agent in $DETACHED_AGENTS; do "$qontain" stop "$agent" > /dev/null 2>&1 || true; done
+  rm -rf "$work"
+}
+trap cleanup EXIT
 chmod 755 "$work"
 
 cat > "$work/probe.sh" <<'EOF'
@@ -107,6 +116,7 @@ while :; do sleep 1; done
 EOF
 chmod 755 "$work/trap.sh"
 for pair in "bg-native container" "bg-vm microvm"; do
+  # shellcheck disable=SC2086 # pair is "name isolation", split on purpose
   set -- $pair
   qontainfile "$1" "$2" '[]'
   sed -i "s|entrypoint: /probe/probe.sh|entrypoint: /probe/trap.sh|" "$work/$1.yaml"
@@ -163,6 +173,7 @@ PYEOF
 }
 port=18180
 for pair in "pub-vm microvm" "pub-native container"; do
+  # shellcheck disable=SC2086 # pair is "name isolation", split on purpose
   set -- $pair
   port=$((port + 1))
   qontainfile "$1" "$2" '[]'

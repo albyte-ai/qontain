@@ -9,7 +9,7 @@
 # ldconfig, gh, sudo and dnf are stubs on PATH, so this runs the same on
 # Linux and macOS and never touches the real system.
 # check() evaluates its condition, so the variables in it expand there.
-# shellcheck disable=SC2016,SC2034,SC2012
+# shellcheck disable=SC2016
 set -eu
 
 shell=${1:-sh}
@@ -133,6 +133,7 @@ inst() {
   env HOME="$work/home" PATH="${inst_path:-$work/fake/base:$base_path}" \
     QONTAIN_DOWNLOAD_BASE="$url/rel" QONTAIN_TEST_UNAME_S=Linux QONTAIN_TEST_UNAME_M=x86_64 \
     "$@" > "$out" 2>&1
+  # shellcheck disable=SC2034 # read by the conditions check() evaluates
   status=$?
   set -e
 }
@@ -162,6 +163,7 @@ check() { # description condition (evaluated)
   fi
 }
 nothing_in() { [ ! -e "$1" ] || [ -z "$(ls -A "$1")" ]; }
+# shellcheck disable=SC2012 # the names are the test's own fixed files
 listing() { ls -A "$1" | tr '\n' ' '; }
 fingerprint() { (cd "$1" && cksum ./* | sort); }
 installed_version() { "$1/qontain" --version 2> /dev/null; }
@@ -177,6 +179,7 @@ check "the PATH hint is shown when the dir is not on PATH" 'has "is not on your 
 check "the PATH hint gives the export line" 'has "export PATH=\"$d:\$PATH\""'
 check "it points at qontain doctor" 'has "next: run \`qontain doctor\`"'
 check "no shell startup file is written" '[ "$(listing "$work/home")" = ".local " ]'
+# shellcheck disable=SC2034 # read by the conditions check() evaluates
 first=$(fingerprint "$d")
 
 with_args --
@@ -220,6 +223,11 @@ check "... and nothing is installed" 'nothing_in "$d"'
 d=$work/pinned
 with_args QONTAIN_INSTALL_DIR="$d" QONTAIN_DOWNLOAD_BASE="$url/bad" -- --version v0.2.0
 check "a mismatch leaves an existing install alone" '[ "$status" != 0 ] && [ "$(installed_version "$d")" = "qontain 0.1.0" ]'
+d=$work/blocked
+mkdir -p "$d/qontain-guest/in-the-way"
+with_args QONTAIN_INSTALL_DIR="$d" --
+check "a directory where a binary goes is refused" '[ "$status" != 0 ] && has "$d/qontain-guest is a directory"'
+check "... and nothing is installed" '[ "$(listing "$d")" = "qontain-guest " ] && [ "$(listing "$d/qontain-guest")" = "in-the-way " ]'
 
 d=$work/prov
 with_args QONTAIN_INSTALL_DIR="$d" PATH="$work/fake/gh-ok:$base_path" -- --verify-provenance

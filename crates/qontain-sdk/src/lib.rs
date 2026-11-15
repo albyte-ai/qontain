@@ -1,8 +1,7 @@
-//! qontain-sdk: Build agents that run inside qontain containers.
-//!
-//! This SDK provides the interface between your agent code and the qontain runtime.
-//! It serves the agent's ports (with a health check) and talks to the qontain
-//! broker: brokered tool calls, channel messages to other agents, and egress URLs.
+//! SDK for agents that run under qontain: [`Agent`] serves the agent's
+//! ports (handlers, wire channels and the health check), and [`Broker`]
+//! talks to the egress broker (tool calls, messages to other agents and
+//! egress URLs).
 //!
 //! The Python and TypeScript SDKs offer the same pieces; see their READMEs
 //! for how the names map.

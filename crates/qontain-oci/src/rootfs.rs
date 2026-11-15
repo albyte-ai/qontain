@@ -21,6 +21,7 @@ use anyhow::{Context, Result, bail};
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, RawMode, Timespec, Timestamps};
 use rustix::io::Errno;
+use std::cell::Cell;
 use std::collections::{BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -28,14 +29,47 @@ use std::io::{self, BufRead, Read};
 use std::ops::Bound;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
+use tar::EntryType;
 
 /// Default cap on the bytes extracted for one image, across all its layers.
 pub const MAX_EXTRACTED_BYTES: u64 = 32 << 30;
 /// Default cap on tar entries for one image, across all its layers.
 pub const MAX_ENTRIES: u64 = 1_000_000;
+/// Symlinks followed while resolving one path, as Linux's `MAXSYMLINKS`.
 const MAX_SYMLINK_HOPS: usize = 40;
+/// Decompressed bytes allowed between two entries for the next one's
+/// headers, GNU long names and PAX records; real images use well under 1 KiB.
+const MAX_ENTRY_METADATA_BYTES: u64 = 1 << 20;
+const TAR_BLOCK_BYTES: u64 = 512;
 /// Permission bits kept from the archive: sticky and rwx, never setuid/setgid.
 const MODE_MASK: u32 = 0o1777;
+/// Mode of a directory being extracted, until its own mode is applied.
+const NEW_DIR_MODE: RawMode = 0o700;
+/// Mode of a missing parent directory created on the way to an entry.
+const PARENT_DIR_MODE: RawMode = 0o755;
+/// Mode of a regular file being extracted, until its own mode is applied.
+const NEW_FILE_MODE: RawMode = 0o600;
+const WHITEOUT_PREFIX: &[u8] = b".wh.";
+/// A directory the host names, such as the root itself.
+const OPEN_DIR: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::CLOEXEC);
+/// A directory inside the image: a symlink there is not a directory.
+const OPEN_DIR_NOFOLLOW: OFlags = OPEN_DIR.union(OFlags::NOFOLLOW);
+/// A file inside the image, for reading: a symlink there fails with ELOOP.
+const OPEN_FILE_NOFOLLOW: OFlags = OFlags::RDONLY
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+/// A new file inside the image: anything already there, a symlink
+/// included, fails with EEXIST instead of being written through.
+const CREATE_NEW_FILE: OFlags = OFlags::WRONLY
+    .union(OFlags::CREATE)
+    .union(OFlags::EXCL)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+/// What follows [`WHITEOUT_PREFIX`] in an opaque whiteout's name.
+const OPAQUE_WHITEOUT: &str = ".wh..opq";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Compression {
@@ -108,7 +142,8 @@ pub struct Extractor {
 
 /// Extract one gzipped layer into `target_dir` with the image limits.
 pub fn extract_rootfs(layer: impl BufRead, target_dir: &Path) -> Result<()> {
-    std::fs::create_dir_all(target_dir)?;
+    std::fs::create_dir_all(target_dir)
+        .with_context(|| format!("cannot create {}", target_dir.display()))?;
     Extractor::new(target_dir, ExtractOptions::image())?.apply_layer(layer, Compression::Gzip)
 }
 
@@ -125,41 +160,70 @@ impl Extractor {
         })
     }
 
+    /// Apply one layer. Directory modes and times are set once the whole
+    /// layer is written, deepest first, so a read-only directory can still
+    /// receive the entries below it.
     pub fn apply_layer(&mut self, layer: impl BufRead, compression: Compression) -> Result<()> {
-        let mut archive = tar::Archive::new(compression.decoder(layer));
+        let meter = Rc::new(Meter::default());
+        let reader = MeteredReader {
+            inner: compression.decoder(layer),
+            meter: meter.clone(),
+        };
+        let mut archive = tar::Archive::new(reader);
+        let mut entries = archive.entries()?;
         let mut written = BTreeSet::new();
         let mut dirs = Vec::new();
-        for entry in archive.entries()? {
-            let mut entry = entry?;
-            self.entries += 1;
-            if self.entries > self.options.max_entries {
-                return Err(invalid(format!(
-                    "image has more than {} entries",
-                    self.options.max_entries
-                )));
-            }
+        loop {
+            meter.allow_metadata();
+            let mut entry = match entries.next() {
+                None => break,
+                Some(entry) => entry.map_err(|e| meter.explain(e.into()))?,
+            };
+            meter.allow_data(entry.size());
+            self.count_entry()?;
             let path = entry.path()?.into_owned();
             let applied = self
                 .apply_entry(&mut entry, &path, &written)
+                .map_err(|e| meter.explain(e))
                 .with_context(|| format!("layer entry {}", path.display()))?;
             match applied {
                 Applied::Nothing => {}
                 Applied::Entry(rel) => {
                     written.insert(rel);
                 }
-                Applied::Dir(rel, mode, mtime) => {
-                    written.insert(rel.clone());
-                    dirs.push((rel, mode, mtime));
+                Applied::Dir(dir) => {
+                    written.insert(dir.parent.iter().chain([&dir.name]).collect());
+                    dirs.push(dir);
                 }
             }
         }
-        for (rel, mode, mtime) in dirs.into_iter().rev() {
-            let parts: Vec<OsString> = rel.iter().map(OsStr::to_os_string).collect();
-            if let Some(dir) = self.root.dir(&parts, false)? {
-                rustix::fs::fchmod(&dir, mode_of(mode))?;
-                rustix::fs::futimens(&dir, &timestamps(mtime))?;
-            }
+        for dir in dirs.into_iter().rev() {
+            self.finish_dir(&dir)?;
         }
+        Ok(())
+    }
+
+    fn count_entry(&mut self) -> Result<()> {
+        self.entries += 1;
+        if self.entries > self.options.max_entries {
+            return Err(invalid(format!(
+                "image has more than {} entries",
+                self.options.max_entries
+            )));
+        }
+        Ok(())
+    }
+
+    fn remaining_bytes(&self) -> u64 {
+        self.options.max_bytes.saturating_sub(self.bytes)
+    }
+
+    /// Count `size` bytes against the image's byte limit.
+    fn charge(&mut self, size: u64) -> Result<()> {
+        if size > self.remaining_bytes() {
+            return Err(self.too_big());
+        }
+        self.bytes += size;
         Ok(())
     }
 
@@ -169,98 +233,143 @@ impl Extractor {
         path: &Path,
         written: &BTreeSet<PathBuf>,
     ) -> Result<Applied> {
+        let kind = entry.header().entry_type();
+        if !is_file_data(kind) {
+            // Never written out, but still decompressed on the way to the
+            // next entry, so it counts against the limit like file data.
+            self.charge(entry.size())?;
+        }
         let parts = archive_parts(path)?;
         let Some((name, parent)) = parts.split_last() else {
             return Ok(Applied::Nothing);
         };
-        if let Some(hidden) = name.as_bytes().strip_prefix(b".wh.") {
+        if let Some(hidden) = name.as_bytes().strip_prefix(WHITEOUT_PREFIX) {
             if !self.options.whiteouts {
                 return Err(invalid("whiteouts are not allowed in this layer"));
             }
             self.whiteout(parent, OsStr::from_bytes(hidden), written)?;
             return Ok(Applied::Nothing);
         }
-        let header = entry.header();
-        let kind = header.entry_type();
-        use tar::EntryType::{Continuous, Directory, GNUSparse, Link, Regular, Symlink};
-        if !matches!(
-            kind,
-            Directory | Regular | Continuous | GNUSparse | Symlink | Link
-        ) {
+        if !is_file_data(kind)
+            && !matches!(
+                kind,
+                EntryType::Directory | EntryType::Symlink | EntryType::Link
+            )
+        {
             tracing::debug!(path = %path.display(), ?kind, "skipping layer entry");
             return Ok(Applied::Nothing);
         }
+        let header = entry.header();
         let mode = header.mode()? & MODE_MASK;
         let mtime = header.mtime().unwrap_or(0);
         let rel: PathBuf = parts.iter().collect();
-        let dir = self
-            .root
-            .dir(parent, true)?
-            .context("parent directory vanished")?;
+        let dir = self.root.create_dir(parent)?;
         match kind {
-            tar::EntryType::Directory => {
+            EntryType::Directory => {
                 if !replace(dir.as_fd(), name, true)? {
-                    rustix::fs::mkdirat(&dir, name.as_os_str(), Mode::from_raw_mode(0o700))?;
+                    rustix::fs::mkdirat(&dir, name.as_os_str(), Mode::from_raw_mode(NEW_DIR_MODE))?;
                 }
-                return Ok(Applied::Dir(rel, mode, mtime));
+                return Ok(Applied::Dir(DirEntry {
+                    parent: parent.to_vec(),
+                    name: name.clone(),
+                    mode,
+                    mtime,
+                }));
             }
-            tar::EntryType::Regular | tar::EntryType::Continuous | tar::EntryType::GNUSparse => {
-                let remaining = self.options.max_bytes - self.bytes;
-                if entry.size() > remaining {
-                    return Err(self.too_big());
-                }
-                replace(dir.as_fd(), name, false)?;
-                let mut file = create_file(dir.as_fd(), name)?;
-                let copied = io::copy(&mut entry.take(remaining + 1), &mut file)?;
-                if copied > remaining {
-                    return Err(self.too_big());
-                }
-                self.bytes += copied;
-                rustix::fs::fchmod(&file, mode_of(mode))?;
-                rustix::fs::futimens(&file, &timestamps(mtime))?;
+            EntryType::Symlink => {
+                self.write_symlink(entry, dir.as_fd(), name, parent.len(), mtime)?;
             }
-            tar::EntryType::Symlink => {
-                let target = entry.link_name()?.context("symlink has no target")?;
-                if !self.options.external_symlinks && escapes(parent.len(), &target) {
-                    return Err(invalid(format!(
-                        "symlink to {} leaves the root",
-                        target.display()
-                    )));
-                }
-                replace(dir.as_fd(), name, false)?;
-                rustix::fs::symlinkat(target.as_os_str(), &dir, name.as_os_str())?;
-                rustix::fs::utimensat(
-                    &dir,
-                    name.as_os_str(),
-                    &timestamps(mtime),
-                    AtFlags::SYMLINK_NOFOLLOW,
-                )?;
-            }
-            tar::EntryType::Link => {
-                let target = entry.link_name()?.context("hard link has no target")?;
-                let target_parts = archive_parts(&target)?;
-                let (target_name, target_parent) =
-                    target_parts.split_last().context("hard link to the root")?;
-                let source = self
-                    .root
-                    .dir(target_parent, false)?
-                    .with_context(|| format!("hard link target {} missing", target.display()))?;
-                if kind_at(source.as_fd(), target_name)? == Some(FileType::Directory) {
-                    return Err(invalid("hard link to a directory"));
-                }
-                replace(dir.as_fd(), name, false)?;
-                rustix::fs::linkat(
-                    &source,
-                    target_name.as_os_str(),
-                    &dir,
-                    name.as_os_str(),
-                    AtFlags::empty(),
-                )
-                .with_context(|| format!("hard link to {}", target.display()))?;
-            }
-            _ => return Ok(Applied::Nothing),
+            EntryType::Link => self.write_hard_link(entry, dir.as_fd(), name)?,
+            _ => self.write_file(entry, dir.as_fd(), name, mode, mtime)?,
         }
         Ok(Applied::Entry(rel))
+    }
+
+    fn write_file<R: Read>(
+        &mut self,
+        entry: &mut tar::Entry<'_, R>,
+        dir: BorrowedFd<'_>,
+        name: &OsStr,
+        mode: u32,
+        mtime: u64,
+    ) -> Result<()> {
+        let remaining = self.remaining_bytes();
+        if entry.size() > remaining {
+            return Err(self.too_big());
+        }
+        replace(dir, name, false)?;
+        let mut file = create_file(dir, name)?;
+        let copied = io::copy(&mut entry.take(remaining.saturating_add(1)), &mut file)?;
+        self.charge(copied)?;
+        rustix::fs::fchmod(&file, mode_of(mode))?;
+        rustix::fs::futimens(&file, &timestamps(mtime))?;
+        Ok(())
+    }
+
+    fn write_symlink<R: Read>(
+        &self,
+        entry: &tar::Entry<'_, R>,
+        dir: BorrowedFd<'_>,
+        name: &OsStr,
+        depth: usize,
+        mtime: u64,
+    ) -> Result<()> {
+        let target = entry.link_name()?.context("symlink has no target")?;
+        if !self.options.external_symlinks && escapes(depth, &target) {
+            return Err(invalid(format!(
+                "symlink to {} leaves the root",
+                target.display()
+            )));
+        }
+        replace(dir, name, false)?;
+        rustix::fs::symlinkat(target.as_os_str(), dir, name)?;
+        rustix::fs::utimensat(dir, name, &timestamps(mtime), AtFlags::SYMLINK_NOFOLLOW)?;
+        Ok(())
+    }
+
+    fn write_hard_link<R: Read>(
+        &self,
+        entry: &tar::Entry<'_, R>,
+        dir: BorrowedFd<'_>,
+        name: &OsStr,
+    ) -> Result<()> {
+        let target = entry.link_name()?.context("hard link has no target")?;
+        let target_parts = archive_parts(&target)?;
+        let (target_name, target_parent) =
+            target_parts.split_last().context("hard link to the root")?;
+        let source = self
+            .root
+            .dir(target_parent)?
+            .with_context(|| format!("hard link target {} missing", target.display()))?;
+        if kind_at(source.as_fd(), target_name)? == Some(FileType::Directory) {
+            return Err(invalid("hard link to a directory"));
+        }
+        replace(dir, name, false)?;
+        rustix::fs::linkat(
+            &source,
+            target_name.as_os_str(),
+            dir,
+            name,
+            AtFlags::empty(),
+        )
+        .with_context(|| format!("hard link to {}", target.display()))?;
+        Ok(())
+    }
+
+    /// Apply a directory entry's mode and mtime, unless a later entry of
+    /// the layer replaced the directory with something else.
+    fn finish_dir(&self, dir: &DirEntry) -> Result<()> {
+        let Some(parent) = self.root.dir(&dir.parent)? else {
+            return Ok(());
+        };
+        let fd = match open_dir_nofollow(parent.as_fd(), &dir.name) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        rustix::fs::fchmod(&fd, mode_of(dir.mode))?;
+        rustix::fs::futimens(&fd, &timestamps(dir.mtime))?;
+        Ok(())
     }
 
     /// A whiteout hides lower-layer entries only, so anything this layer
@@ -271,19 +380,14 @@ impl Extractor {
         hidden: &OsStr,
         written: &BTreeSet<PathBuf>,
     ) -> Result<()> {
-        let opaque = hidden == ".wh..opq";
-        if !opaque && hidden.as_bytes().starts_with(b".wh.") {
+        let opaque = hidden == OPAQUE_WHITEOUT;
+        if !opaque && hidden.as_bytes().starts_with(WHITEOUT_PREFIX) {
             return Ok(());
         }
-        if !opaque
-            && (hidden.is_empty()
-                || hidden == "."
-                || hidden == ".."
-                || hidden.as_bytes().contains(&b'/'))
-        {
+        if !opaque && (hidden.is_empty() || hidden == "." || hidden == "..") {
             return Err(invalid(format!("invalid whiteout name {hidden:?}")));
         }
-        let Some(dir) = self.root.dir(parent, false)? else {
+        let Some(dir) = self.root.dir(parent)? else {
             return Ok(());
         };
         let rel: PathBuf = parent.iter().collect();
@@ -304,10 +408,90 @@ impl Extractor {
     }
 }
 
+/// Entry types whose data is written out as a regular file.
+fn is_file_data(kind: EntryType) -> bool {
+    matches!(
+        kind,
+        EntryType::Regular | EntryType::Continuous | EntryType::GNUSparse
+    )
+}
+
+/// A directory this layer wrote, whose mode and mtime are applied last.
+struct DirEntry {
+    parent: Vec<OsString>,
+    name: OsString,
+    mode: u32,
+    mtime: u64,
+}
+
 enum Applied {
     Nothing,
     Entry(PathBuf),
-    Dir(PathBuf, u32, u64),
+    Dir(DirEntry),
+}
+
+/// How far into the decompressed layer the tar reader may read before it
+/// has to return the next entry.
+#[derive(Default)]
+struct Meter {
+    consumed: Cell<u64>,
+    limit: Cell<u64>,
+    tripped: Cell<bool>,
+}
+
+impl Meter {
+    /// Up to the next entry: its headers, GNU long names and PAX records,
+    /// which the tar crate reads into memory.
+    fn allow_metadata(&self) {
+        self.limit
+            .set(self.consumed.get().saturating_add(MAX_ENTRY_METADATA_BYTES));
+    }
+
+    /// The entry just returned: its data padded to whole blocks, then the
+    /// next entry's metadata.
+    fn allow_data(&self, size: u64) {
+        let padded = size
+            .div_ceil(TAR_BLOCK_BYTES)
+            .saturating_mul(TAR_BLOCK_BYTES);
+        self.limit.set(
+            self.consumed
+                .get()
+                .saturating_add(padded)
+                .saturating_add(MAX_ENTRY_METADATA_BYTES),
+        );
+    }
+
+    /// `error`, or the limit that caused it.
+    fn explain(&self, error: anyhow::Error) -> anyhow::Error {
+        if self.tripped.get() {
+            return invalid(format!(
+                "layer entry metadata is larger than {MAX_ENTRY_METADATA_BYTES} bytes"
+            ));
+        }
+        error
+    }
+}
+
+struct MeteredReader<R> {
+    inner: R,
+    meter: Rc<Meter>,
+}
+
+impl<R: Read> Read for MeteredReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let consumed = self.meter.consumed.get();
+        let allowed = self.meter.limit.get().saturating_sub(consumed);
+        if allowed == 0 {
+            self.meter.tripped.set(true);
+            return Err(io::Error::other("layer entry metadata over the limit"));
+        }
+        let len = buf
+            .len()
+            .min(usize::try_from(allowed).unwrap_or(usize::MAX));
+        let n = self.inner.read(&mut buf[..len])?;
+        self.meter.consumed.set(consumed + n as u64);
+        Ok(n)
+    }
 }
 
 /// A directory host code can write into without following the image's
@@ -321,13 +505,8 @@ pub struct Rootfs {
 
 impl Rootfs {
     pub fn open(path: &Path) -> Result<Self> {
-        let fd = rustix::fs::openat(
-            CWD,
-            path,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .with_context(|| format!("cannot open {}", path.display()))?;
+        let fd = rustix::fs::openat(CWD, path, OPEN_DIR, Mode::empty())
+            .with_context(|| format!("cannot open {}", path.display()))?;
         Ok(Self {
             fd,
             confined: false,
@@ -342,15 +521,10 @@ impl Rootfs {
         let parts = rooted_parts(path)?;
         let (name, parent) = parts.split_last().context("cannot open the root itself")?;
         let dir = self
-            .dir(parent, false)?
+            .dir(parent)?
             .with_context(|| format!("{} does not exist", path.display()))?;
-        let fd = rustix::fs::openat(
-            &dir,
-            name.as_os_str(),
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .with_context(|| format!("cannot open {}", path.display()))?;
+        let fd = rustix::fs::openat(&dir, name.as_os_str(), OPEN_FILE_NOFOLLOW, Mode::empty())
+            .with_context(|| format!("cannot open {}", path.display()))?;
         Ok(File::from(fd))
     }
 
@@ -368,9 +542,7 @@ impl Rootfs {
         let (name, parent) = parts
             .split_last()
             .context("cannot replace the root itself")?;
-        let dir = self
-            .dir(parent, true)?
-            .context("parent directory vanished")?;
+        let dir = self.create_dir(parent)?;
         replace(dir.as_fd(), name, false)?;
         let mut file = create_file(dir.as_fd(), name)?;
         io::copy(contents, &mut file)?;
@@ -383,7 +555,7 @@ impl Rootfs {
     /// they would with this root as `/`.
     pub fn create_dir_beneath(&self, path: impl AsRef<Path>) -> Result<()> {
         let parts = rooted_parts(path.as_ref())?;
-        self.dir(&parts, true)?.context("directory vanished")?;
+        self.create_dir(&parts)?;
         Ok(())
     }
 
@@ -392,19 +564,22 @@ impl Rootfs {
     /// Symlinks resolve as they would with this root as `/`: absolute
     /// targets restart at the root and `..` stops there (unless confined,
     /// where both are errors).
-    fn dir(&self, parts: &[OsString], create: bool) -> Result<Option<OwnedFd>> {
-        let mut stack = vec![rustix::fs::openat(
-            &self.fd,
-            ".",
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?];
+    fn dir(&self, parts: &[OsString]) -> Result<Option<OwnedFd>> {
+        self.walk(parts, false)
+    }
+
+    /// The directory at `parts` beneath the root, creating missing ones.
+    fn create_dir(&self, parts: &[OsString]) -> Result<OwnedFd> {
+        Ok(self
+            .walk(parts, true)?
+            .expect("walk creates every missing directory"))
+    }
+
+    fn walk(&self, parts: &[OsString], create: bool) -> Result<Option<OwnedFd>> {
+        let mut stack = vec![rustix::fs::openat(&self.fd, ".", OPEN_DIR, Mode::empty())?];
         let mut pending: VecDeque<OsString> = parts.iter().cloned().collect();
         let mut hops = 0;
         while let Some(name) = pending.pop_front() {
-            if name.is_empty() || name == "." {
-                continue;
-            }
             if name == ".." {
                 if stack.len() > 1 {
                     stack.pop();
@@ -416,7 +591,11 @@ impl Rootfs {
             let top = stack.last().expect("root stays on the stack");
             match kind_at(top.as_fd(), &name)? {
                 None if create => {
-                    match rustix::fs::mkdirat(top, name.as_os_str(), Mode::from_raw_mode(0o755)) {
+                    match rustix::fs::mkdirat(
+                        top,
+                        name.as_os_str(),
+                        Mode::from_raw_mode(PARENT_DIR_MODE),
+                    ) {
                         Ok(()) | Err(Errno::EXIST) => {}
                         Err(e) => return Err(e.into()),
                     }
@@ -450,16 +629,15 @@ impl Rootfs {
                 }
                 Some(_) => bail!(OciError::Invalid(format!("{name:?} is not a directory"))),
             }
-            let next = rustix::fs::openat(
-                top,
-                name.as_os_str(),
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )?;
+            let next = open_dir_nofollow(top.as_fd(), &name)?;
             stack.push(next);
         }
         Ok(stack.pop())
     }
+}
+
+fn open_dir_nofollow(dir: BorrowedFd<'_>, name: &OsStr) -> rustix::io::Result<OwnedFd> {
+    rustix::fs::openat(dir, name, OPEN_DIR_NOFOLLOW, Mode::empty())
 }
 
 fn kind_at(dir: BorrowedFd<'_>, name: &OsStr) -> Result<Option<FileType>> {
@@ -487,8 +665,8 @@ fn create_file(dir: BorrowedFd<'_>, name: &OsStr) -> Result<File> {
     let fd = rustix::fs::openat(
         dir,
         name,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o600),
+        CREATE_NEW_FILE,
+        Mode::from_raw_mode(NEW_FILE_MODE),
     )?;
     Ok(File::from(fd))
 }
@@ -499,13 +677,8 @@ fn remove_entry(dir: BorrowedFd<'_>, name: &OsStr) -> Result<()> {
     match kind_at(dir, name)? {
         None => Ok(()),
         Some(FileType::Directory) => {
-            let child = rustix::fs::openat(
-                dir,
-                name,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )?;
-            let _ = rustix::fs::fchmod(&child, Mode::from_raw_mode(0o700));
+            let child = open_dir_nofollow(dir, name)?;
+            let _ = rustix::fs::fchmod(&child, Mode::from_raw_mode(NEW_DIR_MODE));
             for grandchild in list(child.as_fd())? {
                 remove_entry(child.as_fd(), &grandchild)?;
             }
@@ -530,12 +703,7 @@ fn prune(dir: BorrowedFd<'_>, rel: &Path, written: &BTreeSet<PathBuf>) -> Result
         if !written.contains(&child) && !has_written_below {
             remove_entry(dir, &name)?;
         } else if kind_at(dir, &name)? == Some(FileType::Directory) {
-            let sub = rustix::fs::openat(
-                dir,
-                name.as_os_str(),
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )?;
+            let sub = open_dir_nofollow(dir, &name)?;
             prune(sub.as_fd(), &child, written)?;
         }
     }
