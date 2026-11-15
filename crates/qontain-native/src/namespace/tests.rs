@@ -200,3 +200,33 @@ fn without_capabilities_namespace_root_cannot_be_reached() {
     let code = in_child(|| outcome(become_namespace_root()));
     assert_eq!(code % 256, failed(Stage::SetGroups, libc::EPERM) % 256);
 }
+
+#[rstest]
+#[case::user(libc::CLONE_NEWUSER, true)]
+#[case::mount(libc::CLONE_NEWNS, true)]
+#[case::pid(libc::CLONE_NEWPID, true)]
+#[case::network(libc::CLONE_NEWNET, true)]
+#[case::uts(libc::CLONE_NEWUTS, true)]
+#[case::ipc(libc::CLONE_NEWIPC, true)]
+#[case::cgroup_comes_later_inside_the_agents_cgroup(libc::CLONE_NEWCGROUP, false)]
+fn the_first_child_creates_every_namespace_but_the_cgroup_one(
+    #[case] flag: libc::c_int,
+    #[case] created: bool,
+) {
+    assert_eq!(NAMESPACE_FLAGS & flag == flag, created);
+}
+
+/// With the namespace's capabilities, the bounding and ambient sets are
+/// emptied; the switch then stops at setgroups, which an unprivileged
+/// user namespace denies.
+#[test]
+fn in_a_user_namespace_capabilities_are_shed_before_the_groups_are_cleared() {
+    crate::test_support::require_user_namespaces!();
+    let code = crate::test_support::in_user_namespace(0, || {
+        outcome(become_workload_user(
+            DEFAULT_WORKLOAD_ID,
+            DEFAULT_WORKLOAD_ID,
+        ))
+    });
+    assert_eq!(code % 256, failed(Stage::SetGroups, libc::EPERM) % 256);
+}

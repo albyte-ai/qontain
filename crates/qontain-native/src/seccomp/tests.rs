@@ -340,3 +340,24 @@ fn a_policy_installed_after_fork_holds_in_that_process(
     });
     assert_eq!(code, 0, "the installed policy did not decide as compiled");
 }
+
+#[rstest]
+#[case::the_agents(apply_container_seccomp_filter as fn() -> Result<()>, libc::SYS_mount)]
+#[case::the_vmms(apply_vmm_seccomp_filter as fn() -> Result<()>, libc::SYS_execve)]
+#[case::a_compiled_policy(|| container().apply(), libc::SYS_bpf)]
+fn a_policy_applied_to_a_process_refuses_its_calls(
+    #[case] apply: fn() -> Result<()>,
+    #[case] nr: i64,
+) {
+    let code = crate::test_support::in_child(|| {
+        if apply().is_err() {
+            return 1;
+        }
+        // SAFETY: a probe with null arguments, in a process that exists
+        // only to make it.
+        let refused = unsafe { libc::syscall(nr, 0, 0, 0, 0, 0) } == -1
+            && crate::child::errno() == libc::EPERM;
+        if refused { 0 } else { 2 }
+    });
+    assert_eq!(code, 0, "the applied policy let syscall {nr} through");
+}

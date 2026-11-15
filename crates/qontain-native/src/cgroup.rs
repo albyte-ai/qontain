@@ -137,6 +137,11 @@ fn limit_settings(
     settings
 }
 
+/// Whether `limits` ask for I/O limits the hierarchy cannot apply.
+fn io_unthrottled(limits: &CgroupLimits, io_enabled: bool) -> bool {
+    limits.limits_io() && !io_enabled
+}
+
 fn memory_high(memory_max: u64) -> u64 {
     memory_max / 100 * MEMORY_HIGH_PERCENT
 }
@@ -179,7 +184,7 @@ impl Cgroup {
         // From here on an early return removes the cgroup.
         let cgroup = Self { path };
 
-        if limits.limits_io() && !io_enabled {
+        if io_unthrottled(limits, io_enabled) {
             tracing::warn!(
                 name,
                 "io controller unavailable; agent I/O is not throttled"

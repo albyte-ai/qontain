@@ -215,3 +215,36 @@ fn the_free_slot_of_a_range_skips_its_addresses() {
 fn the_device_of_a_route_is_named_after_dev(#[case] route: &str, #[case] device: Option<&str>) {
     assert_eq!(route_device(route).as_deref(), device);
 }
+
+/// Set in the copy of this binary that reads the range from its environment.
+const RANGE_PROBE_ENV: &str = "QONTAIN_RANGE_PROBE";
+
+#[rstest]
+#[case::a_valid_range("172.31.0.0/16", "172.31.0.0/16")]
+#[case::an_invalid_one("172.31.0.0/24", "error")]
+fn the_range_is_read_from_the_environment(#[case] value: &str, #[case] shown: &str) {
+    if let Some(expected) = std::env::var_os(RANGE_PROBE_ENV) {
+        let read = AgentRange::from_env().map_or("error".to_string(), |r| r.to_string());
+        assert_eq!(read, expected.to_string_lossy());
+        return;
+    }
+    let case = if shown == "error" {
+        "case_2_an_invalid_one"
+    } else {
+        "case_1_a_valid_range"
+    };
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("network::range::tests::the_range_is_read_from_the_environment::{case}"),
+        ])
+        .env(RANGE_PROBE_ENV, shown)
+        .env(SUBNET_ENV, value)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}"
+    );
+}

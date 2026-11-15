@@ -790,10 +790,8 @@ fn mount_dev(root: &OwnedFd) -> Result<(), Fail> {
     )?;
     for (name, target) in DEV_SYMLINKS {
         // SAFETY: both names are NUL-terminated and `dev` is open.
-        check(
-            unsafe { libc::symlinkat(target.as_ptr(), dev.as_raw_fd(), name.as_ptr()) },
-            Stage::DevSymlink,
-        )?;
+        let linked = unsafe { libc::symlinkat(target.as_ptr(), dev.as_raw_fd(), name.as_ptr()) };
+        check(linked, Stage::DevSymlink)?;
     }
     Ok(())
 }

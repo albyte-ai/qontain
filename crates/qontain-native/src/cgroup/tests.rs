@@ -370,3 +370,46 @@ fn what_backs_the_host_root_is_never_a_partition() {
         assert!(!Path::new(&sys).join("partition").exists(), "{sys}");
     }
 }
+
+#[test]
+fn an_agent_reads_at_most_100_mib_and_writes_50_mib_per_second_per_disk() {
+    assert_eq!(DEFAULT_IO_READ_BPS, 100 << 20);
+    assert_eq!(DEFAULT_IO_WRITE_BPS, 50 << 20);
+}
+
+#[rstest]
+#[case::limits_without_the_controller(Some(10), false, true)]
+#[case::limits_with_the_controller(Some(10), true, false)]
+#[case::no_limits_without_the_controller(None, false, false)]
+#[case::no_limits_with_the_controller(None, true, false)]
+fn io_limits_the_hierarchy_cannot_apply_are_reported(
+    #[case] read: Option<u64>,
+    #[case] io_enabled: bool,
+    #[case] unthrottled: bool,
+) {
+    let limits = CgroupLimits {
+        io_max_read_bps: read,
+        ..limits(vec![DISK])
+    };
+    assert_eq!(io_unthrottled(&limits, io_enabled), unthrottled);
+}
+
+#[test]
+fn a_cgroup_already_gone_is_dropped_at_once() {
+    let scratch = Scratch::new("gone");
+    let started = std::time::Instant::now();
+    drop(Cgroup {
+        path: scratch.0.join("never-created"),
+    });
+    assert!(started.elapsed() < REMOVE_RETRY_DELAY * REMOVE_RETRIES / 2);
+}
+
+#[test]
+fn the_hosts_block_devices_are_read_from_sysfs() {
+    for path in [Path::new("/"), Path::new("/proc")] {
+        assert_eq!(
+            BlockDevice::backing(path),
+            BlockDevice::backing_in(Path::new(SYS_DEV_BLOCK), path)
+        );
+    }
+}

@@ -289,7 +289,7 @@ fn a_root_that_is_not_overlaid_has_no_layer(#[case] mode: RootfsMode) {
 
 #[test]
 fn a_callers_layer_gets_its_directories_and_is_left_to_the_caller() {
-    if !overlay_supported() {
+    if !kernel_has_overlayfs() {
         eprintln!("SKIP: no overlayfs on this host");
         return;
     }
@@ -312,7 +312,7 @@ fn a_callers_layer_gets_its_directories_and_is_left_to_the_caller() {
 
 #[test]
 fn a_managed_layer_replaces_a_dead_runs_and_goes_with_the_sandbox() {
-    if !overlay_supported() {
+    if !kernel_has_overlayfs() {
         eprintln!("SKIP: no overlayfs on this host");
         return;
     }
@@ -334,7 +334,7 @@ fn a_managed_layer_replaces_a_dead_runs_and_goes_with_the_sandbox() {
 
 #[test]
 fn without_root_no_managed_layer_can_be_made() {
-    if is_root() || !overlay_supported() {
+    if is_root() || !kernel_has_overlayfs() {
         eprintln!("SKIP: needs overlayfs and no root");
         return;
     }
@@ -455,6 +455,28 @@ fn stat_of(path: &CStr) -> libc::stat {
     stat
 }
 
+/// statvfs flags a sandbox root and its volumes have, and a pseudo
+/// filesystem too.
+const ROOT_ST_FLAGS: libc::c_ulong = libc::ST_NOSUID | libc::ST_NODEV;
+const PSEUDO_FS_ST_FLAGS: libc::c_ulong = libc::ST_NOSUID | libc::ST_NODEV | libc::ST_NOEXEC;
+
+fn has_flags(path: &CStr, flags: libc::c_ulong) -> bool {
+    // SAFETY: an all-zero statvfs is a valid buffer for statvfs to fill.
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` is NUL-terminated and `stat` writable.
+    unsafe { libc::statvfs(path.as_ptr(), &mut stat) == 0 && stat.f_flag & flags == flags }
+}
+
+/// Whether this kernel has overlayfs, read without the code under test.
+fn kernel_has_overlayfs() -> bool {
+    std::fs::read_to_string("/proc/filesystems").is_ok_and(|list| list.contains("\toverlay\n"))
+}
+
+#[test]
+fn overlayfs_support_is_read_from_the_kernels_list() {
+    assert_eq!(overlay_supported(), kernel_has_overlayfs());
+}
+
 fn create(path: &CStr) -> i32 {
     // SAFETY: `path` is NUL-terminated.
     errno_of(unsafe {
@@ -492,6 +514,8 @@ fn the_host_side_mounts_give_a_read_only_root_dev_tmp_and_volumes_as_asked() {
         "root/data/ro/nested/probe",
         "root/data/rw/probe",
         "root/data/ro",
+        "root",
+        "root/data/rw",
     ]
     .map(|p| tree.c(p));
     let code = in_user_namespace(libc::CLONE_NEWNS, || {
@@ -510,6 +534,8 @@ fn the_host_side_mounts_give_a_read_only_root_dev_tmp_and_volumes_as_asked() {
             ro_nested_probe,
             rw_probe,
             ro,
+            top_root,
+            rw_dir,
         ] = &paths;
         if !tree.build_in_namespace(top, nested, evil) {
             return 1;
@@ -527,6 +553,10 @@ fn the_host_side_mounts_give_a_read_only_root_dev_tmp_and_volumes_as_asked() {
             fs_type(tmp) == TMPFS_MAGIC,
             fs_type(pts) == DEVPTS_SUPER_MAGIC,
             fs_type(shm) == TMPFS_MAGIC,
+            has_flags(shm, PSEUDO_FS_ST_FLAGS),
+            has_flags(top_root, ROOT_ST_FLAGS),
+            has_flags(ro, ROOT_ST_FLAGS),
+            has_flags(rw_dir, ROOT_ST_FLAGS),
             len > 0 && &link[..len as usize] == b"/proc/self/fd",
             create(ro_probe) == libc::EROFS,
             // The tmpfs inside the read-only volume is not brought along:
@@ -655,7 +685,8 @@ fn a_shadow_hides_the_rest_of_an_unsearchable_ancestor() {
         let secret_gone = unsafe { libc::access(secret.as_ptr(), libc::F_OK) } != 0;
         // SAFETY: as above.
         let rootfs_kept = unsafe { libc::access(kept.as_ptr(), libc::F_OK) } == 0;
-        match (secret_gone, rootfs_kept, fs_type(&private) == TMPFS_MAGIC) {
+        let shadowed = fs_type(&private) == TMPFS_MAGIC && has_flags(&private, PSEUDO_FS_ST_FLAGS);
+        match (secret_gone, rootfs_kept, shadowed) {
             (true, true, true) => 0,
             _ => 3,
         }

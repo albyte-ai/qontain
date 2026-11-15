@@ -4,6 +4,9 @@ use crate::test_support::{
 };
 use rstest::rstest;
 
+/// What every bind in a view gets.
+const NOSUID_NODEV: libc::c_ulong = libc::MS_NOSUID | libc::MS_NODEV;
+
 /// root/ (the guest root), ro/ and rw/ (binds) and staging/.
 fn scratch(tag: &str) -> Scratch {
     let scratch = Scratch::new(tag);
@@ -65,11 +68,11 @@ fn read_only_binds_are_read_only_and_not_recursive() {
     .unwrap();
     let (flags, recursive) = bind_flags(&plan, "/vm/volumes/0");
     assert_ne!(flags & libc::MS_RDONLY, 0);
-    assert_eq!(flags & BIND_FLAGS, BIND_FLAGS);
+    assert_eq!(flags & NOSUID_NODEV, NOSUID_NODEV);
     assert!(!recursive);
     let (flags, recursive) = bind_flags(&plan, "/vm/volumes/1");
     assert_eq!(flags & libc::MS_RDONLY, 0);
-    assert_eq!(flags & BIND_FLAGS, BIND_FLAGS);
+    assert_eq!(flags & NOSUID_NODEV, NOSUID_NODEV);
     assert!(recursive);
     // Only the read-write ones are writable through Landlock.
     let writable: Vec<&Path> = plan.writable().iter().map(|(p, _)| p.as_path()).collect();
@@ -442,6 +445,76 @@ fn inside_the_view_only_its_entries_exist_and_only_its_writable_ones_take_writes
             }
             pid if pid > 0 => wait(pid),
             _ => 4,
+        }
+    });
+    assert_eq!(code, 0, "view check failed (see exit code)");
+}
+
+/// Build the view in a user namespace and check its entries through the
+/// staging directory, before anything enters it.
+#[test]
+fn a_built_view_holds_its_entries_with_their_flags_and_nothing_else_takes_writes() {
+    require_user_namespaces!();
+    let dir = scratch("view-built");
+    std::fs::create_dir_all(dir.path("sys/lib")).unwrap();
+    let plan = tmpfs_view(&dir);
+    let [top, root, ro, rw, staging, sys, sys_lib] =
+        ["", "root", "ro", "rw", "staging", "sys", "sys/lib"].map(|p| c_path(&dir.path(p)));
+    let [view_x, usr_x, usr_lib, lib, ro_x, rw_x, root_x, null] = [
+        "staging/x",
+        "staging/usr/x",
+        "staging/usr/lib",
+        "staging/lib",
+        "staging/vm/ro/x",
+        "staging/vm/rw/x",
+        "staging/vm/root/x",
+        "staging/dev/null",
+    ]
+    .map(|p| c_path(&dir.path(p)));
+    let code = in_user_namespace(libc::CLONE_NEWNS, || {
+        let tmpfs = mount(
+            Some(c"tmpfs"),
+            &top,
+            Some(c"tmpfs"),
+            0,
+            None,
+            Stage::MountTmp,
+        );
+        // SAFETY: every path is NUL-terminated.
+        let made = tmpfs.is_ok()
+            && [&root, &ro, &rw, &staging, &sys, &sys_lib]
+                .iter()
+                .all(|d| unsafe { libc::mkdir(d.as_ptr(), 0o755) } == 0);
+        if !made || plan.mount_host_side().is_err() {
+            return 1;
+        }
+        let fails_with = |ret: libc::c_int, errno: i32| ret < 0 && crate::child::errno() == errno;
+        let mut link = [0u8; 16];
+        let sealed = libc::ST_RDONLY | libc::ST_NOSUID | libc::ST_NODEV | libc::ST_NOEXEC;
+        // SAFETY: every path is NUL-terminated and the buffers writable.
+        let checks = unsafe {
+            let len = libc::readlink(lib.as_ptr(), link.as_mut_ptr().cast(), link.len());
+            let mut stat: libc::statvfs = std::mem::zeroed();
+            let flags = if libc::statvfs(staging.as_ptr(), &mut stat) == 0 {
+                stat.f_flag
+            } else {
+                0
+            };
+            [
+                fails_with(libc::mkdir(view_x.as_ptr(), 0o755), libc::EROFS),
+                flags & sealed == sealed,
+                fails_with(libc::mkdir(usr_x.as_ptr(), 0o755), libc::EROFS),
+                libc::access(usr_lib.as_ptr(), libc::F_OK) == 0,
+                len > 0 && link[..len as usize] == *b"usr/lib",
+                fails_with(libc::mkdir(ro_x.as_ptr(), 0o755), libc::EROFS),
+                libc::mkdir(rw_x.as_ptr(), 0o755) == 0,
+                libc::mkdir(root_x.as_ptr(), 0o755) == 0,
+                libc::access(null.as_ptr(), libc::W_OK) == 0,
+            ]
+        };
+        match checks.iter().position(|held| !held) {
+            Some(i) => 10 + i as i32,
+            None => 0,
         }
     });
     assert_eq!(code, 0, "view check failed (see exit code)");
