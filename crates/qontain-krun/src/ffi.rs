@@ -1,5 +1,10 @@
+//! The libkrun C API qontain uses.
+
 use std::ffi::c_char;
 
+// SAFETY: these declarations match include/libkrun.h of the libkrun the
+// installers pin (v1.19.x): every function returns a negative errno on
+// failure, and none keeps a pointer it was passed after it returns.
 #[link(name = "krun")]
 unsafe extern "C" {
     pub fn krun_set_log_level(level: u32) -> i32;

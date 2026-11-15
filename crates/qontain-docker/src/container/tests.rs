@@ -1,4 +1,5 @@
 use super::*;
+use rstest::rstest;
 
 fn config() -> DockerContainerConfig {
     DockerContainerConfig {
@@ -6,11 +7,18 @@ fn config() -> DockerContainerConfig {
         image: "busybox:latest".into(),
         command: vec!["sleep".into(), "1".into()],
         env: vec![],
-        ports: vec![PortMapping {
-            host_port: 8080,
-            container_port: 80,
-            protocol: "tcp".into(),
-        }],
+        ports: vec![
+            PortMapping {
+                host_port: 8080,
+                container_port: 80,
+                protocol: "tcp".into(),
+            },
+            PortMapping {
+                host_port: 5353,
+                container_port: 53,
+                protocol: "udp".into(),
+            },
+        ],
         volumes: vec![
             VolumeMount {
                 host_path: "/srv/data:weird".into(),
@@ -25,8 +33,8 @@ fn config() -> DockerContainerConfig {
         ],
         memory_bytes: Some(256 << 20),
         cpu_quota: Some(50_000),
-        network_mode: None,
-        extra_hosts: vec![],
+        network_mode: Some("qontain-agent".into()),
+        extra_hosts: vec!["host.docker.internal:host-gateway".into()],
     }
 }
 
@@ -42,10 +50,6 @@ fn every_container_is_hardened_by_default() {
         Some(vec!["no-new-privileges:true".to_string()])
     );
     assert_eq!(host.pids_limit, Some(DEFAULT_PIDS_LIMIT));
-    assert_eq!(
-        host.memory_swap, host.memory,
-        "swap must not extend the memory limit"
-    );
     assert_eq!(host.init, Some(true));
     assert_eq!(host.readonly_rootfs, Some(false));
     assert_eq!(host.tmpfs, None);
@@ -55,6 +59,29 @@ fn every_container_is_hardened_by_default() {
         "the image's user applies unless configured"
     );
     assert!(is_managed(created.labels.as_ref()));
+}
+
+#[test]
+fn resources_and_network_reach_the_request_and_swap_adds_nothing() {
+    let created = container_config(&config(), &DockerHardening::default());
+    assert_eq!(created.image.as_deref(), Some("busybox:latest"));
+    assert_eq!(
+        created.cmd,
+        Some(vec!["sleep".to_string(), "1".to_string()])
+    );
+    assert_eq!(created.env, None, "no env is sent as none, not as empty");
+    let host = created.host_config.unwrap();
+    assert_eq!(host.memory, Some(256 << 20));
+    assert_eq!(
+        host.memory_swap, host.memory,
+        "swap must not extend the memory limit"
+    );
+    assert_eq!(host.cpu_quota, Some(50_000));
+    assert_eq!(host.network_mode.as_deref(), Some("qontain-agent"));
+    assert_eq!(
+        host.extra_hosts,
+        Some(vec!["host.docker.internal:host-gateway".to_string()])
+    );
 }
 
 #[test]
@@ -75,40 +102,71 @@ fn hardening_options_reach_the_request() {
     assert_eq!(host.cap_drop, Some(vec!["ALL".to_string()]));
 }
 
-#[test]
-fn volumes_become_structured_bind_mounts() {
-    let mounts = mounts(&config());
-    assert_eq!(mounts.len(), 2);
-    // A ':' in the path stays part of the path.
-    assert_eq!(mounts[0].source.as_deref(), Some("/srv/data:weird"));
-    assert_eq!(mounts[0].target.as_deref(), Some("/data"));
-    assert_eq!(mounts[0].read_only, Some(true));
-    assert_eq!(mounts[1].read_only, Some(false));
-    for mount in &mounts {
-        assert_eq!(mount.typ, Some(MountType::BIND));
-        let options = mount.bind_options.as_ref().unwrap();
-        assert_eq!(
-            options.propagation,
-            Some(MountBindOptionsPropagationEnum::RPRIVATE)
-        );
-    }
+#[rstest]
+#[case::read_only(0, "/srv/data:weird", "/data", true)]
+#[case::writable(1, "/srv/out", "/out", false)]
+fn volumes_become_structured_private_bind_mounts(
+    #[case] index: usize,
+    #[case] source: &str,
+    #[case] target: &str,
+    #[case] read_only: bool,
+) {
+    let mount = mounts(&config()).swap_remove(index);
+    assert_eq!(mount.typ, Some(MountType::BIND));
+    assert_eq!(
+        mount.source.as_deref(),
+        Some(source),
+        "a ':' stays part of the path"
+    );
+    assert_eq!(mount.target.as_deref(), Some(target));
+    assert_eq!(mount.read_only, Some(read_only));
+    let options = mount.bind_options.unwrap();
+    assert_eq!(
+        options.propagation,
+        Some(MountBindOptionsPropagationEnum::RPRIVATE)
+    );
+    assert_eq!(options.create_mountpoint, Some(true));
 }
 
-#[test]
-fn ports_publish_on_loopback_only() {
+#[rstest]
+#[case::tcp("80/tcp", "8080")]
+#[case::udp("53/udp", "5353")]
+fn ports_publish_on_loopback_only(#[case] key: &str, #[case] host_port: &str) {
     let bindings = port_bindings(&config());
-    let binding = &bindings["80/tcp"].as_ref().unwrap()[0];
+    let binding = &bindings[key].as_ref().unwrap()[0];
     assert_eq!(binding.host_ip.as_deref(), Some("127.0.0.1"));
-    assert_eq!(binding.host_port.as_deref(), Some("8080"));
-    assert!(exposed_ports(&config()).contains(&"80/tcp".to_string()));
+    assert_eq!(binding.host_port.as_deref(), Some(host_port));
+    assert!(exposed_ports(&config()).contains(&key.to_string()));
+}
+
+#[rstest]
+#[case::no_labels(None, false)]
+#[case::empty(Some(HashMap::new()), false)]
+#[case::someone_elses(Some(HashMap::from([("com.example".to_string(), "x".to_string())])), false)]
+#[case::ours(Some(HashMap::from([(MANAGED_LABEL.to_string(), "true".to_string())])), true)]
+fn only_labelled_containers_count_as_ours(
+    #[case] labels: Option<HashMap<String, String>>,
+    #[case] ours: bool,
+) {
+    assert_eq!(is_managed(labels.as_ref()), ours);
 }
 
 #[test]
-fn only_labelled_containers_count_as_ours() {
-    assert!(!is_managed(None));
-    assert!(!is_managed(Some(&HashMap::new())));
-    let other = HashMap::from([("com.example".to_string(), "x".to_string())]);
-    assert!(!is_managed(Some(&other)));
-    let ours = HashMap::from([(MANAGED_LABEL.to_string(), "true".to_string())]);
-    assert!(is_managed(Some(&ours)));
+fn each_agent_gets_its_own_network() {
+    assert_eq!(network_name("researcher"), "qontain-researcher");
+}
+
+#[rstest]
+#[case::named(Some("qontain0"), Some("0123456789abcdef"), Some("qontain0"))]
+#[case::derived_from_the_id(None, Some("0123456789abcdef"), Some("br-0123456789ab"))]
+#[case::short_id(None, Some("abc"), Some("br-abc"))]
+#[case::no_id(None, None, None)]
+fn a_bridge_is_named_by_its_option_or_its_id(
+    #[case] option: Option<&str>,
+    #[case] id: Option<&str>,
+    #[case] bridge: Option<&str>,
+) {
+    let options =
+        option.map(|name| HashMap::from([(BRIDGE_NAME_OPTION.to_string(), name.to_string())]));
+    assert_eq!(bridge_name(options.as_ref(), id).as_deref(), bridge);
 }

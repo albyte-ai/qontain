@@ -1,4 +1,7 @@
-use anyhow::Result;
+//! Running agents as hardened Docker containers, and the per-agent networks
+//! that keep them apart.
+
+use anyhow::{Result, anyhow, bail};
 use bollard::Docker;
 use bollard::container::LogOutput;
 use bollard::models::{
@@ -20,6 +23,19 @@ pub const MANAGED_LABEL: &str = "io.qontain.managed";
 pub const DEFAULT_PIDS_LIMIT: i64 = 256;
 /// The writable /tmp of a read-only container.
 const READONLY_TMPFS_OPTIONS: &str = "rw,nosuid,nodev,noexec,size=64m";
+const READONLY_TMPFS_PATH: &str = "/tmp";
+/// Published ports listen on the host's loopback only.
+const PUBLISH_HOST_IP: &str = "127.0.0.1";
+const DROP_ALL_CAPABILITIES: &str = "ALL";
+const NO_NEW_PRIVILEGES: &str = "no-new-privileges:true";
+const NETWORK_PREFIX: &str = "qontain-";
+const BRIDGE_DRIVER: &str = "bridge";
+/// The network option naming a bridge network's host interface.
+const BRIDGE_NAME_OPTION: &str = "com.docker.network.bridge.name";
+/// Docker names a bridge without that option `br-` and the network id's
+/// first 12 characters.
+const BRIDGE_PREFIX: &str = "br-";
+const BRIDGE_ID_LEN: usize = 12;
 
 /// Hardening beyond [`DockerContainerConfig`]; the defaults apply to every
 /// container qontain creates.
@@ -47,6 +63,7 @@ impl Default for DockerHardening {
     }
 }
 
+/// What to run: image, command, resources, ports, volumes and network.
 #[derive(Debug, Clone)]
 pub struct DockerContainerConfig {
     pub name: String,
@@ -63,6 +80,7 @@ pub struct DockerContainerConfig {
     pub extra_hosts: Vec<String>,
 }
 
+/// A container port published on the host's loopback.
 #[derive(Debug, Clone)]
 pub struct PortMapping {
     pub host_port: u16,
@@ -70,6 +88,7 @@ pub struct PortMapping {
     pub protocol: String,
 }
 
+/// A host directory bind-mounted into the container.
 #[derive(Debug, Clone)]
 pub struct VolumeMount {
     pub host_path: String,
@@ -77,26 +96,29 @@ pub struct VolumeMount {
     pub read_only: bool,
 }
 
+/// A container qontain started.
 #[derive(Debug)]
 pub struct RunningContainer {
     pub id: String,
     pub name: String,
 }
 
+/// A connection to the local Docker daemon.
 #[derive(Clone)]
 pub struct DockerBackend {
     client: Docker,
 }
 
 impl DockerBackend {
+    /// Connect to the daemon at the usual local socket, checking it answers.
     pub async fn connect() -> Result<Self> {
         let client = Docker::connect_with_local_defaults()
-            .map_err(|e| anyhow::anyhow!("Failed to connect to Docker: {}", e))?;
+            .map_err(|e| anyhow!("Failed to connect to Docker: {e}"))?;
 
         client
             .ping()
             .await
-            .map_err(|e| anyhow::anyhow!("Docker daemon not reachable: {}", e))?;
+            .map_err(|e| anyhow!("Docker daemon not reachable: {e}"))?;
 
         tracing::info!("Connected to Docker daemon");
         Ok(Self { client })
@@ -111,7 +133,7 @@ impl DockerBackend {
         let options = CreateImageOptionsBuilder::new().from_image(image).build();
         let mut progress = self.client.create_image(Some(options), None, None);
         while let Some(step) = progress.next().await {
-            step.map_err(|e| anyhow::anyhow!("Failed to pull {}: {}", image, e))?;
+            step.map_err(|e| anyhow!("Failed to pull {image}: {e}"))?;
         }
         Ok(())
     }
@@ -125,6 +147,9 @@ impl DockerBackend {
             .await
     }
 
+    /// Create and start `config` with `hardening`, first removing a stale
+    /// container of ours with the same name; one that is not ours is an
+    /// error and is left alone.
     pub async fn create_and_start_with(
         &self,
         config: &DockerContainerConfig,
@@ -142,7 +167,7 @@ impl DockerBackend {
         if let Ok(existing) = self.client.inspect_container(&config.name, None).await {
             let labels = existing.config.and_then(|c| c.labels);
             if !is_managed(labels.as_ref()) {
-                anyhow::bail!(
+                bail!(
                     "a container named '{}' already exists and was not created by qontain; \
                      remove or rename it (docker rm {}) and retry",
                     config.name,
@@ -157,12 +182,12 @@ impl DockerBackend {
             .client
             .create_container(Some(options), container_config)
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to create container '{}': {}", config.name, e))?;
+            .map_err(|e| anyhow!("Failed to create container '{}': {e}", config.name))?;
 
         self.client
             .start_container(&response.id, None::<StartContainerOptions>)
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to start container '{}': {}", config.name, e))?;
+            .map_err(|e| anyhow!("Failed to start container '{}': {e}", config.name))?;
 
         tracing::info!(
             name = %config.name,
@@ -177,6 +202,7 @@ impl DockerBackend {
         })
     }
 
+    /// Stop the container, killing it after `timeout_secs`.
     pub async fn stop(&self, container_id: &str, timeout_secs: i64) -> Result<()> {
         let t = timeout_secs.clamp(i32::MIN.into(), i32::MAX.into()) as i32;
         let options = StopContainerOptionsBuilder::new().t(t).build();
@@ -184,33 +210,31 @@ impl DockerBackend {
         self.client
             .stop_container(container_id, Some(options))
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to stop container: {}", e))?;
+            .map_err(|e| anyhow!("Failed to stop container {container_id}: {e}"))?;
 
         tracing::info!(id = %container_id, "Container stopped");
         Ok(())
     }
 
+    /// Remove the container; `force` kills it first if it runs.
     pub async fn remove(&self, container_id: &str, force: bool) -> Result<()> {
         let options = RemoveContainerOptionsBuilder::new().force(force).build();
 
         self.client
             .remove_container(container_id, Some(options))
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to remove container: {}", e))?;
+            .map_err(|e| anyhow!("Failed to remove container {container_id}: {e}"))?;
 
         Ok(())
     }
 
     /// Create an isolated bridge network for a single agent, so agents
     /// cannot reach each other by container IP. `internal: true` also cuts
-    /// off direct outbound — all egress must go through the broker via the
-    /// host gateway. Idempotent: an existing network of the same name is
+    /// off direct outbound, so all egress goes through the broker via the
+    /// host gateway. An existing network of the same name and isolation is
     /// reused. Returns the network name.
     pub async fn create_agent_network(&self, agent_name: &str, internal: bool) -> Result<String> {
-        let name = format!("qontain-{}", agent_name);
-
-        // Reuse if it already exists with the same isolation (idempotent
-        // across restarts); replace a leftover with different isolation.
+        let name = network_name(agent_name);
         if let Ok(existing) = self
             .client
             .inspect_network(&name, None::<InspectNetworkOptions>)
@@ -224,7 +248,7 @@ impl DockerBackend {
 
         let options = NetworkCreateRequest {
             name: name.clone(),
-            driver: Some("bridge".to_string()),
+            driver: Some(BRIDGE_DRIVER.to_string()),
             internal: Some(internal),
             attachable: Some(false),
             ingress: Some(false),
@@ -234,7 +258,7 @@ impl DockerBackend {
         self.client
             .create_network(options)
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to create network '{}': {}", name, e))?;
+            .map_err(|e| anyhow!("Failed to create network '{name}': {e}"))?;
 
         tracing::info!(network = %name, internal, "Created isolated agent network");
         Ok(name)
@@ -246,7 +270,7 @@ impl DockerBackend {
             .client
             .inspect_network(name, None::<InspectNetworkOptions>)
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to inspect network '{}': {}", name, e))?;
+            .map_err(|e| anyhow!("Failed to inspect network '{name}': {e}"))?;
         Ok(network
             .ipam
             .and_then(|ipam| ipam.config)
@@ -261,37 +285,31 @@ impl DockerBackend {
             .client
             .inspect_network(name, None::<InspectNetworkOptions>)
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to inspect network '{}': {}", name, e))?;
-        if let Some(bridge) = network
-            .options
-            .as_ref()
-            .and_then(|o| o.get("com.docker.network.bridge.name"))
-        {
-            return Ok(bridge.clone());
-        }
-        let id = network
-            .id
-            .ok_or_else(|| anyhow::anyhow!("network '{}' has no id", name))?;
-        Ok(format!("br-{}", &id[..id.len().min(12)]))
+            .map_err(|e| anyhow!("Failed to inspect network '{name}': {e}"))?;
+        bridge_name(network.options.as_ref(), network.id.as_deref())
+            .ok_or_else(|| anyhow!("network '{name}' has no id"))
     }
 
     pub async fn remove_network(&self, name: &str) -> Result<()> {
         self.client
             .remove_network(name)
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to remove network '{}': {}", name, e))?;
+            .map_err(|e| anyhow!("Failed to remove network '{name}': {e}"))?;
         Ok(())
     }
 
+    /// Send the container SIGKILL.
     pub async fn kill(&self, container_id: &str) -> Result<()> {
         self.client
             .kill_container(container_id, None::<KillContainerOptions>)
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to kill container: {}", e))?;
+            .map_err(|e| anyhow!("Failed to kill container {container_id}: {e}"))?;
 
         Ok(())
     }
 
+    /// The container's last `tail` lines of output, as far as they could
+    /// be read.
     pub async fn logs(&self, container_id: &str, tail: u64) -> Result<Vec<String>> {
         let options = LogsOptionsBuilder::new()
             .stdout(true)
@@ -334,6 +352,8 @@ impl DockerBackend {
         Ok(())
     }
 
+    /// Running containers, only those with `label_filter` unless it is
+    /// empty.
     pub async fn list_running(&self, label_filter: &str) -> Result<Vec<ContainerInfo>> {
         let mut filters = HashMap::new();
         filters.insert("status", vec!["running"]);
@@ -349,7 +369,7 @@ impl DockerBackend {
             .client
             .list_containers(Some(options))
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to list containers: {}", e))?;
+            .map_err(|e| anyhow!("Failed to list containers: {e}"))?;
 
         let mut result = Vec::new();
         for c in containers {
@@ -370,12 +390,13 @@ impl DockerBackend {
         Ok(result)
     }
 
+    /// The container's state, image and address.
     pub async fn inspect_container(&self, container_id: &str) -> Result<ContainerInspect> {
         let info = self
             .client
             .inspect_container(container_id, None)
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to inspect container: {}", e))?;
+            .map_err(|e| anyhow!("Failed to inspect container {container_id}: {e}"))?;
 
         let state = info.state.unwrap_or_default();
         let config = info.config.unwrap_or_default();
@@ -398,12 +419,32 @@ impl DockerBackend {
         })
     }
 
+    /// Whether a Docker daemon answers at the usual local socket.
     pub async fn is_available() -> bool {
         match Docker::connect_with_local_defaults() {
             Ok(client) => client.ping().await.is_ok(),
             Err(_) => false,
         }
     }
+}
+
+/// The network an agent's container joins.
+fn network_name(agent_name: &str) -> String {
+    format!("{NETWORK_PREFIX}{agent_name}")
+}
+
+/// A bridge network's host interface: the name it was given, else the one
+/// Docker derives from its id.
+fn bridge_name(options: Option<&HashMap<String, String>>, id: Option<&str>) -> Option<String> {
+    if let Some(bridge) = options.and_then(|o| o.get(BRIDGE_NAME_OPTION)) {
+        return Some(bridge.clone());
+    }
+    let id = id?;
+    let short = id
+        .char_indices()
+        .nth(BRIDGE_ID_LEN)
+        .map_or(id, |(end, _)| &id[..end]);
+    Some(format!("{BRIDGE_PREFIX}{short}"))
 }
 
 /// Whether a container's labels mark it as created by qontain.
@@ -447,25 +488,29 @@ fn host_config(config: &DockerContainerConfig, hardening: &DockerHardening) -> H
         network_mode: config.network_mode.clone(),
         extra_hosts: non_empty(&config.extra_hosts),
         privileged: Some(false),
-        cap_drop: Some(vec!["ALL".to_string()]),
+        cap_drop: Some(vec![DROP_ALL_CAPABILITIES.to_string()]),
         cap_add: non_empty(&hardening.cap_add),
-        security_opt: Some(vec!["no-new-privileges:true".to_string()]),
+        security_opt: Some(vec![NO_NEW_PRIVILEGES.to_string()]),
         // A real init reaps orphans and forwards signals to the agent.
         init: Some(true),
         readonly_rootfs: Some(hardening.readonly_rootfs),
-        tmpfs: hardening
-            .readonly_rootfs
-            .then(|| HashMap::from([("/tmp".to_string(), READONLY_TMPFS_OPTIONS.to_string())])),
+        tmpfs: hardening.readonly_rootfs.then(|| {
+            HashMap::from([(
+                READONLY_TMPFS_PATH.to_string(),
+                READONLY_TMPFS_OPTIONS.to_string(),
+            )])
+        }),
         ..Default::default()
     }
 }
 
+/// `port/protocol`, as Docker names a container port.
+fn port_key(port: &PortMapping) -> String {
+    format!("{}/{}", port.container_port, port.protocol)
+}
+
 fn exposed_ports(config: &DockerContainerConfig) -> Vec<String> {
-    config
-        .ports
-        .iter()
-        .map(|port| format!("{}/{}", port.container_port, port.protocol))
-        .collect()
+    config.ports.iter().map(port_key).collect()
 }
 
 fn port_bindings(config: &DockerContainerConfig) -> PortMap {
@@ -474,9 +519,9 @@ fn port_bindings(config: &DockerContainerConfig) -> PortMap {
         .iter()
         .map(|port| {
             (
-                format!("{}/{}", port.container_port, port.protocol),
+                port_key(port),
                 Some(vec![PortBinding {
-                    host_ip: Some("127.0.0.1".to_string()),
+                    host_ip: Some(PUBLISH_HOST_IP.to_string()),
                     host_port: Some(port.host_port.to_string()),
                 }]),
             )
@@ -506,6 +551,7 @@ fn mounts(config: &DockerContainerConfig) -> Vec<Mount> {
         .collect()
 }
 
+/// A running container, as listed.
 #[derive(Debug, Clone)]
 pub struct ContainerInfo {
     pub id: String,
@@ -515,6 +561,7 @@ pub struct ContainerInfo {
     pub state: String,
 }
 
+/// A container's details, as inspected.
 #[derive(Debug, Clone)]
 pub struct ContainerInspect {
     pub id: String,
