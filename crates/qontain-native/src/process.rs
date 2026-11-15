@@ -199,6 +199,11 @@ impl Process {
         }
     }
 
+    /// The process's pid.
+    pub fn pid(&self) -> libc::pid_t {
+        self.pid
+    }
+
     /// Send `signal`, unless the process has already been reaped.
     pub fn signal(&self, signal: libc::c_int) -> Result<()> {
         if self.status.is_some() {

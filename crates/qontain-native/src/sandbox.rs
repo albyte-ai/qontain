@@ -29,7 +29,7 @@
 //! forked it (PR_SET_PDEATHSIG), and the rest of the sandbox with child1.
 
 use crate::cgroup::{self, BlockDevice, Cgroup, CgroupLimits};
-use crate::child::{self, Pipe, Reporter, Stage, check};
+use crate::child::{self, Fail, Pipe, Reporter, Stage, check};
 use crate::exec::ExecPlan;
 use crate::filesystem::{self, BindMount, Layer, MountPlan, RootfsMode};
 use crate::landlock::{self, WritePolicy};
@@ -40,9 +40,17 @@ use crate::seccomp::Policy;
 use crate::view::{ViewDir, ViewPlan, VmmView};
 use anyhow::{Result, anyhow, bail};
 use std::ffi::CString;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 
+/// Where sandboxes lock their names.
+const NAME_LOCK_DIR: &str = "/run/qontain/names";
+/// The name lock directory is root's alone.
+const NAME_LOCK_DIR_MODE: u32 = 0o700;
+/// Where a VMM's process starts.
+const VMM_WORKDIR: &std::ffi::CStr = c"/";
+
+/// What a sandbox runs, and with which limits and host access.
 #[derive(Debug, Clone)]
 pub struct NativeContainerConfig {
     pub name: String,
@@ -68,6 +76,7 @@ pub struct NativeContainerConfig {
     pub vmm: Option<VmmLaunch>,
 }
 
+/// The VMM program a sandbox runs instead of an agent.
 #[derive(Debug, Clone)]
 pub struct VmmLaunch {
     pub program: String,
@@ -134,14 +143,12 @@ enum IdRange {
     Lease(IdLease),
 }
 
-/// Where sandboxes lock their names.
-const NAME_LOCK_DIR: &str = "/run/qontain/names";
-
 /// An exclusive flock on the sandbox's name, held while it lives: a second
 /// sandbox of the name would otherwise take the live one's cgroup, layer
-/// and staging directory for a dead run's leftovers. (A veth used to be
-/// the only such lock, and a sandbox without a network has none.)
-struct NameLock(#[allow(dead_code)] std::fs::File);
+/// and staging directory for a dead run's leftovers.
+struct NameLock {
+    _file: std::fs::File,
+}
 
 impl NameLock {
     fn acquire(name: &str) -> Result<Self> {
@@ -152,7 +159,7 @@ impl NameLock {
         use std::os::unix::fs::DirBuilderExt;
         std::fs::DirBuilder::new()
             .recursive(true)
-            .mode(0o700)
+            .mode(NAME_LOCK_DIR_MODE)
             .create(dir)
             .map_err(|e| anyhow!("Failed to create {}: {e}", dir.display()))?;
         let path = dir.join(name);
@@ -162,10 +169,11 @@ impl NameLock {
             .write(true)
             .open(&path)
             .map_err(|e| anyhow!("Failed to open {}: {e}", path.display()))?;
+        // SAFETY: flock on a descriptor `file` owns.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             bail!("a sandbox named {name} is already running");
         }
-        Ok(Self(file))
+        Ok(Self { _file: file })
     }
 }
 
@@ -203,30 +211,7 @@ impl NativeContainer {
     /// sandbox is killed when that thread exits.
     pub fn start_with(config: &NativeContainerConfig, options: &SandboxOptions) -> Result<Self> {
         tracing::info!(name = %config.name, "Starting native container");
-        crate::validate_name(&config.name)?;
-        let volumes: Vec<BindMount> = config
-            .volumes
-            .iter()
-            .map(|(host, container, read_only)| BindMount {
-                host_path: host.clone(),
-                container_path: container.clone(),
-                read_only: *read_only,
-            })
-            .collect();
-        for volume in &volumes {
-            filesystem::container_path_components(&volume.container_path)?;
-        }
-        network::parse_direct_destinations(&config.allowed_outbound)?;
-        if options.uid >= namespace::ID_MAP_SIZE || options.gid >= namespace::ID_MAP_SIZE {
-            bail!("workload uid/gid must be below {}", namespace::ID_MAP_SIZE);
-        }
-        if options.network == SandboxNetwork::None
-            && (!config.ports.is_empty()
-                || !config.allowed_outbound.is_empty()
-                || config.broker_port.is_some())
-        {
-            bail!("a sandbox without a network cannot publish ports, reach hosts or a broker");
-        }
+        let volumes = validate(config, options)?;
         let image_root = Path::new(&config.root_path);
         let view = view_plan(config, options)?;
         let payload = Payload::new(config, options, &volumes, view.as_ref())?;
@@ -251,8 +236,12 @@ impl NativeContainer {
             IdRange::Network(network) => IdMap::for_slot(network.slot()),
             IdRange::Lease(lease) => lease.id_map(),
         };
-        let workload_uid = id_map.host_id(options.uid).expect("uid checked above");
-        let workload_gid = id_map.host_id(options.gid).expect("gid checked above");
+        let workload_uid = id_map
+            .host_id(options.uid)
+            .expect("validate checked the uid is in the map");
+        let workload_gid = id_map
+            .host_id(options.gid)
+            .expect("validate checked the gid is in the map");
         for path in &options.vmm_owned {
             std::os::unix::fs::lchown(path, Some(workload_uid), Some(workload_gid))
                 .map_err(|e| anyhow!("cannot hand {} to the VMM: {e}", path.display()))?;
@@ -265,23 +254,7 @@ impl NativeContainer {
             .as_ref()
             .map(|_| ViewDir::create(&config.name))
             .transpose()?;
-        // A VMM keeping the host tree runs as the workload uid: its program
-        // must be reachable from there, like the root. A minimal view binds
-        // both in by their host paths; only init's pivot into the view's
-        // staging directory, beneath root-only /run/qontain/views, needs one.
-        let shadowed: Vec<PathBuf> = if let Some(dir) = &view_dir {
-            vec![dir.path().to_path_buf()]
-        } else {
-            std::iter::once(image_root.to_path_buf())
-                .chain(
-                    config
-                        .vmm
-                        .iter()
-                        .map(|vmm| PathBuf::from(&vmm.program))
-                        .filter(|program| program.is_absolute()),
-                )
-                .collect()
-        };
+        let shadowed = shadowed_paths(view_dir.as_ref().map(ViewDir::path), image_root, config);
         let mounts = MountPlan::new(
             image_root,
             layer.as_ref(),
@@ -291,6 +264,7 @@ impl NativeContainer {
             &shadowed,
         )?;
         let plan = ChildPlan {
+            // SAFETY: getpid takes no arguments and cannot fail.
             parent: unsafe { libc::getpid() },
             hostname,
             mounts,
@@ -300,46 +274,16 @@ impl NativeContainer {
             gid: options.gid,
         };
 
-        let ready = Pipe::new()?;
-        let go = Pipe::new()?;
-        let report = Pipe::new()?;
-        let pid = unsafe { libc::fork() };
-        if pid == 0 {
-            unsafe {
-                libc::close(ready.read.as_raw_fd());
-                libc::close(go.write.as_raw_fd());
-                libc::close(report.read.as_raw_fd());
+        let (process, report) = spawn(&plan, |pid| {
+            id_map.write(pid)?;
+            cgroup.add_process(pid as u32)?;
+            if let IdRange::Network(network) = &ids {
+                network.attach(pid as u32)?;
             }
-            child1(
-                &plan,
-                ready.write.as_raw_fd(),
-                go.read.as_raw_fd(),
-                Reporter::new(&report.write),
-            );
-        }
-        if pid < 0 {
-            bail!("fork failed: {}", std::io::Error::last_os_error());
-        }
-        // Kills and reaps child1 if anything below fails.
-        let process = Process::new(pid);
-        drop(ready.write);
-        drop(go.read);
-        drop(report.write);
-
-        if !child::wait_for_byte(&ready.read, child::SETUP_TIMEOUT)? {
-            return Err(reported_failure(&report.read));
-        }
-        id_map.write(pid)?;
-        cgroup.add_process(pid as u32)?;
-        if let IdRange::Network(network) = &ids {
-            network.attach(pid as u32)?;
-        }
-        if child::write_byte(go.write.as_raw_fd()).is_err() {
-            return Err(reported_failure(&report.read));
-        }
-        drop(go.write);
-        for child::Fail(stage, errno) in
-            child::collect_reports(&report.read, child::SETUP_TIMEOUT)?.into_result()?
+            Ok(())
+        })?;
+        for Fail(stage, errno) in
+            child::collect_reports(&report, child::SETUP_TIMEOUT)?.into_result()?
         {
             let error = std::io::Error::from_raw_os_error(errno);
             if stage == Stage::MountOverlay {
@@ -365,10 +309,11 @@ impl NativeContainer {
             }
             IdRange::Lease(_) => None,
         };
+        let pid = process.pid() as u32;
         tracing::info!(name = %config.name, pid, ip = %container_ip, host_uid = workload_uid, "Native container started");
         Ok(Self {
             _firewall: firewall,
-            pid: pid as u32,
+            pid,
             name: config.name.clone(),
             process,
             cgroup,
@@ -427,8 +372,107 @@ impl NativeContainer {
     }
 }
 
+/// Everything about a start that can be refused before the host changes,
+/// and the volumes as bind mounts.
+fn validate(config: &NativeContainerConfig, options: &SandboxOptions) -> Result<Vec<BindMount>> {
+    crate::validate_name(&config.name)?;
+    let volumes: Vec<BindMount> = config
+        .volumes
+        .iter()
+        .map(|(host, container, read_only)| BindMount {
+            host_path: host.clone(),
+            container_path: container.clone(),
+            read_only: *read_only,
+        })
+        .collect();
+    for volume in &volumes {
+        filesystem::container_path_components(&volume.container_path)?;
+    }
+    network::parse_direct_destinations(&config.allowed_outbound)?;
+    if options.uid >= namespace::ID_MAP_SIZE || options.gid >= namespace::ID_MAP_SIZE {
+        bail!("workload uid/gid must be below {}", namespace::ID_MAP_SIZE);
+    }
+    let wants_network = !config.ports.is_empty()
+        || !config.allowed_outbound.is_empty()
+        || config.broker_port.is_some();
+    if options.network == SandboxNetwork::None && wants_network {
+        bail!("a sandbox without a network cannot publish ports, reach hosts or a broker");
+    }
+    Ok(volumes)
+}
+
+/// The host paths the payload must reach by their host path from beneath
+/// directories it cannot search. A VMM keeping the host tree runs as the
+/// workload uid: its program must be reachable from there, like the root.
+/// A minimal view binds both in by their host paths; only init's pivot into
+/// the view's staging directory, beneath root-only /run/qontain/views,
+/// needs one.
+fn shadowed_paths(
+    view_dir: Option<&Path>,
+    image_root: &Path,
+    config: &NativeContainerConfig,
+) -> Vec<PathBuf> {
+    if let Some(dir) = view_dir {
+        return vec![dir.to_path_buf()];
+    }
+    std::iter::once(image_root.to_path_buf())
+        .chain(
+            config
+                .vmm
+                .iter()
+                .map(|vmm| PathBuf::from(&vmm.program))
+                .filter(|program| program.is_absolute()),
+        )
+        .collect()
+}
+
+/// Fork child1, wait until it is ready, run `host_side` (maps, cgroup,
+/// veth) and let it go. Returns the process, which kills and reaps child1
+/// if anything after the fork fails, and the report pipe to collect.
+fn spawn(
+    plan: &ChildPlan,
+    host_side: impl FnOnce(libc::pid_t) -> Result<()>,
+) -> Result<(Process, OwnedFd)> {
+    let ready = Pipe::new()?;
+    let go = Pipe::new()?;
+    let report = Pipe::new()?;
+    // SAFETY: the child only runs child1, which makes async-signal-safe
+    // calls on data prepared before the fork, and never returns.
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        // SAFETY: closes this process's copies of the parent's ends.
+        unsafe {
+            libc::close(ready.read.as_raw_fd());
+            libc::close(go.write.as_raw_fd());
+            libc::close(report.read.as_raw_fd());
+        }
+        child1(
+            plan,
+            ready.write.as_raw_fd(),
+            go.read.as_raw_fd(),
+            Reporter::new(&report.write),
+        );
+    }
+    if pid < 0 {
+        bail!("fork failed: {}", std::io::Error::last_os_error());
+    }
+    let process = Process::new(pid);
+    drop(ready.write);
+    drop(go.read);
+    drop(report.write);
+
+    if !child::wait_for_byte(&ready.read, child::SETUP_TIMEOUT)? {
+        return Err(reported_failure(&report.read));
+    }
+    host_side(pid)?;
+    if child::write_byte(go.write.as_raw_fd()).is_err() {
+        return Err(reported_failure(&report.read));
+    }
+    Ok((process, report.read))
+}
+
 /// The error a child reported before exiting, or a generic one.
-fn reported_failure(report: &std::os::fd::OwnedFd) -> anyhow::Error {
+fn reported_failure(report: &OwnedFd) -> anyhow::Error {
     match child::collect_reports(report, child::SETUP_TIMEOUT) {
         Ok(reports) => match reports.fatal {
             Some(fail) => child::describe(fail),
@@ -534,20 +578,7 @@ impl Payload {
                 landlock,
             });
         }
-        // Writable volumes are mounted beneath the root, so the root's rule
-        // covers them; listing their host paths keeps that true if the VMM
-        // ever reaches them by their host path.
-        let writable: Vec<PathBuf> = std::iter::once(PathBuf::from(&config.root_path))
-            .chain(
-                volumes
-                    .iter()
-                    .filter(|v| !v.read_only)
-                    .map(|v| PathBuf::from(&v.host_path)),
-            )
-            .chain(landlock::vmm_device_paths().iter().map(|p| p.to_path_buf()))
-            .chain(options.vmm_writable.iter().cloned())
-            .collect();
-        let landlock = WritePolicy::new(&writable)?;
+        let landlock = WritePolicy::new(&vmm_writable_paths(config, options, volumes))?;
         if landlock.is_none() {
             tracing::warn!(
                 name = %config.name,
@@ -559,6 +590,28 @@ impl Payload {
             landlock,
         })
     }
+}
+
+/// What a VMM keeping the host tree may write: its guest root, its writable
+/// volumes, its devices and the caller's extra paths. Writable volumes are
+/// mounted beneath the root, so the root's rule covers them; listing their
+/// host paths keeps that true if the VMM ever reaches them by their host
+/// path.
+fn vmm_writable_paths(
+    config: &NativeContainerConfig,
+    options: &SandboxOptions,
+    volumes: &[BindMount],
+) -> Vec<PathBuf> {
+    std::iter::once(PathBuf::from(&config.root_path))
+        .chain(
+            volumes
+                .iter()
+                .filter(|v| !v.read_only)
+                .map(|v| PathBuf::from(&v.host_path)),
+        )
+        .chain(landlock::vmm_device_paths().iter().map(|p| p.to_path_buf()))
+        .chain(options.vmm_writable.iter().cloned())
+        .collect()
 }
 
 /// Everything the children need, prepared before fork.
@@ -573,28 +626,36 @@ struct ChildPlan {
     gid: u32,
 }
 
-/// Child1: runs after the first fork and never returns.
-fn child1(plan: &ChildPlan, ready: RawFd, go: RawFd, reporter: Reporter) -> ! {
-    let r = &reporter;
+/// Exit at once if the parent that forked this process is gone: the
+/// parent-death signal armed just before would never come.
+fn exit_unless_parent_is(parent: libc::pid_t) {
+    // SAFETY: both calls take integers only.
     unsafe {
         libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-        if libc::getppid() != plan.parent {
+        if libc::getppid() != parent {
             child::exit_now(child::EXIT_SETUP_FAILED);
         }
     }
+}
+
+/// Child1: runs after the first fork and never returns.
+fn child1(plan: &ChildPlan, ready: RawFd, go: RawFd, reporter: Reporter) -> ! {
+    let r = &reporter;
+    exit_unless_parent_is(plan.parent);
     child::close_fds_except([ready, go, reporter.fd()]);
-    unsafe {
-        check(
-            libc::unshare(libc::CLONE_NEWNS),
-            Stage::UnshareMountNamespace,
-        )
-        .unwrap_or_else(|f| r.fail(f));
-    }
+    // SAFETY: unshare takes flags only.
+    check(
+        unsafe { libc::unshare(libc::CLONE_NEWNS) },
+        Stage::UnshareMountNamespace,
+    )
+    .unwrap_or_else(|f| r.fail(f));
     filesystem::make_mounts_private().unwrap_or_else(|f| r.fail(f));
     plan.mounts.mount_host_side(r).unwrap_or_else(|f| r.fail(f));
     if let Some(view) = &plan.view {
         view.mount_host_side().unwrap_or_else(|f| r.fail(f));
     }
+    // SAFETY: unshare takes flags; the hostname is a buffer of the length
+    // passed.
     unsafe {
         check(
             libc::unshare(namespace::NAMESPACE_FLAGS),
@@ -607,17 +668,15 @@ fn child1(plan: &ChildPlan, ready: RawFd, go: RawFd, reporter: Reporter) -> ! {
         )
         .unwrap_or_else(|f| r.fail(f));
     }
-    child::write_byte(ready).unwrap_or_else(|e| r.fail(child::Fail(Stage::SignalReady, e)));
+    child::write_byte(ready).unwrap_or_else(|e| r.fail(Fail(Stage::SignalReady, e)));
     // The parent closes the pipe instead of writing if it gives up.
-    child::read_byte(go).unwrap_or_else(|e| r.fail(child::Fail(Stage::WaitForParent, e)));
+    child::read_byte(go).unwrap_or_else(|e| r.fail(Fail(Stage::WaitForParent, e)));
     namespace::become_namespace_root().unwrap_or_else(|f| r.fail(f));
+    // Changing uid cleared the parent-death signal: re-arm it.
+    exit_unless_parent_is(plan.parent);
+    // SAFETY: closes the two handshake pipes, which nothing uses any more;
+    // unshare takes flags only.
     unsafe {
-        // Changing uid cleared the parent-death signal: re-arm it, then make
-        // sure the parent did not die before that.
-        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-        if libc::getppid() != plan.parent {
-            child::exit_now(child::EXIT_SETUP_FAILED);
-        }
         libc::close(ready);
         libc::close(go);
         // We are now in the agent's cgroup, which becomes the namespace root.
@@ -627,18 +686,19 @@ fn child1(plan: &ChildPlan, ready: RawFd, go: RawFd, reporter: Reporter) -> ! {
     // Init cannot see child1's pid from inside the PID namespace, so it
     // checks this pipe instead: child1 holds the write end until it dies.
     let mut lifeline = [0; 2];
-    unsafe {
-        check(
-            libc::pipe2(lifeline.as_mut_ptr(), libc::O_CLOEXEC),
-            Stage::Fork,
-        )
-    }
+    // SAFETY: `lifeline` has room for both descriptors.
+    check(
+        unsafe { libc::pipe2(lifeline.as_mut_ptr(), libc::O_CLOEXEC) },
+        Stage::Fork,
+    )
     .unwrap_or_else(|f| r.fail(f));
     process::supervise(reporter, || init(plan, reporter, lifeline))
 }
 
 /// PID 1 of the sandbox.
 fn init(plan: &ChildPlan, reporter: Reporter, [lifeline, child1_end]: [RawFd; 2]) -> ! {
+    // SAFETY: closes init's copy of child1's end; the rest take integers or
+    // a valid pollfd.
     unsafe {
         libc::close(child1_end);
         libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
@@ -668,7 +728,8 @@ fn run_payload(plan: &ChildPlan, reporter: Reporter) -> ! {
     process::reset_signals_for_exec();
     // A new session has no controlling terminal, so TIOCSTI cannot inject
     // keystrokes into the terminal qontain was started from.
-    unsafe { check(libc::setsid(), Stage::Setsid) }.unwrap_or_else(|f| r.fail(f));
+    // SAFETY: setsid takes no arguments.
+    check(unsafe { libc::setsid() }, Stage::Setsid).unwrap_or_else(|f| r.fail(f));
     namespace::become_workload_user(plan.uid, plan.gid).unwrap_or_else(|f| r.fail(f));
     match &plan.payload {
         Payload::Agent {
@@ -676,16 +737,14 @@ fn run_payload(plan: &ChildPlan, reporter: Reporter) -> ! {
             workdir,
             seccomp,
         } => {
-            unsafe { check(libc::chdir(workdir.as_ptr()), Stage::Chdir) }
-                .unwrap_or_else(|f| r.fail(f));
+            chdir(workdir).unwrap_or_else(|f| r.fail(f));
             seccomp
                 .apply_after_fork()
-                .unwrap_or_else(|e| r.fail(child::Fail(Stage::Seccomp, e)));
+                .unwrap_or_else(|e| r.fail(Fail(Stage::Seccomp, e)));
             r.fail(exec.exec())
         }
         Payload::Vmm { exec, landlock } => {
-            unsafe { check(libc::chdir(c"/".as_ptr()), Stage::Chdir) }
-                .unwrap_or_else(|f| r.fail(f));
+            chdir(VMM_WORKDIR).unwrap_or_else(|f| r.fail(f));
             if let Some(policy) = landlock {
                 policy.apply_after_fork().unwrap_or_else(|f| r.fail(f));
             }
@@ -694,31 +753,10 @@ fn run_payload(plan: &ChildPlan, reporter: Reporter) -> ! {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_live_sandbox_name_cannot_be_taken_twice() {
-        let dir = std::env::temp_dir().join(format!("qontain-names-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let held = NameLock::acquire_in(&dir, "agent").unwrap();
-        let err = NameLock::acquire_in(&dir, "agent")
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(err.contains("already running"), "{err}");
-        NameLock::acquire_in(&dir, "other").unwrap();
-        drop(held);
-        // A process another test forks shares the lock until it execs.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while NameLock::acquire_in(&dir, "agent").is_err() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "a released name is never free again"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+fn chdir(dir: &std::ffi::CStr) -> Result<(), Fail> {
+    // SAFETY: `dir` is NUL-terminated.
+    check(unsafe { libc::chdir(dir.as_ptr()) }, Stage::Chdir).map(|_| ())
 }
+
+#[cfg(test)]
+mod tests;
