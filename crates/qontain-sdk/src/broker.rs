@@ -1,3 +1,7 @@
+//! The broker client: brokered tool calls, wire messages to other agents,
+//! and egress URLs.
+
+use reqwest::header::CONTENT_TYPE;
 use serde::Serialize;
 use serde_json::Value;
 use std::time::Duration;
@@ -7,7 +11,11 @@ pub const TOKEN_ENV: &str = "QONTAIN_BROKER_TOKEN";
 /// Carries the broker token, leaving `Authorization` to the agent's own
 /// API keys.
 pub const TOKEN_HEADER: &str = "x-qontain-token";
+/// How long a request may take unless [`Broker::with_timeout`] says otherwise.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+/// The error `type` of a refusal by the broker's policy.
 const DENIAL_TYPE: &str = "qontain_egress_denied";
+const JSON: &str = "application/json";
 
 /// Why the broker refused or could not complete a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +60,7 @@ impl DenialKind {
     }
 }
 
+/// Why a broker request failed.
 #[derive(Debug)]
 pub enum BrokerError {
     /// The broker's policy refused the request.
@@ -111,10 +120,13 @@ pub struct Broker {
 }
 
 impl Broker {
+    /// A client for the broker at `url`, sending `token` (if not empty) in
+    /// [`TOKEN_HEADER`], with the [`DEFAULT_TIMEOUT`].
     pub fn new(url: &str, token: Option<String>) -> Self {
-        Self::with_timeout(url, token, Duration::from_secs(60))
+        Self::with_timeout(url, token, DEFAULT_TIMEOUT)
     }
 
+    /// As [`Broker::new`], with each request limited to `timeout`.
     pub fn with_timeout(url: &str, token: Option<String>, timeout: Duration) -> Self {
         Self {
             url: url.trim_end_matches('/').to_string(),
@@ -126,6 +138,8 @@ impl Broker {
         }
     }
 
+    /// The broker qontain set up for this agent: [`BROKER_ENV`] and
+    /// [`TOKEN_ENV`].
     pub fn from_env() -> Result<Self, BrokerError> {
         let url = std::env::var(BROKER_ENV)
             .ok()
@@ -134,6 +148,7 @@ impl Broker {
         Ok(Self::new(&url, std::env::var(TOKEN_ENV).ok()))
     }
 
+    /// The broker's base URL, without a trailing slash.
     pub fn url(&self) -> &str {
         &self.url
     }
@@ -170,7 +185,7 @@ impl Broker {
         let mut request = self
             .client
             .post(format!("{}{}", self.url, path))
-            .header("content-type", "application/json")
+            .header(CONTENT_TYPE, JSON)
             .body(body);
         if let Some(token) = &self.token {
             request = request.header(TOKEN_HEADER, token);

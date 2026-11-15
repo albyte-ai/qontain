@@ -1,169 +1,198 @@
 use axum::Router;
-use axum::http::{HeaderMap, StatusCode};
-use axum::routing::post;
+use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::response::IntoResponse;
 use qontain_sdk::{Broker, BrokerError, DenialKind};
+use rstest::rstest;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
-/// (path, x-qontain-token, authorization, content-type, raw body)
-type Seen = Arc<
-    Mutex<
-        Vec<(
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Vec<u8>,
-        )>,
-    >,
->;
-
-fn denial(status: u16, message: &str) -> (u16, Value) {
-    (
-        status,
-        json!({"error": {"type": "qontain_egress_denied", "message": message, "detail": {"status": status}}}),
-    )
+/// One request the fake broker received.
+#[derive(Debug, Clone)]
+struct Received {
+    path: String,
+    token: Option<String>,
+    authorization: Option<String>,
+    content_type: Option<String>,
+    body: Vec<u8>,
 }
 
-/// Answers POST /tools/{name} from `replies`, recording each request.
-async fn fake_broker(replies: Vec<(&'static str, (u16, Value))>) -> (String, Seen) {
-    let seen: Seen = Arc::default();
-    let mut router = Router::new();
-    for (path, (status, body)) in replies {
-        let seen = seen.clone();
-        router = router.route(
-            path,
-            post(move |headers: HeaderMap, payload: axum::body::Bytes| {
-                let seen = seen.clone();
-                let body = body.clone();
-                async move {
-                    let header =
-                        |name: &str| headers.get(name).map(|v| v.to_str().unwrap().to_string());
-                    seen.lock().unwrap().push((
-                        path.to_string(),
-                        header("x-qontain-token"),
-                        header("authorization"),
-                        header("content-type"),
-                        payload.to_vec(),
-                    ));
-                    (StatusCode::from_u16(status).unwrap(), axum::Json(body))
-                }
-            }),
-        );
-    }
+type Log = Arc<Mutex<Vec<Received>>>;
+
+/// A broker answering every POST with `status` and the raw `body`,
+/// recording each request.
+async fn fake_broker(status: u16, body: &'static [u8]) -> (String, Log) {
+    let log: Log = Arc::default();
+    let seen = log.clone();
+    let router = Router::new().fallback(
+        move |uri: Uri, headers: HeaderMap, payload: axum::body::Bytes| {
+            let seen = seen.clone();
+            async move {
+                let header =
+                    |name: &str| headers.get(name).map(|v| v.to_str().unwrap().to_string());
+                seen.lock().unwrap().push(Received {
+                    path: uri.path().to_string(),
+                    token: header("x-qontain-token"),
+                    authorization: header("authorization"),
+                    content_type: header("content-type"),
+                    body: payload.to_vec(),
+                });
+                (StatusCode::from_u16(status).unwrap(), body).into_response()
+            }
+        },
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    (url, seen)
+    (url, log)
+}
+
+fn only(log: &Log) -> Received {
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 1, "{log:?}");
+    log[0].clone()
 }
 
 #[tokio::test]
-async fn call_tool_and_send_post_json_with_the_broker_token() {
-    let (url, seen) = fake_broker(vec![
-        ("/tools/web-search", (200, json!({"hits": 3}))),
-        ("/channels/findings", (200, json!({"ack": true}))),
-    ])
-    .await;
+async fn tool_calls_post_json_with_the_broker_token_and_no_authorization() {
+    let (url, log) = fake_broker(200, br#"{"hits": 3}"#).await;
     let broker = Broker::new(&url, Some("secret".into()));
-
     let hits = broker
         .call_tool("web-search", &json!({"q": "rust"}))
         .await
         .unwrap();
     assert_eq!(hits, json!({"hits": 3}));
-    let ack = broker.send("findings", &json!({"n": 1})).await.unwrap();
+    let request = only(&log);
+    assert_eq!(request.path, "/tools/web-search");
+    assert_eq!(request.token.as_deref(), Some("secret"));
+    assert_eq!(
+        request.authorization, None,
+        "Authorization stays the agent's"
+    );
+    assert_eq!(request.content_type.as_deref(), Some("application/json"));
+    assert_eq!(request.body, br#"{"q":"rust"}"#);
+}
+
+#[tokio::test]
+async fn messages_go_to_their_channel_and_return_the_reply() {
+    let (url, log) = fake_broker(200, br#"{"ack": true}"#).await;
+    let ack = Broker::new(&url, None)
+        .send("findings", &json!({"n": 1}))
+        .await
+        .unwrap();
     assert_eq!(ack, json!({"ack": true}));
+    assert_eq!(only(&log).path, "/channels/findings");
+}
 
-    let seen = seen.lock().unwrap();
-    assert_eq!(seen[0].0, "/tools/web-search");
-    assert_eq!(seen[0].1.as_deref(), Some("secret"));
-    assert_eq!(seen[0].2, None, "Authorization stays free for the agent");
+#[rstest]
+#[case::unreserved("a-Z_0.9~", "a-Z_0.9~")]
+#[case::space_and_slash("a b/c", "a%20b%2Fc")]
+#[case::query_and_fragment("x?y#z", "x%3Fy%23z")]
+#[case::utf8("caf\u{e9}", "caf%C3%A9")]
+#[tokio::test]
+async fn tool_and_channel_names_are_one_path_segment(#[case] name: &str, #[case] encoded: &str) {
+    let (url, log) = fake_broker(204, b"").await;
+    Broker::new(&url, None).call_tool(name, &()).await.unwrap();
+    assert_eq!(only(&log).path, format!("/tools/{encoded}"));
+}
+
+#[tokio::test]
+async fn an_empty_token_sends_no_token_header_and_no_arguments_send_null() {
+    let (url, log) = fake_broker(204, b"").await;
+    let reply = Broker::new(&url, Some(String::new()))
+        .call_tool("t", &())
+        .await
+        .unwrap();
+    assert_eq!(reply, Value::Null, "an empty reply is null");
+    let request = only(&log);
+    assert_eq!(request.token, None);
+    assert_eq!(request.body, b"null");
+}
+
+#[tokio::test]
+async fn a_reply_that_is_not_json_is_returned_as_text() {
+    let (url, _) = fake_broker(200, b"plain \xff text").await;
+    let reply = Broker::new(&url, None).call_tool("t", &()).await.unwrap();
+    assert_eq!(reply, Value::String("plain \u{fffd} text".into()));
+}
+
+#[rstest]
+#[case::auth(401, DenialKind::Auth)]
+#[case::policy(403, DenialKind::Policy)]
+#[case::replay_divergence(409, DenialKind::ReplayDivergence)]
+#[case::replay_exhausted(410, DenialKind::ReplayExhausted)]
+#[case::schema(422, DenialKind::Schema)]
+#[case::budget(429, DenialKind::Budget)]
+#[case::tool_unavailable(501, DenialKind::ToolUnavailable)]
+#[case::upstream(502, DenialKind::Upstream)]
+#[case::unavailable(503, DenialKind::Unavailable)]
+#[case::unknown_status(418, DenialKind::Other)]
+#[tokio::test]
+async fn broker_denials_carry_their_kind_status_message_and_detail(
+    #[case] status: u16,
+    #[case] kind: DenialKind,
+) {
+    let body = json!({"error": {"type": "qontain_egress_denied", "message": "no",
+                                "detail": {"status": status}}});
+    let body: &'static [u8] = serde_json::to_vec(&body).unwrap().leak();
+    let (url, _) = fake_broker(status, body).await;
+    let err = Broker::new(&url, None)
+        .call_tool("t", &())
+        .await
+        .unwrap_err();
+    assert_eq!(err.denial(), Some(kind));
+    let BrokerError::Denied {
+        status: got,
+        message,
+        detail,
+        ..
+    } = &err
+    else {
+        panic!("expected a denial, got {err:?}");
+    };
+    assert_eq!((*got, message.as_str()), (status, "no"));
+    assert_eq!(detail, &Some(json!({"status": status})));
     assert_eq!(
-        serde_json::from_slice::<Value>(&seen[0].4).unwrap(),
-        json!({"q": "rust"})
+        err.to_string(),
+        format!("broker denied ({kind:?}): no (HTTP {status})")
     );
 }
 
+#[rstest]
+#[case::other_error_type(br#"{"error": {"type": "not_found", "message": "nope"}}"#, "nope")]
+#[case::text(b"bad gateway", "bad gateway")]
+#[case::json_without_message(br#"{"oops": 1}"#, r#"{"oops":1}"#)]
 #[tokio::test]
-async fn no_token_sends_no_token_header_and_no_args_send_null() {
-    let (url, seen) = fake_broker(vec![("/tools/t", (200, Value::Null))]).await;
-    assert_eq!(
-        Broker::new(&url, Some(String::new()))
-            .call_tool("t", &())
-            .await
-            .unwrap(),
-        Value::Null
-    );
-    let seen = seen.lock().unwrap();
-    assert_eq!((&seen[0].1, &seen[0].2), (&None, &None));
-    assert_eq!(seen[0].3.as_deref(), Some("application/json"));
-    assert_eq!(seen[0].4, b"null");
-}
-
-#[tokio::test]
-async fn broker_denials_carry_their_kind_status_and_detail() {
-    let cases = [
-        ("/tools/a", 401, DenialKind::Auth),
-        ("/tools/b", 403, DenialKind::Policy),
-        ("/tools/c", 410, DenialKind::ReplayExhausted),
-        ("/tools/c2", 409, DenialKind::ReplayDivergence),
-        ("/tools/d", 422, DenialKind::Schema),
-        ("/tools/e", 429, DenialKind::Budget),
-        ("/tools/f", 501, DenialKind::ToolUnavailable),
-        ("/tools/g", 502, DenialKind::Upstream),
-        ("/tools/h", 503, DenialKind::Unavailable),
-        ("/tools/i", 418, DenialKind::Other),
-    ];
-    let (url, _) = fake_broker(
-        cases
-            .iter()
-            .map(|&(path, status, _)| (path, denial(status, "no")))
-            .collect(),
-    )
-    .await;
-    let broker = Broker::new(&url, None);
-    for (path, status, kind) in cases {
-        let name = path.rsplit('/').next().unwrap();
-        match broker.call_tool(name, &()).await {
-            Err(BrokerError::Denied {
-                kind: k,
-                status: s,
-                message,
-                detail,
-            }) => {
-                assert_eq!((k, s, message.as_str()), (kind, status, "no"), "{path}");
-                assert_eq!(detail, Some(json!({"status": status})));
-            }
-            other => panic!("{path}: expected a denial, got {other:?}"),
-        }
-    }
-}
-
-#[tokio::test]
-async fn errors_that_are_not_broker_denials_keep_their_status() {
-    let (url, _) = fake_broker(vec![(
-        "/tools/x",
-        (
-            404,
-            json!({"error": {"type": "not_found", "message": "nope"}}),
-        ),
-    )])
-    .await;
+async fn errors_that_are_not_broker_denials_keep_their_status_and_message(
+    #[case] body: &'static [u8],
+    #[case] message: &str,
+) {
+    let (url, _) = fake_broker(404, body).await;
     let err = Broker::new(&url, None)
         .call_tool("x", &())
         .await
         .unwrap_err();
     assert_eq!(err.denial(), None);
-    assert!(matches!(err, BrokerError::Status { status: 404, ref message } if message == "nope"));
+    assert!(
+        matches!(&err, BrokerError::Status { status: 404, message: m } if m == message),
+        "{err:?}"
+    );
+    assert_eq!(err.to_string(), format!("{message} (HTTP 404)"));
 }
 
 #[tokio::test]
-async fn unreachable_broker_is_a_transport_error() {
-    let err = Broker::new("http://127.0.0.1:1", None)
+async fn an_unreachable_broker_is_a_transport_error() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let err = Broker::new(&url, None)
         .call_tool("t", &())
         .await
         .unwrap_err();
     assert!(matches!(err, BrokerError::Transport(_)), "{err:?}");
+    assert!(
+        err.to_string().starts_with("broker request failed: "),
+        "{err}"
+    );
 }
 
 #[tokio::test]
@@ -171,8 +200,8 @@ async fn a_broker_that_never_answers_is_a_transport_error() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let _hold = tokio::spawn(async move {
-        let _conn = listener.accept().await;
-        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        let _connection = listener.accept().await;
+        std::future::pending::<()>().await;
     });
     let err = Broker::with_timeout(&url, None, std::time::Duration::from_millis(200))
         .call_tool("t", &())
@@ -181,8 +210,42 @@ async fn a_broker_that_never_answers_is_a_transport_error() {
     assert!(matches!(err, BrokerError::Transport(_)), "{err:?}");
 }
 
+#[tokio::test]
+async fn a_reply_cut_off_mid_body_is_a_transport_error() {
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut connection, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 4096];
+        let _ = tokio::io::AsyncReadExt::read(&mut connection, &mut request).await;
+        connection
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\npartial")
+            .await
+            .unwrap();
+    });
+    let err = Broker::new(&url, None)
+        .call_tool("t", &())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, BrokerError::Transport(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn arguments_that_cannot_be_json_are_refused_before_sending() {
+    let (url, log) = fake_broker(200, b"").await;
+    let mut not_json = std::collections::HashMap::new();
+    not_json.insert(vec![1u8], 1);
+    let err = Broker::new(&url, None)
+        .call_tool("t", &not_json)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, BrokerError::Transport(_)), "{err:?}");
+    assert!(log.lock().unwrap().is_empty());
+}
+
 #[test]
-fn egress_urls_and_trailing_slashes() {
+fn egress_urls_reach_the_host_through_the_broker() {
     let broker = Broker::new("http://169.254.169.253/", None);
     assert_eq!(broker.url(), "http://169.254.169.253");
     assert_eq!(
@@ -191,10 +254,23 @@ fn egress_urls_and_trailing_slashes() {
     );
 }
 
+/// The only test in this binary that touches the environment.
 #[test]
-fn from_env_without_a_broker_explains_why() {
-    // Only this test touches QONTAIN_BROKER in this binary.
+fn from_env_reads_the_broker_and_token_and_explains_a_missing_broker() {
+    // SAFETY: no other test in this binary reads or writes the environment.
+    unsafe {
+        std::env::set_var("QONTAIN_BROKER", "http://broker/");
+        std::env::set_var("QONTAIN_BROKER_TOKEN", "t");
+    }
+    assert_eq!(Broker::from_env().unwrap().url(), "http://broker");
+    // SAFETY: as above.
     unsafe { std::env::remove_var("QONTAIN_BROKER") };
     let err = Broker::from_env().unwrap_err();
-    assert!(err.to_string().contains("QONTAIN_BROKER is not set"));
+    assert!(matches!(err, BrokerError::NotConfigured));
+    assert_eq!(
+        err.to_string(),
+        "QONTAIN_BROKER is not set; is this agent running under qontain with a broker?"
+    );
+    // SAFETY: as above.
+    unsafe { std::env::remove_var("QONTAIN_BROKER_TOKEN") };
 }
