@@ -122,15 +122,14 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Built as the runner user, so only the test binaries run as root.
       - run: cargo test -p qontain-native --no-run
-      - run: cargo test --test native_test --no-run
       - name: Sandbox and VMM confinement (root)
         run: |
           sudo -E env PATH="$PATH" QONTAIN_REQUIRE_PRIVILEGED_TESTS=1 \
             cargo test -p qontain-native --test sandbox_root --test vmm_view_root -- --test-threads=1
-      - name: Native backend (root)
+      - name: Agent cgroups (root)
         run: |
           sudo -E env PATH="$PATH" QONTAIN_REQUIRE_PRIVILEGED_TESTS=1 \
-            cargo test --test native_test -- --test-threads=1
+            cargo test -p qontain-native --test cgroup -- --test-threads=1
       - name: Hand target/ back to the runner user for the cache
         if: always()
         run: sudo chown -R "$(id -u):$(id -g)" target
@@ -144,18 +143,22 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: docker info
       # The tests skip without a daemon; here one must be there.
-      - run: cargo test --features docker --test docker_integration_test -- --nocapture 2>&1 | tee docker-tests.log
+      - run: |
+          set -o pipefail
+          { cargo test -p qontain-docker --test container -- --nocapture
+            cargo test --features docker --test runtime_container -- --nocapture
+          } 2>&1 | tee docker-tests.log
       - name: Fail if any docker test skipped
         run: |
           if grep -q '^SKIP' docker-tests.log; then
             echo "::error title=Docker tests skipped::$(grep '^SKIP' docker-tests.log | sort -u | tr '\n' ' ')"
             exit 1
           fi
-      - run: cargo test --features docker --test docker_firewall_root --no-run
+      - run: cargo test --features docker --test runtime_backend_docker_host_firewall --no-run
       - name: Docker host firewall guard (root)
         run: |
           sudo -E env PATH="$PATH" QONTAIN_REQUIRE_PRIVILEGED_TESTS=1 \
-            cargo test --features docker --test docker_firewall_root
+            cargo test --features docker --test runtime_backend_docker_host_firewall
       - name: Hand target/ back to the runner user for the cache
         if: always()
         run: sudo chown -R "$(id -u):$(id -g)" target
