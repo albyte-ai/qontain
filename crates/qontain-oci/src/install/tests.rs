@@ -44,3 +44,24 @@ fn concurrent_installs_fill_once() {
     });
     assert_eq!(fills.into_inner(), 1);
 }
+
+#[rstest::rstest]
+#[case::the_root("/", "install target has no parent")]
+#[case::dotdot("a/..", "install target has no name")]
+fn a_target_that_is_not_a_named_directory_is_an_error(#[case] target: &str, #[case] reason: &str) {
+    let err = install_dir(Path::new(target), |_| panic!("filled")).unwrap_err();
+    assert_eq!(err.to_string(), reason);
+}
+
+#[test]
+fn a_file_in_the_way_of_the_target_fails_the_install_and_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("rootfs");
+    std::fs::write(&target, b"in the way").unwrap();
+    let err = install_dir(&target, |_| Ok(())).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!("cannot install {}", target.display())
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"in the way");
+}

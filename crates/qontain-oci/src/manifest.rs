@@ -12,6 +12,10 @@ pub const DOCKER_MANIFEST_LIST: &str = "application/vnd.docker.distribution.mani
 /// Configs larger than this are not image configs.
 pub(crate) const MAX_CONFIG_BYTES: u64 = 16 << 20;
 const MAX_LAYERS: usize = 1000;
+const CONFIG_MEDIA_TYPES: [&str; 2] = [
+    "application/vnd.docker.container.image.v1+json",
+    "application/vnd.oci.image.config.v1+json",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -134,10 +138,6 @@ impl ImageManifest {
                 self.layers.len()
             )));
         }
-        const CONFIG_MEDIA_TYPES: [&str; 2] = [
-            "application/vnd.docker.container.image.v1+json",
-            "application/vnd.oci.image.config.v1+json",
-        ];
         if !CONFIG_MEDIA_TYPES.contains(&self.config.media_type.as_str()) {
             return Err(invalid(format!(
                 "Unexpected config media type: {}",

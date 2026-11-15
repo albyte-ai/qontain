@@ -23,6 +23,8 @@ pub struct Registry {
     pub tamper: bool,
     /// Serve blobs without a content length.
     pub chunked: bool,
+    /// Send only the first byte of each blob, then break the connection.
+    pub broken: bool,
     /// Answer every /v2 request with this status.
     pub fail: Option<u16>,
     /// Demand a bearer token issued only for user:pass.
@@ -154,6 +156,22 @@ async fn handle(
         if reg.tamper {
             blob.push(0);
         }
+        if reg.broken {
+            use tokio_stream::StreamExt;
+            let first = Bytes::copy_from_slice(&blob[..1]);
+            // Yielding between the first byte and the error lets hyper send
+            // the head and that byte before the connection breaks.
+            let chunks = tokio_stream::iter([Some(first), None]).then(|chunk| async move {
+                match chunk {
+                    Some(bytes) => Ok(bytes),
+                    None => {
+                        tokio::task::yield_now().await;
+                        Err(std::io::Error::other("connection lost"))
+                    }
+                }
+            });
+            return Body::from_stream(chunks).into_response();
+        }
         if reg.chunked {
             let chunks: Vec<Result<Bytes, std::io::Error>> = blob
                 .chunks(64 << 10)
@@ -180,7 +198,7 @@ async fn handle(
 pub struct Server {
     pub host: String,
     pub state: Shared,
-    task: tokio::task::JoinHandle<()>,
+    task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl Server {
@@ -191,11 +209,13 @@ impl Server {
             .with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let task = Some(tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap()
+        }));
         Self {
             host: format!("127.0.0.1:{port}"),
             state,
-            task,
+            task: std::sync::Mutex::new(task),
         }
     }
 
@@ -205,8 +225,9 @@ impl Server {
 
     /// Stop listening, so the next request fails to connect.
     pub async fn stop(&self) {
-        self.task.abort();
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let task = self.task.lock().unwrap().take().expect("server running");
+        task.abort();
+        let _ = task.await;
     }
 }
 
@@ -250,6 +271,14 @@ pub fn raw_layer(entries: &[(&str, u8, &str)]) -> Vec<u8> {
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     encoder.write_all(&out).unwrap();
     encoder.finish().unwrap()
+}
+
+/// Serve `app` on 127.0.0.1 and a free port; its `host:port`.
+pub async fn serve(app: axum::Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    host
 }
 
 pub fn files_in(dir: &std::path::Path) -> Vec<String> {

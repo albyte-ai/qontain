@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+/// Where a store keeps its reference index, under its root.
+pub(crate) const INDEX_DIR: &str = "index";
+
 pub(crate) struct RefIndex {
     dir: PathBuf,
 }

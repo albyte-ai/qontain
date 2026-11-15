@@ -1,4 +1,4 @@
-use crate::digest::validate_digest;
+use crate::digest::{is_digest, validate_digest};
 use crate::error::invalid;
 use anyhow::Result;
 
@@ -42,7 +42,7 @@ impl ImageReference {
             Some((repository, tag)) => (repository.to_string(), Some(tag.to_string())),
             None => (rest, None),
         };
-        if let Some(legacy) = tag.as_deref().filter(|t| t.starts_with("sha256:")) {
+        if let Some(legacy) = tag.as_deref().filter(|t| is_digest(t)) {
             if digest.is_some() {
                 return Err(invalid(format!("Invalid image reference: {image:?}")));
             }

@@ -2,7 +2,7 @@
 //! against their digest before they become visible; corrupt entries found
 //! on read are deleted so the next pull fetches them again.
 
-use crate::digest::{hex, validate_digest};
+use crate::digest::{digest_of, hex_of, sha256_digest};
 use crate::error::integrity;
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
@@ -11,20 +11,25 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
+/// Where a store keeps its blobs, under its root.
+pub(crate) const BLOBS_DIR: &str = "blobs";
+/// The directory under the blob root holding sha256 blobs.
+const SHA256_DIR: &str = "sha256";
+
 pub(crate) struct BlobStore {
     dir: PathBuf,
 }
 
 impl BlobStore {
     pub fn new(root: &Path) -> Result<Self> {
-        let dir = root.join("sha256");
-        std::fs::create_dir_all(&dir)?;
+        let dir = root.join(SHA256_DIR);
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("cannot create {}", dir.display()))?;
         Ok(Self { dir })
     }
 
     pub fn path(&self, digest: &str) -> Result<PathBuf> {
-        validate_digest(digest)?;
-        Ok(self.dir.join(&digest["sha256:".len()..]))
+        Ok(self.dir.join(hex_of(digest)?))
     }
 
     /// The blob's path if it is present and intact; a corrupt copy is
@@ -35,19 +40,21 @@ impl BlobStore {
             return Ok(None);
         };
         let mut hasher = Sha256::new();
-        io::copy(&mut file, &mut HashWriter(&mut hasher))?;
-        if format!("sha256:{}", hex(&hasher.finalize())) == digest {
+        io::copy(&mut file, &mut hasher).with_context(|| format!("cannot read blob {digest}"))?;
+        if digest_of(hasher) == digest {
             return Ok(Some(path));
         }
         tracing::warn!(%digest, "cached blob is corrupt; removing it");
-        std::fs::remove_file(&path)?;
+        std::fs::remove_file(&path)
+            .with_context(|| format!("cannot remove corrupt blob {digest}"))?;
         Ok(None)
     }
 
     /// A writer whose bytes become a blob on `finish`; at most `cap` bytes.
     pub fn writer(&self, cap: u64) -> Result<BlobWriter> {
         Ok(BlobWriter {
-            file: NamedTempFile::new_in(&self.dir)?,
+            file: NamedTempFile::new_in(&self.dir)
+                .with_context(|| format!("cannot create a blob in {}", self.dir.display()))?,
             hasher: Sha256::new(),
             len: 0,
             cap,
@@ -67,14 +74,17 @@ impl BlobStore {
         let path = self.path(digest)?;
         let file = File::open(&path).with_context(|| format!("missing blob {digest}"))?;
         let mut data = Vec::new();
-        file.take(cap + 1).read_to_end(&mut data)?;
+        file.take(cap.saturating_add(1))
+            .read_to_end(&mut data)
+            .with_context(|| format!("cannot read blob {digest}"))?;
         if data.len() as u64 > cap {
             return Err(integrity(format!(
                 "blob {digest} is larger than {cap} bytes"
             )));
         }
-        if crate::digest::sha256_digest(&data) != digest {
-            std::fs::remove_file(&path)?;
+        if sha256_digest(&data) != digest {
+            std::fs::remove_file(&path)
+                .with_context(|| format!("cannot remove corrupt blob {digest}"))?;
             return Err(integrity(format!(
                 "local blob {digest} was corrupt and has been removed"
             )));
@@ -93,13 +103,13 @@ pub(crate) struct BlobWriter {
 
 impl BlobWriter {
     pub fn push(&mut self, data: &[u8]) -> Result<()> {
-        if self.len + data.len() as u64 > self.cap {
+        if self.len.saturating_add(data.len() as u64) > self.cap {
             return Err(integrity(format!(
                 "blob is larger than its declared {} bytes",
                 self.cap
             )));
         }
-        self.file.write_all(data)?;
+        self.file.write_all(data).context("cannot write blob")?;
         self.hasher.update(data);
         self.len += data.len() as u64;
         Ok(())
@@ -107,10 +117,13 @@ impl BlobWriter {
 
     /// Persist under the digest of what was written.
     pub fn finish(mut self) -> Result<(String, u64, PathBuf)> {
-        self.file.flush()?;
-        let digest = format!("sha256:{}", hex(&self.hasher.finalize()));
-        let path = self.dir.join(&digest["sha256:".len()..]);
-        self.file.persist(&path).map_err(|e| e.error)?;
+        self.file.flush().context("cannot write blob")?;
+        let digest = digest_of(self.hasher);
+        let path = self.dir.join(hex_of(&digest)?);
+        self.file
+            .persist(&path)
+            .map_err(|e| e.error)
+            .with_context(|| format!("cannot store blob {digest}"))?;
         Ok((digest, self.len, path))
     }
 
@@ -123,7 +136,7 @@ impl BlobWriter {
                 self.len
             )));
         }
-        let actual = format!("sha256:{}", hex(&self.hasher.clone().finalize()));
+        let actual = digest_of(self.hasher.clone());
         if actual != expected {
             return Err(integrity(format!(
                 "blob {expected} does not match its digest (got {actual})"
@@ -141,19 +154,6 @@ impl Write for BlobWriter {
 
     fn flush(&mut self) -> io::Result<()> {
         self.file.flush()
-    }
-}
-
-struct HashWriter<'a>(&'a mut Sha256);
-
-impl Write for HashWriter<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.update(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }
 

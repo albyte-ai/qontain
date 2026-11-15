@@ -51,6 +51,23 @@ const PARENT_DIR_MODE: RawMode = 0o755;
 /// Mode of a regular file being extracted, until its own mode is applied.
 const NEW_FILE_MODE: RawMode = 0o600;
 const WHITEOUT_PREFIX: &[u8] = b".wh.";
+/// A directory the host names, such as the root itself.
+const OPEN_DIR: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::CLOEXEC);
+/// A directory inside the image: a symlink there is not a directory.
+const OPEN_DIR_NOFOLLOW: OFlags = OPEN_DIR.union(OFlags::NOFOLLOW);
+/// A file inside the image, for reading: a symlink there fails with ELOOP.
+const OPEN_FILE_NOFOLLOW: OFlags = OFlags::RDONLY
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+/// A new file inside the image: anything already there, a symlink
+/// included, fails with EEXIST instead of being written through.
+const CREATE_NEW_FILE: OFlags = OFlags::WRONLY
+    .union(OFlags::CREATE)
+    .union(OFlags::EXCL)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
 /// What follows [`WHITEOUT_PREFIX`] in an opaque whiteout's name.
 const OPAQUE_WHITEOUT: &str = ".wh..opq";
 
@@ -488,13 +505,8 @@ pub struct Rootfs {
 
 impl Rootfs {
     pub fn open(path: &Path) -> Result<Self> {
-        let fd = rustix::fs::openat(
-            CWD,
-            path,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .with_context(|| format!("cannot open {}", path.display()))?;
+        let fd = rustix::fs::openat(CWD, path, OPEN_DIR, Mode::empty())
+            .with_context(|| format!("cannot open {}", path.display()))?;
         Ok(Self {
             fd,
             confined: false,
@@ -511,13 +523,8 @@ impl Rootfs {
         let dir = self
             .dir(parent)?
             .with_context(|| format!("{} does not exist", path.display()))?;
-        let fd = rustix::fs::openat(
-            &dir,
-            name.as_os_str(),
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .with_context(|| format!("cannot open {}", path.display()))?;
+        let fd = rustix::fs::openat(&dir, name.as_os_str(), OPEN_FILE_NOFOLLOW, Mode::empty())
+            .with_context(|| format!("cannot open {}", path.display()))?;
         Ok(File::from(fd))
     }
 
@@ -569,12 +576,7 @@ impl Rootfs {
     }
 
     fn walk(&self, parts: &[OsString], create: bool) -> Result<Option<OwnedFd>> {
-        let mut stack = vec![rustix::fs::openat(
-            &self.fd,
-            ".",
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?];
+        let mut stack = vec![rustix::fs::openat(&self.fd, ".", OPEN_DIR, Mode::empty())?];
         let mut pending: VecDeque<OsString> = parts.iter().cloned().collect();
         let mut hops = 0;
         while let Some(name) = pending.pop_front() {
@@ -635,12 +637,7 @@ impl Rootfs {
 }
 
 fn open_dir_nofollow(dir: BorrowedFd<'_>, name: &OsStr) -> rustix::io::Result<OwnedFd> {
-    rustix::fs::openat(
-        dir,
-        name,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
+    rustix::fs::openat(dir, name, OPEN_DIR_NOFOLLOW, Mode::empty())
 }
 
 fn kind_at(dir: BorrowedFd<'_>, name: &OsStr) -> Result<Option<FileType>> {
@@ -668,7 +665,7 @@ fn create_file(dir: BorrowedFd<'_>, name: &OsStr) -> Result<File> {
     let fd = rustix::fs::openat(
         dir,
         name,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        CREATE_NEW_FILE,
         Mode::from_raw_mode(NEW_FILE_MODE),
     )?;
     Ok(File::from(fd))

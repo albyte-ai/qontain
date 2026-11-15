@@ -3,7 +3,9 @@ mod common;
 use common::{GZIP_LAYER, OCI_MANIFEST, Server};
 use qontain_oci::distribution::Credentials;
 use qontain_oci::{AgentImageStore, OciError};
+use rstest::rstest;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 
 fn creds() -> Option<Credentials> {
     Some(Credentials {
@@ -70,6 +72,13 @@ async fn build_push_pull_round_trip() {
     let other = tempfile::tempdir().unwrap();
     let fresh = AgentImageStore::new(other.path()).unwrap();
     assert_eq!(fresh.pull(&remote, creds()).await.unwrap(), digest);
+    let gets = server.reg().blob_gets.values().sum::<usize>();
+    assert_eq!(fresh.pull(&remote, creds()).await.unwrap(), digest);
+    assert_eq!(
+        server.reg().blob_gets.values().sum::<usize>(),
+        gets,
+        "blobs it has are not fetched again"
+    );
     let image = fresh.resolve(&remote).unwrap().unwrap();
     assert_eq!(fresh.config(&image).unwrap(), config);
 
@@ -234,41 +243,40 @@ async fn serve_app_layer(server: &Server, tag: &str, layer: Vec<u8>) {
     reg.manifest(tag, &serde_json::to_vec(&manifest).unwrap());
 }
 
+/// A layer path `{outside}` stands for a directory outside every store.
+#[rstest]
+#[case::dotdot(&[("../x", b'0', "")])]
+#[case::parent_symlink(&[("h", b'2', "{outside}"), ("h/x", b'0', "")])]
+#[case::whiteout(&[(".wh.keep", b'0', "")])]
+#[case::absolute_symlink(&[("link", b'2', "/etc/shadow")])]
+#[case::climbing_symlink(&[("a/link", b'2', "../../x")])]
 #[tokio::test]
-async fn app_layers_with_traversal_symlink_or_whiteout_tricks_are_rejected() {
+async fn app_layers_with_traversal_symlink_or_whiteout_tricks_are_rejected(
+    #[case] entries: &[(&str, u8, &str)],
+) {
     let server = authed().await;
     let sentinel = tempfile::tempdir().unwrap();
     std::fs::write(sentinel.path().join("keep"), "x").unwrap();
-    let outside = sentinel.path().to_str().unwrap().to_string();
-    let tricks: Vec<(&str, Vec<u8>)> = vec![
-        ("dotdot", common::raw_layer(&[("../x", b'0', "")])),
-        (
-            "parent-symlink",
-            common::raw_layer(&[("h", b'2', &outside), ("h/x", b'0', "")]),
-        ),
-        ("whiteout", common::raw_layer(&[(".wh.keep", b'0', "")])),
-        (
-            "abs-symlink",
-            common::raw_layer(&[("link", b'2', "/etc/shadow")]),
-        ),
-        (
-            "up-symlink",
-            common::raw_layer(&[("a/link", b'2', "../../x")]),
-        ),
-    ];
+    let outside = sentinel.path().to_str().unwrap();
+    let entries: Vec<(&str, u8, String)> = entries
+        .iter()
+        .map(|&(path, kind, link)| (path, kind, link.replace("{outside}", outside)))
+        .collect();
+    let entries: Vec<(&str, u8, &str)> = entries
+        .iter()
+        .map(|(p, k, l)| (*p, *k, l.as_str()))
+        .collect();
+    serve_app_layer(&server, "trick", common::raw_layer(&entries)).await;
     let dir = tempfile::tempdir().unwrap();
     let store = AgentImageStore::new(dir.path()).unwrap();
-    for (tag, layer) in tricks {
-        serve_app_layer(&server, tag, layer).await;
-        let reference = format!("{}/team/agent:{tag}", server.host);
-        store.pull(&reference, creds()).await.unwrap();
-        let image = store.resolve(&reference).unwrap().unwrap();
-        let err = store.app_dir(&image).unwrap_err();
-        assert!(
-            matches!(OciError::find(&err), Some(OciError::Invalid(_))),
-            "{tag}: {err:#}"
-        );
-    }
+    let reference = format!("{}/team/agent:trick", server.host);
+    store.pull(&reference, creds()).await.unwrap();
+    let image = store.resolve(&reference).unwrap().unwrap();
+    let err = store.app_dir(&image).unwrap_err();
+    assert!(
+        matches!(OciError::find(&err), Some(OciError::Invalid(_))),
+        "{err:#}"
+    );
     assert!(
         common::files_in(&dir.path().join("apps"))
             .iter()
@@ -287,8 +295,118 @@ fn build_refuses_symlinks_out_of_the_context() {
         .unwrap()
         .build("agent:1", b"{}", ctx.path())
         .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "passwd links to /etc/passwd, outside the build context"
+    );
+}
+
+#[test]
+fn build_ships_symlinks_inside_the_context_and_skips_special_files() {
+    let ctx = context();
+    std::os::unix::fs::symlink("agent.py", ctx.path().join("main")).unwrap();
+    std::os::unix::net::UnixListener::bind(ctx.path().join("agent.sock")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = AgentImageStore::new(dir.path()).unwrap();
+    store.build("agent:1", b"{}", ctx.path()).unwrap();
+    let image = store.resolve("agent:1").unwrap().unwrap();
+    let app = store.app_dir(&image).unwrap();
+    assert_eq!(
+        std::fs::read_link(app.join("main")).unwrap(),
+        Path::new("agent.py")
+    );
+    assert!(!app.join("agent.sock").exists());
+}
+
+#[test]
+fn build_reports_a_context_it_cannot_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing");
+    let err = AgentImageStore::new(dir.path())
+        .unwrap()
+        .build("agent:1", b"{}", &missing)
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!("cannot read build context {}", missing.display())
+    );
+}
+
+#[tokio::test]
+async fn pushing_an_image_that_was_never_built_says_how_to_build_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = AgentImageStore::new(dir.path())
+        .unwrap()
+        .push("agent:9", "127.0.0.1:1/team/agent:9", None)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "no local image agent:9; run `qontain build` first"
+    );
+}
+
+/// A store with `agent:1` built, and the digest of its layer blob.
+fn built() -> (tempfile::TempDir, AgentImageStore, String) {
+    let ctx = context();
+    let dir = tempfile::tempdir().unwrap();
+    let store = AgentImageStore::new(dir.path()).unwrap();
+    store.build("agent:1", b"{}", ctx.path()).unwrap();
+    let layer = store.resolve("agent:1").unwrap().unwrap().manifest.layers[0]
+        .digest
+        .clone();
+    (dir, store, layer)
+}
+
+fn remove_blob(dir: &tempfile::TempDir, digest: &str) {
+    std::fs::remove_file(
+        dir.path()
+            .join("blobs/sha256")
+            .join(&digest["sha256:".len()..]),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn pushing_an_image_whose_blob_is_gone_names_the_blob() {
+    let server = authed().await;
+    let (dir, store, layer) = built();
+    remove_blob(&dir, &layer);
+    let err = store
+        .push("agent:1", &format!("{}/team/agent:1", server.host), creds())
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), format!("missing blob {layer}"));
+}
+
+#[test]
+fn extracting_an_image_whose_layer_is_gone_names_the_blob() {
+    let (dir, store, layer) = built();
+    let image = store.resolve("agent:1").unwrap().unwrap();
+    remove_blob(&dir, &layer);
+    let err = store.app_dir(&image).unwrap_err();
+    assert_eq!(err.to_string(), format!("missing blob {layer}"));
+}
+
+#[tokio::test]
+async fn pull_rejects_a_manifest_that_is_not_json() {
+    let server = authed().await;
+    server.reg().manifest("broken", b"{");
+    let dir = tempfile::tempdir().unwrap();
+    let err = AgentImageStore::new(dir.path())
+        .unwrap()
+        .pull(&format!("{}/team/agent:broken", server.host), creds())
+        .await
+        .unwrap_err();
     assert!(
-        err.to_string().contains("outside the build context"),
+        matches!(OciError::find(&err), Some(OciError::Invalid(_))),
+        "{err:#}"
+    );
+    assert!(
+        err.to_string().starts_with(&format!(
+            "{}/team/agent:broken is not a qontain agent image: ",
+            server.host
+        )),
         "{err:#}"
     );
 }

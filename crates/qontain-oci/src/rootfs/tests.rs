@@ -746,6 +746,7 @@ fn app_layers_do_not_resolve_parent_symlinks_that_leave_the_root(#[case] path: &
 #[case::parent_of_the_root("link", "..", true)]
 #[case::absolute("link", "/etc", true)]
 #[case::down_then_up("link", "a/../../x", true)]
+#[case::down_and_back("link", "a/../x", false)]
 fn symlinks_escape_when_their_target_leaves_the_root_lexically(
     #[case] link: &str,
     #[case] target: &str,
@@ -868,4 +869,140 @@ fn mount_points_are_created_inside_the_root_through_absolute_symlinks() {
     assert!(w.root.join("probe").is_dir());
     assert!(w.root.join("srv/a/b").is_dir());
     w.assert_host_untouched();
+}
+
+#[test]
+fn a_layer_of_exactly_the_entry_limit_is_extracted() {
+    let w = World::new();
+    let options = ExtractOptions {
+        max_entries: 3,
+        ..ExtractOptions::image()
+    };
+    w.apply_with(
+        &[
+            E::File("a", b"", 0o644),
+            E::File("b", b"", 0o644),
+            E::File("c", b"", 0o644),
+        ],
+        options,
+    )
+    .unwrap();
+    assert!(w.has("c"));
+}
+
+#[test]
+fn files_that_exactly_fill_the_byte_limit_are_extracted() {
+    let w = World::new();
+    let options = ExtractOptions {
+        max_bytes: 8,
+        ..ExtractOptions::image()
+    };
+    w.apply_with(
+        &[E::File("a", b"1234", 0o644), E::File("b", b"5678", 0o644)],
+        options,
+    )
+    .unwrap();
+    assert_eq!(fs::read(w.root.join("b")).unwrap(), b"5678");
+}
+
+#[test]
+fn a_file_larger_than_the_metadata_window_is_extracted() {
+    let w = World::new();
+    let big = vec![b'x'; (MAX_ENTRY_METADATA_BYTES * 3) as usize];
+    w.apply(&[E::File("big", &big, 0o644), E::File("after", b"a", 0o644)])
+        .unwrap();
+    assert_eq!(
+        fs::metadata(w.root.join("big")).unwrap().len(),
+        big.len() as u64
+    );
+    assert!(w.has("after"));
+}
+
+#[test]
+fn a_rootfs_must_be_a_directory() {
+    let w = World::new();
+    let file = w.host.join("etc/passwd");
+    let err = Rootfs::open(&file).err().unwrap();
+    assert!(
+        message(&err).starts_with(&format!("cannot open {}", file.display())),
+        "{err:#}"
+    );
+}
+
+#[test]
+fn a_new_file_is_never_opened_over_an_existing_entry() {
+    let w = World::new();
+    let passwd = w.host.join("etc/passwd");
+    std::os::unix::fs::symlink(&passwd, w.root.join("link")).unwrap();
+    fs::write(w.root.join("file"), b"old").unwrap();
+    let root = Rootfs::open(&w.root).unwrap();
+    for name in ["link", "file"] {
+        let err = create_file(root.fd.as_fd(), OsStr::new(name)).unwrap_err();
+        assert!(message(&err).contains("File exists"), "{name}: {err:#}");
+    }
+    assert_eq!(fs::read(w.root.join("file")).unwrap(), b"old");
+    w.assert_host_untouched();
+}
+
+#[rstest]
+#[case::file("file", Errno::NOTDIR)]
+#[case::symlink_to_a_directory("link", Errno::NOTDIR)]
+fn only_a_real_directory_opens_as_one(#[case] name: &str, #[case] errno: Errno) {
+    let w = World::new();
+    fs::write(w.root.join("file"), b"").unwrap();
+    fs::create_dir(w.root.join("dir")).unwrap();
+    std::os::unix::fs::symlink("dir", w.root.join("link")).unwrap();
+    let root = Rootfs::open(&w.root).unwrap();
+    assert!(open_dir_nofollow(root.fd.as_fd(), OsStr::new("dir")).is_ok());
+    assert_eq!(
+        open_dir_nofollow(root.fd.as_fd(), OsStr::new(name)).err(),
+        Some(errno)
+    );
+}
+
+#[test]
+fn a_directory_replaced_by_a_relative_symlink_leaves_the_link_target_alone() {
+    let w = World::new();
+    w.apply(&[E::Dir("target", 0o755)]).unwrap();
+    w.apply(&[
+        E::Dir("becomes_link", 0o500),
+        E::Symlink("becomes_link", "target"),
+        E::Dir("becomes_file", 0o500),
+        E::File("becomes_file", b"f", 0o644),
+    ])
+    .unwrap();
+    let mode = |p: &str| fs::symlink_metadata(w.root.join(p)).unwrap().mode() & 0o7777;
+    assert_eq!(mode("target"), 0o755);
+    assert_eq!(mode("becomes_file"), 0o644);
+}
+
+/// A chain of `links` symlinks ending at a directory: l0 -> l1 -> ... -> dir.
+fn symlink_chain(links: usize) -> Vec<(String, String)> {
+    (0..links)
+        .map(|i| {
+            let next = if i + 1 == links {
+                "dir".to_string()
+            } else {
+                format!("l{}", i + 1)
+            };
+            (format!("l{i}"), next)
+        })
+        .collect()
+}
+
+#[rstest]
+#[case::at_the_limit(MAX_SYMLINK_HOPS, true)]
+#[case::past_the_limit(MAX_SYMLINK_HOPS + 1, false)]
+fn paths_resolve_through_at_most_the_symlink_hop_limit(
+    #[case] links: usize,
+    #[case] resolves: bool,
+) {
+    let w = World::new();
+    let chain = symlink_chain(links);
+    let mut entries = vec![E::Dir("dir", 0o755)];
+    entries.extend(chain.iter().map(|(link, target)| E::Symlink(link, target)));
+    w.apply(&entries).unwrap();
+    let result = w.apply(&[E::File("l0/x", b"x", 0o644)]);
+    assert_eq!(result.is_ok(), resolves, "{result:?}");
+    assert_eq!(w.has("dir/x"), resolves);
 }
