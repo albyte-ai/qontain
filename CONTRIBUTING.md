@@ -45,8 +45,8 @@ the MSRV CI job builds with it.
 
 ## Property, snapshot, fuzz and load tests
 
-- Property tests (`tests/property_*.rs`, proptest) run with `cargo test`;
-  `PROPTEST_CASES=4096` runs many more cases, as the nightly workflow does.
+- Property tests (proptest) run with `cargo test`; `PROPTEST_CASES=4096`
+  runs many more cases, as the nightly workflow does.
 - Snapshots (`tests/snapshots`, insta) cover CLI help, `qontain events`
   output and spec errors. After an intended change, review and accept the
   new output with `cargo insta review` (or `INSTA_UPDATE=always cargo test`

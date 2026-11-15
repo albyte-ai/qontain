@@ -86,9 +86,10 @@ jobs:
         env:
           PROPTEST_CASES: ${{ inputs.proptest_cases || '4096' }}
         run: |
-          cargo test --release --lib property_tests
-          cargo test --release --test property_allowlist_test --test property_budget_test \
-            --test property_credentials_test
+          cargo test --release --lib network::broker::attribution::tests
+          cargo test --release --test network_broker_host --test network_broker_attribution \
+            --test network_broker_credentials --test network_provider_endpoints \
+            --test property_budget_test
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:

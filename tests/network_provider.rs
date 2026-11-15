@@ -1,15 +1,27 @@
-//! Recorded provider responses (tests/fixtures/providers, written by hand
-//! from each API's documented response shapes) relayed through the broker:
-//! each must be metered to exactly these token counts and this cost, and
-//! reach the agent byte for byte. A change in what a fixture is charged is
-//! a metering regression unless the price table changed on purpose.
+//! Provider response shapes and model ids. Recorded provider responses
+//! (tests/fixtures/providers, written by hand from each API's documented
+//! response shapes) relayed through the broker must be metered to exactly
+//! these token counts and this cost, and reach the agent byte for byte. A
+//! change in what a fixture is charged is a metering regression unless the
+//! price table changed on purpose.
 
-use qontain::network::broker::{AgentPolicy, EgressBroker};
-use qontain::state::events::{EventKind, EventLog};
-use qontain::state::usage::UsageStore;
+mod common {
+    pub mod network;
+}
+
+use common::network::{AGENT, RunningBroker, loopback_policy, serve_upstream, wait_until};
+use qontain::network::broker::AgentPolicy;
+use qontain::network::provider::{normalize_model, price_for};
+use qontain::state::events::EventKind;
+use rstest::rstest;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::Duration;
+
+const FIXTURE_DIR: &str = "tests/fixtures/providers";
+/// The request header naming the fixture the upstream answers with.
+const FIXTURE_HEADER: &str = "x-fixture";
+/// The upstream sends a fixture in pieces this size, so usage arrives split
+/// across reads as it does from a real upstream.
+const UPSTREAM_CHUNK: usize = 97;
 
 struct Fixture {
     file: &'static str,
@@ -136,150 +148,130 @@ const FIXTURES: &[Fixture] = &[
 ];
 
 fn fixture_bytes(file: &str) -> Vec<u8> {
-    std::fs::read(format!("tests/fixtures/providers/{file}")).unwrap()
+    let path = format!("{FIXTURE_DIR}/{file}");
+    std::fs::read(&path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"))
 }
 
-/// Serves the fixture named in `x-fixture`, in small chunks so usage
-/// arrives split across reads as it does from a real upstream.
+/// Serves the fixture named in [`FIXTURE_HEADER`].
 async fn fixture_upstream() -> SocketAddr {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let app = axum::Router::new().fallback(|headers: axum::http::HeaderMap| async move {
-        let file = headers["x-fixture"].to_str().unwrap().to_string();
+    let router = axum::Router::new().fallback(|headers: axum::http::HeaderMap| async move {
+        let file = headers[FIXTURE_HEADER]
+            .to_str()
+            .expect("a fixture name")
+            .to_string();
         let content_type = if file.ends_with(".sse") {
             "text/event-stream"
         } else {
             "application/json"
         };
         let chunks: Vec<Result<Vec<u8>, std::io::Error>> = fixture_bytes(&file)
-            .chunks(97)
+            .chunks(UPSTREAM_CHUNK)
             .map(|c| Ok(c.to_vec()))
             .collect();
-        axum::response::Response::builder()
-            .header("content-type", content_type)
-            .body(axum::body::Body::from_stream(futures_util::stream::iter(
-                chunks,
-            )))
-            .unwrap()
+        (
+            [("content-type", content_type)],
+            axum::body::Body::from_stream(futures_util::stream::iter(chunks)),
+        )
     });
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    addr
+    serve_upstream(router).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn recorded_provider_responses_are_metered_exactly() {
-    let dir = tempfile::tempdir().unwrap();
+async fn recorded_provider_responses_are_metered_exactly_and_relayed_intact() {
     let upstream = fixture_upstream().await;
-    let mut broker = EgressBroker::new_insecure_for_tests(
-        UsageStore::with_path(dir.path().join("usage.json")).unwrap(),
-    );
     let mut hosts: Vec<&str> = FIXTURES.iter().map(|f| f.host).collect();
     hosts.dedup();
-    for host in &hosts {
-        broker = broker.with_test_resolution(host, upstream);
-    }
-    let log = Arc::new(EventLog::create_at("fixtures", dir.path().join("events.jsonl")).unwrap());
-    broker.attach_event_log(log).await;
-    broker
-        .try_register(AgentPolicy {
-            agent_name: "metered".into(),
-            source_ips: vec!["127.0.0.1".into()],
-            allowed_hosts: hosts
-                .iter()
-                .map(|h| format!("{h}:{}", upstream.port()))
-                .collect(),
-            budget: Some(
-                serde_json::from_value(serde_json::json!({
-                    "max_tokens": 100_000_000u64,
-                    "max_cost_usd": 1000.0,
-                }))
-                .unwrap(),
-            ),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    let usage = UsageStore::with_path(dir.path().join("usage.json")).unwrap();
-    let (addr, bound) = broker
-        .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .await
-        .unwrap();
-    tokio::spawn(async move {
-        let _ = bound.serve().await;
-    });
+    let allowed: Vec<String> = hosts
+        .iter()
+        .map(|h| format!("{h}:{}", upstream.port()))
+        .collect();
+    let policy = AgentPolicy {
+        budget: Some(
+            serde_json::from_value(serde_json::json!({
+                "max_tokens": 100_000_000u64,
+                "max_cost_usd": 1000.0,
+            }))
+            .expect("a budget"),
+        ),
+        ..loopback_policy(AGENT, &allowed)
+    };
+    let broker = RunningBroker::start(vec![policy], |mut b| {
+        for host in &hosts {
+            b = b.with_test_resolution(host, upstream);
+        }
+        b
+    })
+    .await;
 
     let client = reqwest::Client::new();
     let mut failures = Vec::new();
     for (i, f) in FIXTURES.iter().enumerate() {
-        let before = usage.current("metered");
+        let before = broker.usage(AGENT);
         let response = client
-            .post(format!(
-                "http://{addr}/egress/{}:{}/{}",
-                f.host,
-                upstream.port(),
-                f.path
-            ))
-            .header("x-fixture", f.file)
+            .post(broker.egress_url(&format!("{}:{}", f.host, upstream.port()), f.path))
+            .header(FIXTURE_HEADER, f.file)
             .body(r#"{"max_tokens":64}"#)
             .send()
             .await
-            .unwrap();
+            .expect("send through the broker");
         assert_eq!(response.status(), 200, "{}", f.file);
-        let body = response.bytes().await.unwrap();
-        assert_eq!(
-            body,
-            fixture_bytes(f.file),
+        let body = response.bytes().await.expect("read the response");
+        assert!(
+            body == fixture_bytes(f.file),
             "{} was not relayed intact",
             f.file
         );
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while usage.current("metered").requests <= before.requests {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "{} never metered",
-                f.file
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        let after = usage.current("metered");
-        let got = (
+        wait_until(&format!("{} is metered", f.file), || {
+            broker.usage(AGENT).requests > before.requests
+        })
+        .await;
+        let after = broker.usage(AGENT);
+        let charged = (
             after.prompt_tokens - before.prompt_tokens,
             after.completion_tokens - before.completion_tokens,
             after.cost_usd - before.cost_usd,
         );
-        let event = EventLog::read_at(&dir.path().join("events.jsonl"))
-            .unwrap()
+        let event = broker
+            .events()
             .into_iter()
             .filter(|e| e.kind == EventKind::Egress)
             .nth(i)
-            .unwrap();
-        let metering = event.detail["metering"].as_str().unwrap_or("").to_string();
-        if got.0 != f.prompt_tokens
-            || got.1 != f.completion_tokens
-            || (got.2 - f.cost_usd).abs() > 1e-12
+            .expect("an egress event per fixture");
+        let metering = event.detail["metering"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        if charged.0 != f.prompt_tokens
+            || charged.1 != f.completion_tokens
+            || (charged.2 - f.cost_usd).abs() > 1e-12
             || metering != "metered"
         {
             failures.push(format!(
                 "{}: charged {} + {} tokens, ${:.10} ({metering}); expected {} + {}, ${:.10}",
-                f.file, got.0, got.1, got.2, f.prompt_tokens, f.completion_tokens, f.cost_usd
+                f.file,
+                charged.0,
+                charged.1,
+                charged.2,
+                f.prompt_tokens,
+                f.completion_tokens,
+                f.cost_usd
             ));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Every fixture file is listed above, so none is silently skipped.
 #[test]
-fn every_fixture_is_checked() {
+fn every_fixture_on_disk_is_checked() {
     let mut on_disk = Vec::new();
-    for provider in std::fs::read_dir("tests/fixtures/providers").unwrap() {
-        let provider = provider.unwrap();
-        for file in std::fs::read_dir(provider.path()).unwrap() {
+    for provider in std::fs::read_dir(FIXTURE_DIR).expect("list the fixture directory") {
+        let provider = provider.expect("a provider directory");
+        for file in std::fs::read_dir(provider.path()).expect("list a provider's fixtures") {
             on_disk.push(format!(
                 "{}/{}",
                 provider.file_name().to_string_lossy(),
-                file.unwrap().file_name().to_string_lossy()
+                file.expect("a fixture").file_name().to_string_lossy()
             ));
         }
     }
@@ -287,4 +279,26 @@ fn every_fixture_is_checked() {
     let mut listed: Vec<String> = FIXTURES.iter().map(|f| f.file.to_string()).collect();
     listed.sort();
     assert_eq!(on_disk, listed);
+}
+
+#[rstest]
+#[case::anthropic_snapshot_date("claude-3-5-sonnet-20241022", "claude-3-5-sonnet")]
+#[case::latest_alias("claude-3-5-sonnet-latest", "claude-3-5-sonnet")]
+#[case::sonnet_4_5_snapshot("claude-sonnet-4-5-20250929", "claude-sonnet-4-5")]
+#[case::opus_4_1_snapshot("claude-opus-4-1-20250805", "claude-opus-4-1")]
+#[case::haiku_3_5_snapshot("claude-3-5-haiku-20241022", "claude-3-5-haiku")]
+#[case::bedrock_model_id("anthropic.claude-3-5-sonnet-20240620-v1:0", "claude-3-5-sonnet")]
+#[case::bedrock_cross_region_profile(
+    "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+    "claude-sonnet-4-5"
+)]
+#[case::vertex_version("claude-opus-4-5@20251101", "claude-opus-4-5")]
+#[case::upper_case("Claude-Haiku-4-5", "claude-haiku-4-5")]
+#[case::openai_snapshot_date("gpt-4o-2024-08-06", "gpt-4o")]
+#[case::openai_mini_snapshot_date("gpt-4o-mini-2024-07-18", "gpt-4o-mini")]
+#[case::platform_prefix("openai/gpt-4.1", "gpt-4.1")]
+#[case::o3_mini_snapshot_date("o3-mini-2025-01-31", "o3-mini")]
+fn a_snapshot_or_platform_model_id_is_priced_as_its_model(#[case] id: &str, #[case] model: &str) {
+    assert_eq!(normalize_model(id), model);
+    assert_eq!(price_for(Some(id), 0), price_for(Some(model), 0));
 }
