@@ -58,6 +58,35 @@ fn bad_logs_flags_are_usage_errors() {
 }
 
 #[test]
+fn a_line_still_being_written_is_shown_without_follow() {
+    let s = Sandbox::new();
+    seed_log(&s, "worker", "done\npart");
+    assert_eq!(ok(s.cmd().args(["logs", "worker"])), "done\npart\n");
+}
+
+#[test]
+fn follow_prints_a_line_being_written_whole_once_it_ends() {
+    let s = Sandbox::new();
+    let path = seed_log(&s, "worker", "before\npart");
+    let mut child = s
+        .cmd()
+        .args(["logs", "--follow", "worker"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    assert_eq!(lines.next().unwrap().unwrap(), "before");
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    writeln!(file, "ial").unwrap();
+    assert_eq!(lines.next().unwrap().unwrap(), "partial");
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+#[test]
 fn follow_prints_lines_appended_after_the_tail() {
     let s = Sandbox::new();
     let path = seed_log(&s, "worker", "before\n");

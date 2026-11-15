@@ -454,3 +454,51 @@ fn v0_events_without_detail_or_outcome_and_a_torn_last_line_load() {
     assert!(events.iter().all(|e| e.outcome().is_none()));
     assert_eq!(events[0].detail["prompt_tokens"], 600);
 }
+
+#[test]
+fn a_line_cut_inside_a_multibyte_character_does_not_hide_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("run-utf8.jsonl");
+    let log = EventLog::create_at("run-utf8", path.clone()).unwrap();
+    log.append(
+        EventKind::Egress,
+        Outcome::Ok,
+        "a",
+        serde_json::json!({"note": "café"}),
+    );
+    drop(log);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.extend_from_slice(b"{\"seq\":1,\"detail\":\"caf\xC3");
+    std::fs::write(&path, bytes).unwrap();
+
+    let events = EventLog::read_at(&path).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].detail["note"], "café");
+}
+
+#[test]
+fn a_sequence_number_at_the_maximum_is_reported_not_a_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = chained_log(&dir, 2);
+    rewrite_lines(&path, |lines| {
+        let mut event: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        event["seq"] = u64::MAX.into();
+        lines[0] = event.to_string();
+    });
+    let verification = EventLog::verify_at(&path).unwrap();
+    assert!(
+        verification
+            .problems
+            .iter()
+            .any(|p| p == &format!("line 2: seq 1 follows seq {}", u64::MAX)),
+        "{:?}",
+        verification.problems
+    );
+
+    let log = EventLog::create_at("run-max", path.clone()).unwrap();
+    log.append(EventKind::Egress, Outcome::Ok, "a", serde_json::json!({}));
+    assert_eq!(
+        EventLog::read_at(&path).unwrap().last().unwrap().seq,
+        u64::MAX
+    );
+}

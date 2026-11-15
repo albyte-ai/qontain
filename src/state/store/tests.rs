@@ -60,3 +60,16 @@ fn atomic_writes_leave_no_temp_files() {
         .collect();
     assert_eq!(names, ["x.json"]);
 }
+
+#[test]
+fn a_temp_file_left_by_a_crashed_writer_does_not_block_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("x.json");
+    let leftover = dir
+        .path()
+        .join(format!("x.json.tmp.{}.0", std::process::id()));
+    fs::write(&leftover, "stale").unwrap();
+    write_atomic(&path, b"1").unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "1");
+    assert_eq!(fs::read_to_string(&leftover).unwrap(), "stale");
+}

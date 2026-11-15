@@ -316,6 +316,40 @@ fn usage_written_today_is_read_back_by_a_fresh_store() {
     assert_eq!(on_disk["agents"]["legacy"]["tool_calls"], 1);
 }
 
+#[test]
+fn a_failed_first_read_refuses_admission_instead_of_counting_from_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usage.json");
+    let today = format!("agent@{}", qontain::spec::BudgetPeriod::Day.current_key());
+    std::fs::write(
+        &path,
+        serde_json::json!({"agents": {}, "periods": {today: {
+            "prompt_tokens": 900, "completion_tokens": 0, "cost_usd": 0.0,
+            "requests": 1, "bytes_in": 0, "bytes_out": 0,
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let lock = dir.path().join("usage.lock");
+    std::fs::create_dir(&lock).unwrap();
+    let usage = UsageStore::with_path(path).unwrap();
+    let day = Some(qontain::spec::BudgetPeriod::Day);
+    assert!(
+        usage
+            .try_reserve_egress_in("agent", day, Some(1000), None, 500, 0.0)
+            .is_err()
+    );
+
+    std::fs::remove_dir(&lock).unwrap();
+    assert_eq!(
+        usage
+            .try_reserve_egress_in("agent", day, Some(1000), None, 500, 0.0)
+            .unwrap(),
+        None,
+        "the 900 tokens already used today count"
+    );
+}
+
 /// The budget admission invariant, over generated workloads: requests are
 /// admitted on their estimates with at most `max_concurrent_requests` in
 /// flight, so however their actual usage turns out, committed spend never

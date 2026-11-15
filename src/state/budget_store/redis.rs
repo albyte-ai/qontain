@@ -168,12 +168,15 @@ fn fleet_key(group: &str) -> String {
     format!("qontain/{group}")
 }
 
+/// The number at `reply[i]`. Lua writes a sum that overflowed as `inf`; it
+/// reads as the largest finite value, so an exhausted budget stays
+/// exhausted, as `MemoryBackend` keeps it.
 fn number(reply: &[String], i: usize) -> f64 {
-    reply
-        .get(i)
-        .and_then(|v| v.parse::<f64>().ok())
-        .filter(|v| v.is_finite())
-        .unwrap_or(0.0)
+    match reply.get(i).and_then(|v| v.parse::<f64>().ok()) {
+        Some(v) if v == f64::INFINITY => f64::MAX,
+        Some(v) if v.is_finite() => v,
+        _ => 0.0,
+    }
 }
 
 fn fleet_from(reply: &[String], at: usize) -> Fleet {
@@ -305,3 +308,6 @@ impl LeaseBackend for RedisBackend {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

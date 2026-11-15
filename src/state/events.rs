@@ -220,21 +220,46 @@ pub struct EventLog {
     failing: AtomicBool,
 }
 
+/// Where a log's lines are appended.
+trait Sink: Write + Send {
+    /// Cut the sink back to its first `len` bytes.
+    fn truncate(&mut self, len: u64) -> std::io::Result<()>;
+}
+
+impl Sink for fs::File {
+    fn truncate(&mut self, len: u64) -> std::io::Result<()> {
+        self.set_len(len)
+    }
+}
+
 struct Writer {
-    file: fs::File,
+    file: Box<dyn Sink>,
     next_seq: u64,
     prev_hash: String,
+    /// Bytes in the log: where the next line starts.
     bytes: u64,
     bodies_dropped: bool,
+    /// A failed write left part of a line that could not be cut off, so the
+    /// next line must start on a line of its own.
+    torn: bool,
 }
 
 impl Writer {
     fn write(&mut self, event: &Event) -> std::io::Result<()> {
-        let mut line = serde_json::to_vec(event).map_err(std::io::Error::other)?;
-        let hash = sha256_hex(&line);
+        let mut line = Vec::new();
+        if self.torn {
+            line.push(b'\n');
+        }
+        let start = line.len();
+        serde_json::to_writer(&mut line, event).map_err(std::io::Error::other)?;
+        let hash = sha256_hex(&line[start..]);
         line.push(b'\n');
-        self.file.write_all(&line)?;
-        self.next_seq += 1;
+        if let Err(e) = self.file.write_all(&line) {
+            self.torn = self.file.truncate(self.bytes).is_err();
+            return Err(e);
+        }
+        self.torn = false;
+        self.next_seq = self.next_seq.saturating_add(1);
         self.prev_hash = hash;
         self.bytes += line.len() as u64;
         Ok(())
@@ -341,7 +366,7 @@ impl EventLog {
             let Ok(event) = serde_json::from_slice::<Event>(line) else {
                 continue;
             };
-            next_seq = next_seq.max(event.seq + 1);
+            next_seq = next_seq.max(event.seq.saturating_add(1));
             prev_hash = sha256_hex(line);
             bodies_dropped |= event.kind == EventKind::RecorderTruncated;
         }
@@ -354,11 +379,12 @@ impl EventLog {
         }
         Ok(Self {
             writer: Mutex::new(Writer {
-                file,
+                file: Box::new(file),
                 next_seq,
                 prev_hash,
                 bytes,
                 bodies_dropped,
+                torn: false,
             }),
             run_id: run_id.to_string(),
             path,
@@ -461,10 +487,11 @@ impl EventLog {
         if !path.exists() {
             anyhow::bail!("No event log at {}", path.display());
         }
-        let content = fs::read_to_string(path)?;
+        let content = fs::read(path)
+            .map_err(|e| anyhow::anyhow!("cannot read event log {}: {e}", path.display()))?;
         Ok(content
-            .lines()
-            .filter_map(|l| serde_json::from_str(l).ok())
+            .split(|b| *b == b'\n')
+            .filter_map(|line| serde_json::from_slice(line).ok())
             .collect())
     }
 
@@ -476,14 +503,15 @@ impl EventLog {
 
     /// Check that every event names the hash of the line before it and the
     /// next sequence number. This shows lines that were edited, removed or
-    /// reordered, and lines that are not events; it cannot show events cut
-    /// off the end of the log, or a log rewritten as a whole.
+    /// reordered, and lines that are not events. It cannot show events cut
+    /// off the end of the log, an edit to the last event (no line after it
+    /// carries its hash), or a log rewritten as a whole.
     pub fn verify_at(path: &std::path::Path) -> Result<Verification> {
         let content = fs::read(path)
             .map_err(|e| anyhow::anyhow!("Cannot read event log {}: {e}", path.display()))?;
         let mut result = Verification::default();
         let mut prev_hash = GENESIS_HASH.to_string();
-        let mut next_seq: Option<u64> = None;
+        let mut prev_seq: Option<u64> = None;
         let lines = content.strip_suffix(b"\n").unwrap_or(&content);
         if lines.is_empty() {
             return Ok(result);
@@ -509,14 +537,15 @@ impl EventLog {
                 )),
                 Some(_) => {}
             }
-            if next_seq.is_some_and(|expected| event.seq != expected) {
+            if let Some(prev) = prev_seq
+                && prev.checked_add(1) != Some(event.seq)
+            {
                 result.problems.push(format!(
-                    "line {number}: seq {} follows seq {}",
-                    event.seq,
-                    next_seq.unwrap_or_default() - 1
+                    "line {number}: seq {} follows seq {prev}",
+                    event.seq
                 ));
             }
-            next_seq = Some(event.seq + 1);
+            prev_seq = Some(event.seq);
             prev_hash = sha256_hex(line);
         }
         Ok(result)

@@ -348,12 +348,14 @@ impl Ledger {
     }
 
     /// Re-read the file so changes from other processes become visible.
+    /// Until a read succeeds the ledger counts as not loaded, so admission
+    /// never runs against usage it failed to read.
     fn refresh(&self) -> Result<()> {
         let _io = self.io();
-        let loaded = self.file.load();
+        let loaded = self.file.load()?.ledger_view();
         let mut state = self.state();
+        state.base = loaded;
         state.loaded = true;
-        state.base = loaded?.ledger_view();
         state.mark_ceilings_stale();
         Ok(())
     }

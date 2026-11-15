@@ -141,19 +141,14 @@ pub fn corrupt_path(path: &Path) -> PathBuf {
 /// Replace `path` with `content` so that readers and crashes only ever see
 /// the old or the new content. The file is created with mode 0600.
 pub fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-
     let dir = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    // A random name: a temp file left by a crashed process with a reused
+    // pid must not make this write fail.
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(format!(
-        ".tmp.{}.{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
+    tmp_name.push(format!(".tmp.{}", uuid::Uuid::new_v4().simple()));
     let tmp = dir.join(tmp_name);
 
     let written = (|| -> Result<()> {

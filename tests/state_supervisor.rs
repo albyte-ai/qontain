@@ -144,3 +144,20 @@ fn current_supervisor_state_loads() {
     written.as_object_mut().unwrap().remove("state_file");
     assert_eq!(written, state_fixture_json("current/supervisor.json"));
 }
+
+#[test]
+fn removing_a_supervisor_record_that_is_already_gone_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("0123456789abcdef.json");
+    std::fs::write(&path, "{}").unwrap();
+    let state = SupervisorState {
+        pid: 1,
+        broker_port: None,
+        compose_file: "/x/compose.yaml".into(),
+        started_at: 0,
+        state_file: Some(path.clone()),
+    };
+    supervisor::remove_stale(&state).unwrap();
+    assert!(!path.exists());
+    supervisor::remove_stale(&state).unwrap();
+}
