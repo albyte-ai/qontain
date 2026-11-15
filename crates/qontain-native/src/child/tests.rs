@@ -1,6 +1,5 @@
 use super::*;
 use rstest::rstest;
-use std::ffi::CStr;
 
 /// Fork, run `child` (async-signal-safe calls only) and return its exit
 /// status.
@@ -31,10 +30,7 @@ fn is_open(fd: RawFd) -> bool {
 #[case(i32::MAX, "/proc/self/fd/2147483647")]
 #[case::negative(-1, "/proc/self/fd/0")]
 fn fd_paths_are_nul_terminated_decimal(#[case] fd: RawFd, #[case] expected: &str) {
-    let path = FdPath::new(fd);
-    // SAFETY: FdPath is always NUL-terminated within its buffer.
-    let text = unsafe { CStr::from_ptr(path.as_ptr()) };
-    assert_eq!(text.to_str().unwrap(), expected);
+    assert_eq!(FdPath::new(fd).as_c_str().to_str().unwrap(), expected);
 }
 
 #[rstest]

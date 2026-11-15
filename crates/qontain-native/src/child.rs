@@ -9,6 +9,7 @@
 //! pipe, so the parent reading end-of-file means the workload is running.
 
 use anyhow::{Result, anyhow, bail};
+use std::ffi::CStr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 
@@ -510,9 +511,10 @@ impl FdPath {
         Self { buf }
     }
 
-    /// The path, for a libc call.
-    pub fn as_ptr(&self) -> *const libc::c_char {
-        self.buf.as_ptr().cast()
+    /// The path.
+    pub fn as_c_str(&self) -> &CStr {
+        CStr::from_bytes_until_nul(&self.buf)
+            .expect("the buffer is longer than the prefix and any fd's digits")
     }
 }
 
