@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+/// Limits on an agent's spend, calls, time and request rate.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {
@@ -51,11 +52,13 @@ impl BudgetPeriod {
         }
     }
 
+    /// The key of the period containing now.
     pub fn current_key(self) -> String {
         self.key_at(crate::state::clock::now_secs())
     }
 }
 
+/// What happens when a budget is used up.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum BudgetAction {
@@ -88,6 +91,18 @@ impl Budget {
             (
                 "max_concurrent_requests",
                 self.max_concurrent_requests.map(|v| v.to_string()),
+            ),
+            (
+                "requests_per_minute",
+                self.requests_per_minute.map(|v| v.to_string()),
+            ),
+            (
+                "tokens_per_minute",
+                self.tokens_per_minute.map(|v| v.to_string()),
+            ),
+            (
+                "period",
+                self.period.map(|p| format!("{p:?}").to_lowercase()),
             ),
         ]
         .into_iter()
@@ -198,6 +213,7 @@ impl std::fmt::Display for BudgetRemaining {
     }
 }
 
+/// An agent's usage, checked against its [`Budget`].
 #[derive(Debug, Clone, Default)]
 pub struct UsageTracker {
     pub tokens_used: u64,
@@ -207,6 +223,7 @@ pub struct UsageTracker {
 }
 
 impl UsageTracker {
+    /// The first limit used up, checking tokens, cost, tool calls, then duration.
     pub fn check_budget(&self, budget: &Budget) -> Option<BudgetViolation> {
         if let Some(max_tokens) = budget.max_tokens
             && self.tokens_used >= max_tokens
@@ -235,11 +252,7 @@ impl UsageTracker {
         if let Some(max_duration) = budget.max_duration_secs
             && let Some(started) = self.started_at
         {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            let elapsed = now.saturating_sub(started);
+            let elapsed = crate::state::clock::now_secs().saturating_sub(started);
             if elapsed >= max_duration {
                 return Some(BudgetViolation::DurationExceeded {
                     elapsed_secs: elapsed,
@@ -250,19 +263,25 @@ impl UsageTracker {
         None
     }
 
+    /// Add tokens, saturating.
     pub fn record_tokens(&mut self, prompt: u64, completion: u64) {
-        self.tokens_used += prompt + completion;
+        self.tokens_used = self
+            .tokens_used
+            .saturating_add(prompt.saturating_add(completion));
     }
 
+    /// Add a cost in USD.
     pub fn record_cost(&mut self, cost: f64) {
         self.cost_usd += cost;
     }
 
+    /// Count one tool call, saturating.
     pub fn record_tool_call(&mut self) {
-        self.tool_calls += 1;
+        self.tool_calls = self.tool_calls.saturating_add(1);
     }
 }
 
+/// A budget limit that was reached, with what was used.
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::enum_variant_names)]
 pub enum BudgetViolation {
@@ -288,99 +307,11 @@ impl std::fmt::Display for BudgetViolation {
                 elapsed_secs,
                 limit,
             } => {
-                write!(f, "Duration exceeded: {elapsed_secs}s/{limit}s")
+                write!(f, "Duration budget exceeded: {elapsed_secs}s/{limit}s")
             }
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn budget(yaml: &str) -> anyhow::Result<Budget> {
-        let budget: Budget = serde_yaml::from_str(yaml)?;
-        budget.validate()?;
-        Ok(budget)
-    }
-
-    #[test]
-    fn non_finite_and_non_positive_limits_are_rejected() {
-        for yaml in [
-            "max_cost_usd: .nan",
-            "max_cost_usd: .inf",
-            "max_cost_usd: -.inf",
-            "max_cost_usd: 0",
-            "max_cost_usd: -1",
-            "max_tokens: 0",
-            "max_duration_secs: 0",
-            "max_tool_calls: 0",
-            "max_concurrent_requests: 0",
-        ] {
-            assert!(budget(yaml).is_err(), "{yaml} accepted");
-        }
-        budget("max_cost_usd: 0.01\nmax_tokens: 1\nmax_duration_secs: 1\nmax_tool_calls: 1")
-            .unwrap();
-    }
-
-    #[test]
-    fn concurrency_defaults_and_spend_limits() {
-        let b = budget("max_tool_calls: 3").unwrap();
-        assert_eq!(b.concurrency_limit(), DEFAULT_MAX_CONCURRENT_REQUESTS);
-        assert!(!b.limits_spend());
-        let b = budget("max_cost_usd: 1\nmax_concurrent_requests: 2").unwrap();
-        assert_eq!(b.concurrency_limit(), 2);
-        assert!(b.limits_spend());
-        assert!(budget("max_tokens: 1").unwrap().limits_spend());
-    }
-
-    #[test]
-    fn rate_limits_and_periods_are_validated() {
-        for yaml in [
-            "requests_per_minute: 0",
-            "tokens_per_minute: 0",
-            "period: day",
-            "period: day\nmax_tool_calls: 3",
-            "period: week\nmax_tokens: 1",
-        ] {
-            assert!(budget(yaml).is_err(), "{yaml} accepted");
-        }
-        let b = budget(
-            "max_cost_usd: 5\nperiod: month\nrequests_per_minute: 60\ntokens_per_minute: 1000",
-        )
-        .unwrap();
-        assert_eq!(b.period, Some(BudgetPeriod::Month));
-        assert_eq!(b.requests_per_minute, Some(60));
-        assert_eq!(BudgetPeriod::Day.key_at(1_440_938_160), "day:2015-08-30");
-        assert_eq!(BudgetPeriod::Month.key_at(1_440_938_160), "month:2015-08");
-    }
-
-    #[test]
-    fn unknown_budget_keys_are_rejected() {
-        let err = budget("max_token: 5").unwrap_err().to_string();
-        assert!(err.contains("max_token"), "{err}");
-    }
-
-    #[test]
-    fn remaining_displays_each_limit() {
-        let b = budget(
-            "max_tokens: 5000\nmax_cost_usd: 1.0\nmax_tool_calls: 10\nmax_duration_secs: 60",
-        )
-        .unwrap();
-        assert_eq!(
-            b.remaining(1000, 0.25, 4, Some(20)).to_string(),
-            "4000tok $0.75 6tc 40s"
-        );
-        assert_eq!(
-            b.remaining(9999, 5.0, 99, None).to_string(),
-            "0tok $0.00 0tc"
-        );
-        assert_eq!(
-            budget("{}")
-                .unwrap()
-                .remaining(1, 1.0, 1, Some(1))
-                .to_string(),
-            "unlimited"
-        );
-    }
-}
+mod tests;

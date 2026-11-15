@@ -1,0 +1,13 @@
+---
+source: tests/cli.rs
+expression: "ok(s.cmd().args(*sub).arg(\"--help\"))"
+---
+Pull an agent image from an OCI registry
+
+Usage: qontain pull <IMAGE>
+
+Arguments:
+  <IMAGE>  Image to fetch (registry/repository:tag)
+
+Options:
+  -h, --help  Print help

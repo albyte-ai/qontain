@@ -26,16 +26,14 @@ fn is_unsafe(c: char) -> bool {
         )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::sanitize;
+/// Characters of an agent id or image digest shown in tables and status
+/// lines.
+const SHORT_ID_LEN: usize = 12;
 
-    #[test]
-    fn escapes_terminal_controls() {
-        assert_eq!(sanitize("plain"), "plain");
-        assert_eq!(sanitize("a\x1b[2Jb"), "a\\u{1b}[2Jb");
-        assert_eq!(sanitize("x\ry\n"), "x\\u{d}y\\u{a}");
-        assert_eq!(sanitize("\u{202E}txt"), "\\u{202e}txt");
-        assert_eq!(sanitize("héllo\tworld"), "héllo\tworld");
-    }
+/// The first [`SHORT_ID_LEN`] characters of an id or digest.
+pub fn short_id(id: &str) -> &str {
+    id.get(..SHORT_ID_LEN).unwrap_or(id)
 }
+
+#[cfg(test)]
+mod tests;

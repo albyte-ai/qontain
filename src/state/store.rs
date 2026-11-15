@@ -19,6 +19,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use super::paths::{PRIVATE_FILE_MODE, create_private_dir, hand_to_state_owner};
 
+/// A JSON document of type `T` at a path, shared by processes.
 pub struct JsonFileStore<T> {
     path: PathBuf,
     _doc: PhantomData<fn() -> T>,
@@ -33,6 +34,7 @@ impl<T> std::fmt::Debug for JsonFileStore<T> {
 }
 
 impl<T: Serialize + DeserializeOwned + Default> JsonFileStore<T> {
+    /// The document at `path`, creating its directory.
     pub fn new(path: PathBuf) -> Result<Self> {
         if let Some(parent) = path.parent() {
             create_private_dir(parent)?;
@@ -43,6 +45,7 @@ impl<T: Serialize + DeserializeOwned + Default> JsonFileStore<T> {
         })
     }
 
+    /// Where the document is.
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -74,11 +77,11 @@ impl<T: Serialize + DeserializeOwned + Default> JsonFileStore<T> {
             .truncate(false)
             .mode(PRIVATE_FILE_MODE)
             .open(&lock_path)
-            .with_context(|| format!("Failed to open the lock for {}", self.path.display()))?;
+            .with_context(|| format!("cannot open the lock for {}", self.path.display()))?;
         // The user a sudo run works for must be able to take the lock later.
         hand_to_state_owner(&lock_file, &lock_path)?;
         let file = nix::fcntl::Flock::lock(lock_file, nix::fcntl::FlockArg::LockExclusive)
-            .map_err(|(_, e)| anyhow::anyhow!("Failed to lock {}: {e}", self.path.display()))?;
+            .map_err(|(_, e)| anyhow::anyhow!("cannot lock {}: {e}", self.path.display()))?;
         Ok(FileLock {
             _file: file,
             _process: process,
@@ -93,7 +96,7 @@ impl<T: Serialize + DeserializeOwned + Default> JsonFileStore<T> {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
             Err(e) => {
-                return Err(e).with_context(|| format!("Failed to read {}", self.path.display()));
+                return Err(e).with_context(|| format!("cannot read {}", self.path.display()));
             }
         };
         match serde_json::from_slice(&content) {
@@ -108,7 +111,7 @@ impl<T: Serialize + DeserializeOwned + Default> JsonFileStore<T> {
                 })?;
                 tracing::error!(path = %self.path.display(), moved_to = %aside.display(), error = %parse, "Corrupt state file moved aside");
                 anyhow::bail!(
-                    "Corrupt state file {} ({parse}); moved to {} and starting empty",
+                    "corrupt state file {} ({parse}); moved to {} and starting empty",
                     self.path.display(),
                     aside.display()
                 )
@@ -132,6 +135,7 @@ fn path_mutex(path: &Path) -> &'static Mutex<()> {
         .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
 }
 
+/// Where a corrupt document at `path` is moved: `<path>.corrupt`.
 pub fn corrupt_path(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".corrupt");
@@ -141,19 +145,14 @@ pub fn corrupt_path(path: &Path) -> PathBuf {
 /// Replace `path` with `content` so that readers and crashes only ever see
 /// the old or the new content. The file is created with mode 0600.
 pub fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-
     let dir = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    // A random name: a temp file left by a crashed process with a reused
+    // pid must not make this write fail.
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(format!(
-        ".tmp.{}.{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
+    tmp_name.push(format!(".tmp.{}", uuid::Uuid::new_v4().simple()));
     let tmp = dir.join(tmp_name);
 
     let written = (|| -> Result<()> {
@@ -172,71 +171,8 @@ pub fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
     if written.is_err() {
         let _ = fs::remove_file(&tmp);
     }
-    written.with_context(|| format!("Failed to write {}", path.display()))
+    written.with_context(|| format!("cannot write {}", path.display()))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::PermissionsExt;
-
-    type Doc = HashMap<String, u64>;
-
-    #[test]
-    fn updates_from_many_threads_are_all_kept() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("doc.json");
-        let handles: Vec<_> = (0..16)
-            .map(|_| {
-                let path = path.clone();
-                std::thread::spawn(move || {
-                    let store = JsonFileStore::<Doc>::new(path).unwrap();
-                    for _ in 0..10 {
-                        store
-                            .update(|d| *d.entry("n".into()).or_default() += 1)
-                            .unwrap();
-                    }
-                })
-            })
-            .collect();
-        for h in handles {
-            h.join().unwrap();
-        }
-        let store = JsonFileStore::<Doc>::new(path.clone()).unwrap();
-        assert_eq!(store.load().unwrap()["n"], 160);
-        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, PRIVATE_FILE_MODE);
-    }
-
-    #[test]
-    fn a_corrupt_document_is_moved_aside_and_reported_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("doc.json");
-        fs::write(&path, "{ not json").unwrap();
-        let store = JsonFileStore::<Doc>::new(path.clone()).unwrap();
-
-        let err = store.load().unwrap_err().to_string();
-        assert!(err.contains("Corrupt"), "{err}");
-        assert_eq!(
-            fs::read_to_string(corrupt_path(&path)).unwrap(),
-            "{ not json"
-        );
-        assert!(store.load().unwrap().is_empty());
-        store.update(|d| d.insert("a".into(), 1)).unwrap();
-        assert_eq!(store.load().unwrap()["a"], 1);
-    }
-
-    #[test]
-    fn atomic_writes_leave_no_temp_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("x.json");
-        write_atomic(&path, b"1").unwrap();
-        write_atomic(&path, b"2").unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), "2");
-        let names: Vec<_> = fs::read_dir(dir.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(names, ["x.json"]);
-    }
-}
+mod tests;

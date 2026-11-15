@@ -7,6 +7,9 @@ use qontain::spec::agent::PortMapping;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// The compose file used when none is given.
+pub const DEFAULT_COMPOSE_FILE: &str = "qontain-compose.yaml";
+
 #[derive(Args)]
 pub struct ComposeArgs {
     #[command(subcommand)]
@@ -15,23 +18,25 @@ pub struct ComposeArgs {
 
 #[derive(clap::Subcommand)]
 pub enum ComposeAction {
-    /// Start all agents defined in the compose file
+    /// Start every agent in the compose file
     Up {
-        /// Path to compose file
-        #[arg(short, long, default_value = "qontain-compose.yaml")]
+        /// Path to the compose file
+        #[arg(short, long, default_value = DEFAULT_COMPOSE_FILE)]
         file: String,
-        /// Run in detached mode
+        /// Run in the background
         #[arg(short, long, default_value_t = false)]
         detach: bool,
     },
-    /// Stop all agents
+    /// Stop every agent in the compose file
     Down {
-        #[arg(short, long, default_value = "qontain-compose.yaml")]
+        /// Path to the compose file
+        #[arg(short, long, default_value = DEFAULT_COMPOSE_FILE)]
         file: String,
     },
-    /// Show status of all agents in the composition
+    /// Show the status of every agent in the compose file
     Status {
-        #[arg(short, long, default_value = "qontain-compose.yaml")]
+        /// Path to the compose file
+        #[arg(short, long, default_value = DEFAULT_COMPOSE_FILE)]
         file: String,
         /// Output as JSON
         #[arg(long, default_value_t = false)]
@@ -41,8 +46,10 @@ pub enum ComposeAction {
     Replay {
         /// Run ID from `qontain events --list`
         run_id: String,
-        #[arg(short, long, default_value = "qontain-compose.yaml")]
+        /// Path to the compose file
+        #[arg(short, long, default_value = DEFAULT_COMPOSE_FILE)]
         file: String,
+        /// Run in the background
         #[arg(short, long, default_value_t = false)]
         detach: bool,
         /// Answer each target's recorded responses in order, whatever the
@@ -54,7 +61,7 @@ pub enum ComposeAction {
     /// Internal: run as the background supervisor for a detached compose up
     #[command(hide = true)]
     Supervise {
-        #[arg(short, long, default_value = "qontain-compose.yaml")]
+        #[arg(short, long, default_value = DEFAULT_COMPOSE_FILE)]
         file: String,
         /// Replay a recorded run instead of live egress
         #[arg(long)]
@@ -90,7 +97,7 @@ fn supervisor_log(file_abs: &Path) -> anyhow::Result<PathBuf> {
             }
         })
         .collect();
-    let hash = super::background::stable_hash(file_abs.as_os_str().as_encoded_bytes());
+    let hash = qontain::state::paths::stable_hash(file_abs.as_os_str().as_encoded_bytes());
     Ok(qontain::runtime::logs::log_dir()?.join(format!("supervisor-{stem}-{hash:016x}.log")))
 }
 
@@ -98,7 +105,8 @@ fn supervisor_log(file_abs: &Path) -> anyhow::Result<PathBuf> {
 /// broker, flight recorder and budget monitor alive after this process
 /// exits, and wait until it reports every agent started.
 async fn spawn_supervisor(file: &str, replay: Option<(&str, ReplayMode)>) -> anyhow::Result<()> {
-    let file_abs = std::fs::canonicalize(file)?;
+    let file_abs =
+        std::fs::canonicalize(file).map_err(|e| anyhow::anyhow!("cannot read {file}: {e}"))?;
     if let Some(existing) = qontain::state::supervisor::read(&file_abs)?
         && supervisors::is_alive(existing.pid)
     {
@@ -138,7 +146,10 @@ async fn spawn_supervisor(file: &str, replay: Option<(&str, ReplayMode)>) -> any
         || {
             let written =
                 qontain::state::supervisor::read(&file_abs)?.is_some_and(|s| s.pid == pid);
-            Ok(written || super::background::log_contains(&log_path, &running_line))
+            Ok(
+                (written || super::background::log_contains(&log_path, &running_line))
+                    .then_some(()),
+            )
         },
     )
     .await
@@ -216,17 +227,21 @@ async fn down(file: &str) -> anyhow::Result<()> {
     let stopped = match qontain::state::supervisor::read(&file_abs)? {
         Some(sup) => {
             if supervisors::is_alive(sup.pid) {
-                println!("Stopping supervisor (pid {}) ...", sup.pid);
+                println!("Stopping supervisor (pid {})...", sup.pid);
             }
             supervisors::stop_all(&[sup.pid], SUPERVISOR_STOP_GRACE).await[0].1
         }
         None => Stopped::NotRunning,
     };
     match stopped {
-        Stopped::Exited => {}
-        Stopped::NotRunning => {}
+        Stopped::Exited | Stopped::NotRunning => {}
+        Stopped::NotPermitted => anyhow::bail!(
+            "cannot signal the supervisor for {}: it runs as another user; run \
+             `qontain compose down` as that user or with sudo",
+            file_abs.display()
+        ),
         Stopped::Killed => eprintln!(
-            "Supervisor did not stop within {}s and was killed; stopping its agents directly",
+            "warning: supervisor did not stop within {}s and was killed; stopping its agents directly",
             SUPERVISOR_STOP_GRACE.as_secs()
         ),
         Stopped::Survived => anyhow::bail!(

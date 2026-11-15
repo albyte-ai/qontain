@@ -1,0 +1,21 @@
+---
+source: tests/spec_broker.rs
+expression: report
+---
+## broker unknown field
+cannot parse broker config: unknown field `agentz`, expected one of `agents`, `wires`, `max_total_cost_usd`, `prices`, `budget_store`
+
+## broker agent without source ips
+agent 'a' has no source_ips, so no request could be attributed to it
+
+## broker duplicate agent
+agent 'a' is declared twice
+
+## broker shared source ip
+source IP 10.0.0.1 is claimed by both 'a' and 'b'; requests from it could not be attributed
+
+## broker bad ceiling
+max_total_cost_usd must be positive and finite, got 0
+
+## broker bad wire address
+wire 'a.out': to_addr 'nowhere' must be host:port

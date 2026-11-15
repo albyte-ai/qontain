@@ -2,9 +2,6 @@ use super::supervisors::{self, Stopped};
 use clap::Args;
 use std::time::Duration;
 
-/// Global kill switch: stop EVERY qontain agent and supervisor on this host,
-/// across all runs/compose files. For incident response when a per-run
-/// `compose down` isn't enough (or you don't know which runs are live).
 #[derive(Args)]
 pub struct KillAllArgs {
     /// Skip the confirmation prompt (required when stdin is not a terminal)
@@ -26,12 +23,12 @@ pub async fn execute(args: KillAllArgs) -> anyhow::Result<()> {
     let agents = store.list_agents()?;
 
     if supervisors.is_empty() && agents.is_empty() {
-        println!("Nothing to kill: no supervisors or agents recorded.");
+        println!("Nothing to kill: no supervisors or agents recorded");
         return Ok(());
     }
 
     println!(
-        "About to kill {} supervisor(s) and {} agent(s) across ALL runs.",
+        "About to kill {} supervisor(s) and {} agent(s) across all runs",
         supervisors.len(),
         agents.len()
     );
@@ -50,6 +47,10 @@ pub async fn execute(args: KillAllArgs) -> anyhow::Result<()> {
             Stopped::Survived => report
                 .survivors
                 .push(format!("supervisor pid {} ({})", sup.pid, sup.compose_file)),
+            Stopped::NotPermitted => report.survivors.push(format!(
+                "supervisor pid {} ({}), which runs as another user",
+                sup.pid, sup.compose_file
+            )),
             Stopped::Killed => {
                 report.killed += 1;
                 let _ = supervisor::remove_stale(sup);
@@ -72,10 +73,12 @@ pub async fn execute(args: KillAllArgs) -> anyhow::Result<()> {
                 .push(format!("agent {} ({}): {e:#}", agent.name, agent.id));
         }
     }
+    let mut remaining = 0;
     for agent in store.list_agents()? {
         if agent.pid != 0 && !ProcessIdentity::from_state(&agent).is_alive() {
             let _ = store.remove_agent(&agent.id);
         } else {
+            remaining += 1;
             report
                 .survivors
                 .push(format!("agent {} ({})", agent.name, agent.id));
@@ -83,10 +86,10 @@ pub async fn execute(args: KillAllArgs) -> anyhow::Result<()> {
     }
 
     println!(
-        "Stopped {} supervisor(s) ({} with SIGKILL) and {} agent(s).",
+        "Stopped {} supervisor(s) ({} with SIGKILL) and {} agent(s)",
         report.stopped + report.killed,
         report.killed,
-        agents.len() - report.failures.len()
+        agents.len().saturating_sub(remaining)
     );
     report.into_result()
 }
@@ -123,7 +126,7 @@ impl Report {
         }
         let mut lines = Vec::new();
         for failure in &self.failures {
-            lines.push(format!("  failed to stop {failure}"));
+            lines.push(format!("  cannot stop {failure}"));
         }
         for survivor in &self.survivors {
             lines.push(format!("  still running: {survivor}"));
@@ -133,27 +136,4 @@ impl Report {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::Report;
-
-    #[test]
-    fn any_failure_or_survivor_is_an_error() {
-        assert!(Report::default().into_result().is_ok());
-        let err = Report {
-            survivors: vec!["agent a (1)".into()],
-            ..Default::default()
-        }
-        .into_result()
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("still running: agent a (1)"), "{err}");
-        assert!(
-            Report {
-                failures: vec!["agent b".into()],
-                ..Default::default()
-            }
-            .into_result()
-            .is_err()
-        );
-    }
-}
+mod tests;

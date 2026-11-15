@@ -1,0 +1,14 @@
+---
+source: tests/cli.rs
+expression: "ok(s.cmd().args(*sub).arg(\"--help\"))"
+---
+Push an agent image to an OCI registry
+
+Usage: qontain push <IMAGE> [DESTINATION]
+
+Arguments:
+  <IMAGE>        Local image to push (name:tag)
+  [DESTINATION]  Destination (registry/repository:tag); defaults to IMAGE
+
+Options:
+  -h, --help  Print help

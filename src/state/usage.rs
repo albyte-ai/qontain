@@ -12,7 +12,8 @@
 //! Reservations are process-local: an in-flight request belongs to the
 //! broker serving it, and dies with it.
 
-use super::budget_store::Reserve;
+use super::budget_store::{Reserve, finite_sum};
+use super::clock::now_ms;
 use super::store::JsonFileStore;
 use crate::spec::BudgetPeriod;
 use anyhow::Result;
@@ -37,6 +38,7 @@ pub struct AgentUsage {
 }
 
 impl AgentUsage {
+    /// Prompt plus completion tokens, saturating.
     pub fn total_tokens(&self) -> u64 {
         self.prompt_tokens.saturating_add(self.completion_tokens)
     }
@@ -48,18 +50,12 @@ impl AgentUsage {
         self.completion_tokens = self
             .completion_tokens
             .saturating_add(other.completion_tokens);
-        self.cost_usd = add_cost(self.cost_usd, other.cost_usd);
+        self.cost_usd = finite_sum(self.cost_usd, other.cost_usd);
         self.requests = self.requests.saturating_add(other.requests);
         self.bytes_in = self.bytes_in.saturating_add(other.bytes_in);
         self.bytes_out = self.bytes_out.saturating_add(other.bytes_out);
         self.tool_calls = self.tool_calls.saturating_add(other.tool_calls);
     }
-}
-
-/// Costs only grow, and never become NaN or infinite.
-fn add_cost(a: f64, b: f64) -> f64 {
-    let b = if b.is_nan() || b < 0.0 { 0.0 } else { b };
-    (a + b).min(f64::MAX)
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -146,8 +142,8 @@ pub struct ReservationId(pub(crate) u64);
 
 /// An aggregate cost ceiling over some agents, checked at admission against
 /// their recorded cost plus their live reservations. Both are running
-/// totals: the recorded one is summed again after the ledger's base may
-/// have changed under it, and both are before a request is refused.
+/// totals; when the ledger's base may have changed under them (`stale`),
+/// both are summed again before a request is refused.
 struct Ceiling {
     agents: HashSet<String>,
     limit: f64,
@@ -201,7 +197,7 @@ impl LedgerState {
             *total = if cost < 0.0 {
                 (*total + cost).max(0.0)
             } else {
-                add_cost(*total, cost)
+                finite_sum(*total, cost)
             };
         }
     }
@@ -248,7 +244,7 @@ impl LedgerState {
         bucket.retain(|_, r| {
             let live = now.saturating_sub(r.created_ms) < ttl_ms;
             if !live {
-                expired = add_cost(expired, r.cost);
+                expired = finite_sum(expired, r.cost);
             }
             live
         });
@@ -260,7 +256,7 @@ impl LedgerState {
     fn recorded_cost(&self, agents: &HashSet<String>) -> f64 {
         agents
             .iter()
-            .fold(0.0, |sum, a| add_cost(sum, self.view(a).cost_usd))
+            .fold(0.0, |sum, a| finite_sum(sum, self.view(a).cost_usd))
     }
 
     fn reserved_cost(&self, agents: &HashSet<String>) -> f64 {
@@ -268,7 +264,7 @@ impl LedgerState {
             .iter()
             .filter_map(|a| self.egress.get(a))
             .flat_map(|bucket| bucket.values())
-            .fold(0.0, |sum, r| add_cost(sum, r.cost))
+            .fold(0.0, |sum, r| finite_sum(sum, r.cost))
     }
 
     /// Whether ceiling `id` has room for `agent` to spend `est_cost` more.
@@ -282,7 +278,8 @@ impl LedgerState {
         now: u64,
         ttl_ms: u64,
     ) -> bool {
-        let fits = |c: &Ceiling| add_cost(add_cost(c.committed, c.reserved), est_cost) <= c.limit;
+        let fits =
+            |c: &Ceiling| finite_sum(finite_sum(c.committed, c.reserved), est_cost) <= c.limit;
         match self.ceilings.get(&id) {
             Some(c) if c.agents.contains(agent) => {
                 if !c.stale && fits(c) {
@@ -316,10 +313,10 @@ impl LedgerState {
         let held_tokens = bucket
             .values()
             .fold(0u64, |sum, r| sum.saturating_add(r.tokens));
-        let held_cost = bucket.values().fold(0.0, |sum, r| add_cost(sum, r.cost));
+        let held_cost = bucket.values().fold(0.0, |sum, r| finite_sum(sum, r.cost));
         (
             recorded.total_tokens().saturating_add(held_tokens),
-            add_cost(recorded.cost_usd, held_cost),
+            finite_sum(recorded.cost_usd, held_cost),
         )
     }
 
@@ -348,12 +345,14 @@ impl Ledger {
     }
 
     /// Re-read the file so changes from other processes become visible.
+    /// Until a read succeeds the ledger counts as not loaded, so admission
+    /// never runs against usage it failed to read.
     fn refresh(&self) -> Result<()> {
         let _io = self.io();
-        let loaded = self.file.load();
+        let loaded = self.file.load()?.ledger_view();
         let mut state = self.state();
+        state.base = loaded;
         state.loaded = true;
-        state.base = loaded?.ledger_view();
         state.mark_ceilings_stale();
         Ok(())
     }
@@ -454,13 +453,6 @@ fn ledger_for(path: &Path) -> Result<Arc<Ledger>> {
     Ok(ledger)
 }
 
-pub(crate) fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 pub(crate) fn next_reservation_id() -> u64 {
     static SEQ: AtomicU64 = AtomicU64::new(1);
     SEQ.fetch_add(1, Ordering::Relaxed)
@@ -475,6 +467,7 @@ pub struct UsageStore {
 }
 
 impl UsageStore {
+    /// The store at `~/.qontain/usage.json`.
     pub fn new() -> Result<Self> {
         Self::with_path(Self::default_path()?)
     }
@@ -484,6 +477,7 @@ impl UsageStore {
         Ok(super::paths::qontain_dir()?.join("usage.json"))
     }
 
+    /// The store at `path`, sharing the ledger of every store open on it.
     pub fn with_path(path: PathBuf) -> Result<Self> {
         Ok(Self {
             ledger: ledger_for(&path)?,
@@ -528,6 +522,7 @@ impl UsageStore {
         state.ceilings.insert(id, ceiling);
     }
 
+    /// Whether this store enforces an aggregate cost ceiling.
     pub fn has_cost_ceiling(&self) -> bool {
         self.ceiling.is_some()
     }
@@ -538,6 +533,7 @@ impl UsageStore {
         self
     }
 
+    /// How long an unrefreshed reservation counts against the budget.
     pub fn reservation_ttl(&self) -> std::time::Duration {
         std::time::Duration::from_millis(self.reservation_ttl_ms)
     }
@@ -552,6 +548,7 @@ impl UsageStore {
         self.ledger.flush()
     }
 
+    /// Add one metered response to the agent's usage in this run.
     pub fn record(
         &self,
         agent: &str,
@@ -613,6 +610,7 @@ impl UsageStore {
         self.ledger.state().view(&period_key(agent, period))
     }
 
+    /// Count one tool call.
     pub fn record_tool_call(&self, agent: &str) -> Result<()> {
         let mut state = self.ledger.state();
         let calls = &mut state.pending_mut(agent).add.tool_calls;
@@ -739,7 +737,8 @@ impl UsageStore {
             let (tokens, cost) = state.projected(&key, agent, now, ttl);
             if b.max_tokens
                 .is_some_and(|max| tokens.saturating_add(est_tokens) > max)
-                || b.max_cost.is_some_and(|max| add_cost(cost, est_cost) > max)
+                || b.max_cost
+                    .is_some_and(|max| finite_sum(cost, est_cost) > max)
             {
                 return Ok(Reserve::Exhausted);
             }
@@ -853,216 +852,4 @@ impl Drop for UsageStore {
 }
 
 #[cfg(test)]
-mod reservation_tests {
-    use super::*;
-
-    fn store() -> (UsageStore, tempfile::TempDir) {
-        let dir = tempfile::tempdir().unwrap();
-        let s = UsageStore::with_path(dir.path().join("u.json")).unwrap();
-        (s, dir)
-    }
-
-    #[test]
-    fn leaked_reservation_is_swept_after_ttl_freeing_budget() {
-        let (s, _d) = store();
-        let agent = "leaky";
-        let first = s
-            .try_reserve_egress(agent, Some(1000), None, 800, 0.0)
-            .unwrap();
-        assert!(first.is_some(), "first request admitted");
-        assert!(
-            s.try_reserve_egress(agent, Some(1000), None, 800, 0.0)
-                .unwrap()
-                .is_none(),
-            "second request denied while first is in flight"
-        );
-        assert_eq!(s.reservation_count(agent), 1);
-
-        s.age_reservations_for_test(agent);
-
-        assert!(
-            s.try_reserve_egress(agent, Some(1000), None, 800, 0.0)
-                .unwrap()
-                .is_some(),
-            "stale reservation not swept, budget leaked"
-        );
-        assert_eq!(s.reservation_count(agent), 1);
-    }
-
-    #[test]
-    fn a_refreshed_reservation_outlives_the_ttl() {
-        let dir = tempfile::tempdir().unwrap();
-        let s = UsageStore::with_path(dir.path().join("u.json"))
-            .unwrap()
-            .with_reservation_ttl(std::time::Duration::from_millis(200));
-        assert_eq!(s.reservation_ttl(), std::time::Duration::from_millis(200));
-        let id = s
-            .try_reserve_egress("a", Some(1000), None, 800, 0.0)
-            .unwrap()
-            .unwrap();
-        for _ in 0..4 {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            assert!(s.refresh_egress("a", id));
-        }
-        assert!(
-            s.try_reserve_egress("a", Some(1000), None, 800, 0.0)
-                .unwrap()
-                .is_none(),
-            "a refreshed reservation must keep counting"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        assert!(
-            !s.refresh_egress("a", id),
-            "an expired reservation is not revived"
-        );
-        s.release_egress("a", id);
-        assert!(!s.refresh_egress("a", id));
-        assert!(!s.refresh_egress("nobody", id));
-    }
-
-    #[test]
-    fn a_request_whose_estimate_alone_exceeds_the_budget_is_denied() {
-        let (s, _d) = store();
-        assert!(
-            s.try_reserve_egress("a", Some(1000), None, 1001, 0.0)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            s.try_reserve_egress("a", Some(1000), None, 1000, 0.0)
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            s.try_reserve_egress("b", None, Some(1.0), 1, 1.5)
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn double_and_lost_release_are_safe_noops() {
-        let (s, _d) = store();
-        let id = s
-            .try_reserve_egress("a", Some(100_000), None, 10, 0.0)
-            .unwrap()
-            .unwrap();
-        s.release_egress("a", id);
-        s.release_egress("a", id);
-        assert_eq!(s.reservation_count("a"), 0);
-    }
-
-    #[test]
-    fn independent_reservations_release_individually() {
-        let (s, _d) = store();
-        let id1 = s
-            .try_reserve_egress("a", Some(100_000), None, 10, 0.0)
-            .unwrap()
-            .unwrap();
-        let _id2 = s
-            .try_reserve_egress("a", Some(100_000), None, 10, 0.0)
-            .unwrap()
-            .unwrap();
-        s.release_egress("a", id1);
-        assert_eq!(s.reservation_count("a"), 1);
-    }
-
-    #[test]
-    fn huge_reported_usage_saturates_instead_of_wrapping_under_the_budget() {
-        let (s, _d) = store();
-        s.record("a", u64::MAX, u64::MAX, f64::INFINITY, u64::MAX, 0)
-            .unwrap();
-        s.record("a", u64::MAX, 5, 1.0, u64::MAX, 0).unwrap();
-        let usage = s.current("a");
-        assert_eq!(usage.total_tokens(), u64::MAX);
-        assert_eq!(usage.bytes_in, u64::MAX);
-        assert!(usage.cost_usd.is_finite());
-        assert!(
-            s.try_reserve_egress("a", Some(u64::MAX - 1), None, u64::MAX, 0.0)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            s.try_reserve_egress("a", None, Some(1e300), 1, 0.0)
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn period_usage_survives_a_run_reset_and_bounds_admission() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("u.json");
-        let s = UsageStore::with_path(path.clone()).unwrap();
-        let day = Some(BudgetPeriod::Day);
-        s.record("a", 600, 0, 0.6, 0, 0).unwrap();
-        s.record_period("a", BudgetPeriod::Day, 600, 0, 0.6);
-        s.reset("a").unwrap();
-        assert_eq!(s.current("a"), AgentUsage::default());
-        assert_eq!(s.current_period("a", BudgetPeriod::Day).prompt_tokens, 600);
-        assert_eq!(s.current_period("a", BudgetPeriod::Month).prompt_tokens, 0);
-        assert!(
-            s.try_reserve_egress_in("a", day, Some(1000), None, 500, 0.0)
-                .unwrap()
-                .is_none(),
-            "the day's earlier run still counts"
-        );
-        assert!(
-            s.try_reserve_egress("a", Some(1000), None, 500, 0.0)
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            s.try_reserve_egress_in("a", day, None, Some(1.0), 1, 0.5)
-                .unwrap()
-                .is_none(),
-            "reservations count against the period too"
-        );
-
-        let on_disk: UsageFile = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert!(on_disk.agents.is_empty());
-        assert_eq!(on_disk.periods.len(), 1);
-        assert!(s.all().unwrap().is_empty(), "periods are not agents");
-
-        let stale = UsageFile {
-            agents: HashMap::new(),
-            periods: HashMap::from([(
-                "a@day:2000-01-01".to_string(),
-                AgentUsage {
-                    prompt_tokens: 1,
-                    ..Default::default()
-                },
-            )]),
-        };
-        let other = dir.path().join("v.json");
-        std::fs::write(&other, serde_json::to_vec(&stale).unwrap()).unwrap();
-        let v = UsageStore::with_path(other.clone()).unwrap();
-        v.record_period("b", BudgetPeriod::Month, 1, 1, 0.0);
-        v.flush().unwrap();
-        let on_disk: UsageFile = serde_json::from_slice(&std::fs::read(&other).unwrap()).unwrap();
-        assert_eq!(
-            on_disk.periods.keys().collect::<Vec<_>>(),
-            [&format!("b@{}", BudgetPeriod::Month.current_key())],
-            "past periods are dropped"
-        );
-    }
-
-    #[test]
-    fn a_failed_write_keeps_the_changes_for_the_next_one() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("u.json");
-        let s = UsageStore::with_path(path.clone()).unwrap();
-        // A directory where the file should be: every write fails.
-        std::fs::create_dir(&path).unwrap();
-        s.record("a", 1, 2, 0.5, 0, 0).unwrap();
-        assert!(s.flush().is_err());
-        s.record("a", 10, 0, 0.0, 0, 0).unwrap();
-        assert_eq!(s.current("a").prompt_tokens, 11);
-
-        std::fs::remove_dir(&path).unwrap();
-        s.flush().unwrap();
-        let on_disk: UsageFile = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(on_disk.agents["a"].prompt_tokens, 11);
-        assert_eq!(on_disk.agents["a"].requests, 2);
-    }
-}
+mod tests;

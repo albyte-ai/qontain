@@ -10,38 +10,51 @@ use std::time::Duration;
 /// Lines of the background process's log shown when it fails to start.
 const LOG_TAIL_LINES: usize = 40;
 
+/// Lines at the end of a log searched by [`log_contains`].
+const LOG_SEARCH_LINES: usize = 500;
+
+/// How far back from the end of a log its last lines are looked for.
+const LOG_TAIL_BYTES: u64 = 1 << 20;
+
+/// How often a starting process is checked for readiness.
+const READY_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
 /// Start `qontain <args>` in its own process group, so Ctrl+C in this
 /// terminal does not reach it, with stdout and stderr written to `log`
 /// (truncated first).
 pub fn spawn(args: &[OsString], log: &Path) -> anyhow::Result<Child> {
     use std::os::unix::process::CommandExt;
-    let file = std::fs::File::create(log)?;
-    Ok(Command::new(std::env::current_exe()?)
+    let file = std::fs::File::create(log)
+        .map_err(|e| anyhow::anyhow!("cannot create {}: {e}", log.display()))?;
+    let exe = std::env::current_exe()
+        .map_err(|e| anyhow::anyhow!("cannot find the qontain executable: {e}"))?;
+    Command::new(&exe)
         .args(args)
         .stdin(Stdio::null())
         .stdout(file.try_clone()?)
         .stderr(file)
         .process_group(0)
-        .spawn()?)
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("cannot start {}: {e}", exe.display()))
 }
 
-/// Poll until `ready` holds. Fails with the end of the log if the process
-/// exits first, or after `timeout`.
-pub async fn wait_until_ready(
+/// Poll until `ready` returns what the process was waited for. Fails with
+/// the end of the log if the process exits first, or after `timeout`.
+pub async fn wait_until_ready<T>(
     child: &mut Child,
     log: &Path,
     timeout: Duration,
     what: &str,
-    mut ready: impl FnMut() -> anyhow::Result<bool>,
-) -> anyhow::Result<()> {
+    mut ready: impl FnMut() -> anyhow::Result<Option<T>>,
+) -> anyhow::Result<T> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        if ready()? {
-            return Ok(());
+        if let Some(ready) = ready()? {
+            return Ok(ready);
         }
         if let Some(status) = child.try_wait()? {
-            if ready()? {
-                return Ok(());
+            if let Some(ready) = ready()? {
+                return Ok(ready);
             }
             anyhow::bail!(
                 "{what} exited during startup ({status}); last lines of {}:\n{}",
@@ -57,12 +70,12 @@ pub async fn wait_until_ready(
                 log.display()
             );
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(READY_POLL_INTERVAL).await;
     }
 }
 
 fn log_tail(log: &Path) -> String {
-    qontain::tail::last_lines(log, LOG_TAIL_LINES, 1 << 20)
+    qontain::tail::last_lines(log, LOG_TAIL_LINES, LOG_TAIL_BYTES)
         .map(|lines| {
             lines
                 .iter()
@@ -75,67 +88,9 @@ fn log_tail(log: &Path) -> String {
 
 /// Whether `log` contains `needle` near its end.
 pub fn log_contains(log: &Path, needle: &str) -> bool {
-    qontain::tail::last_lines(log, 500, 1 << 20)
+    qontain::tail::last_lines(log, LOG_SEARCH_LINES, LOG_TAIL_BYTES)
         .is_ok_and(|lines| lines.iter().any(|l| l.contains(needle)))
 }
 
-/// FNV-1a: a hash that, unlike `DefaultHasher`, is the same in every build,
-/// for file names derived from paths.
-pub fn stable_hash(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
-        (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
-    })
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn a_process_that_exits_during_startup_reports_its_log() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("x.log");
-        std::fs::write(&log, "starting\nboom: bad image\n").unwrap();
-        let mut child = Command::new("sh").args(["-c", "exit 3"]).spawn().unwrap();
-        let err = wait_until_ready(&mut child, &log, Duration::from_secs(10), "agent", || {
-            Ok(false)
-        })
-        .await
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("agent exited during startup"), "{err}");
-        assert!(err.contains("boom: bad image"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn readiness_wins_and_timeouts_fail() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("x.log");
-        let mut child = Command::new("sleep").arg("5").spawn().unwrap();
-        let mut polls = 0;
-        wait_until_ready(&mut child, &log, Duration::from_secs(10), "x", || {
-            polls += 1;
-            Ok(polls > 2)
-        })
-        .await
-        .unwrap();
-        let err = wait_until_ready(&mut child, &log, Duration::from_millis(1), "x", || {
-            Ok(false)
-        })
-        .await
-        .unwrap_err();
-        assert!(err.to_string().contains("did not start"), "{err}");
-        child.kill().unwrap();
-        child.wait().unwrap();
-    }
-
-    #[test]
-    fn stable_hash_is_fixed() {
-        assert_eq!(stable_hash(b""), 0xcbf2_9ce4_8422_2325);
-        assert_eq!(stable_hash(b"a"), 0xaf63_dc4c_8601_ec8c);
-        assert_ne!(
-            stable_hash(b"/a/qontain-compose.yaml"),
-            stable_hash(b"/b/qontain-compose.yaml")
-        );
-    }
-}
+mod tests;

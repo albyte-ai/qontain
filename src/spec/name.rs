@@ -17,13 +17,14 @@ const MAX_VERSION_LEN: usize = 128;
 pub struct AgentName(String);
 
 impl AgentName {
+    /// Check `name` against the agent name alphabet and length.
     pub fn parse(name: &str) -> anyhow::Result<Self> {
         if name.is_empty() {
-            anyhow::bail!("Agent name is required");
+            anyhow::bail!("agent name is required");
         }
         if name.len() > MAX_AGENT_NAME_LEN {
             anyhow::bail!(
-                "Agent name must be {MAX_AGENT_NAME_LEN} characters or fewer, got {}",
+                "agent name must be {MAX_AGENT_NAME_LEN} characters or fewer, got {}",
                 name.len()
             );
         }
@@ -31,19 +32,20 @@ impl AgentName {
         let first = chars.next().unwrap_or_default();
         if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
             anyhow::bail!(
-                "Invalid agent name {:?}: must start with a lowercase letter or digit",
+                "invalid agent name {:?}: must start with a lowercase letter or digit",
                 name
             );
         }
         if !chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_') {
             anyhow::bail!(
-                "Invalid agent name {:?}: only lowercase letters, digits, '-' and '_' are allowed",
+                "invalid agent name {:?}: only lowercase letters, digits, '-' and '_' are allowed",
                 name
             );
         }
         Ok(Self(name.to_string()))
     }
 
+    /// The name.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -101,10 +103,16 @@ pub fn validate_channel_name(channel: &str) -> anyhow::Result<()> {
 pub fn parse_wire_source(from: &str) -> anyhow::Result<(AgentName, String)> {
     let (agent, channel) = from
         .split_once('.')
-        .ok_or_else(|| anyhow::anyhow!("Wire 'from' must be 'agent.channel', got '{from}'"))?;
-    let agent = AgentName::parse(agent).map_err(|e| anyhow::anyhow!("Wire '{from}': {e}"))?;
-    validate_channel_name(channel).map_err(|e| anyhow::anyhow!("Wire '{from}': {e}"))?;
+        .ok_or_else(|| anyhow::anyhow!("wire 'from' must be 'agent.channel', got '{from}'"))?;
+    let agent = AgentName::parse(agent).map_err(|e| anyhow::anyhow!("wire '{from}': {e}"))?;
+    validate_channel_name(channel).map_err(|e| anyhow::anyhow!("wire '{from}': {e}"))?;
     Ok((agent, channel.to_string()))
+}
+
+/// Whether `name` can be an environment variable's name: not empty, and
+/// without `=` or NUL, which the environment cannot hold.
+pub fn is_env_var_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['=', '\0'])
 }
 
 /// An agent version, which becomes an image tag: `[A-Za-z0-9_][A-Za-z0-9._-]{0,127}`.
@@ -128,60 +136,4 @@ pub fn validate_version(version: &str) -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn agent_names() {
-        for ok in ["a", "agent-1", "my_agent", "0day", &"a".repeat(63)] {
-            AgentName::parse(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
-        }
-        for bad in [
-            "",
-            "-rm",
-            "_x",
-            "../etc",
-            "a/b",
-            "a..b",
-            "Agent",
-            "agent name",
-            "agént",
-            "a.b",
-            "..",
-            "/abs",
-            "a:b",
-            &"a".repeat(64),
-        ] {
-            assert!(AgentName::parse(bad).is_err(), "{bad:?} accepted");
-        }
-    }
-
-    #[test]
-    fn agent_names_deserialize_validated() {
-        assert!(serde_json::from_str::<AgentName>("\"../x\"").is_err());
-        let name: AgentName = serde_json::from_str("\"ok\"").unwrap();
-        assert_eq!(name.as_str(), "ok");
-    }
-
-    #[test]
-    fn wire_sources() {
-        let (agent, channel) = parse_wire_source("researcher.findings").unwrap();
-        assert_eq!(
-            (agent.as_str(), channel.as_str()),
-            ("researcher", "findings")
-        );
-        for bad in ["nodot", "a.", ".c", "A.c", "a.C", "a.b.c", "a.b c"] {
-            assert!(parse_wire_source(bad).is_err(), "{bad:?} accepted");
-        }
-    }
-
-    #[test]
-    fn versions() {
-        for ok in ["1", "0.1.0", "v2_rc-1", "2026.11.07"] {
-            validate_version(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
-        }
-        for bad in ["", ".1", "-1", "1/2", "1 2", "1:2", "é"] {
-            assert!(validate_version(bad).is_err(), "{bad:?} accepted");
-        }
-    }
-}
+mod tests;

@@ -1,0 +1,7 @@
+---
+source: tests/cli_events.rs
+expression: "ok(s.cmd().args([\"events\", \"run-fixture\", \"--agent\", \"writer\", \"--kind\",\n\"egress_denied\"]))"
+---
+Run: run-fixture (1 events)
+SEQ    T+         KIND             AGENT              DETAIL
+6      0.000s     egress_denied    writer             api.openai.com (budget_exhausted)

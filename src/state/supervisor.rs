@@ -28,16 +28,11 @@ fn supervisors_dir() -> Result<PathBuf> {
 /// every spelling of the same path finds the same file.
 pub fn state_path(compose_file: &Path) -> Result<PathBuf> {
     let canonical = fs::canonicalize(compose_file).unwrap_or_else(|_| compose_file.to_path_buf());
-    let hash = fnv1a64(canonical.as_os_str().as_bytes());
+    let hash = super::paths::stable_hash(canonical.as_os_str().as_bytes());
     Ok(supervisors_dir()?.join(format!("{hash:016x}.json")))
 }
 
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
-        (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
-}
-
+/// Record a supervisor, atomically, under its compose file's state path.
 pub fn write(state: &SupervisorState) -> Result<()> {
     let path = state_path(Path::new(&state.compose_file))?;
     super::store::write_atomic(&path, &serde_json::to_vec_pretty(state)?)
@@ -51,20 +46,28 @@ pub fn read(compose_file: &Path) -> Result<Option<SupervisorState>> {
     let content = match fs::read(&path) {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("Failed to read {}", path.display())),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
     };
     let mut state: SupervisorState = serde_json::from_slice(&content)
-        .with_context(|| format!("Corrupt supervisor state {}", path.display()))?;
+        .with_context(|| format!("corrupt supervisor state {}", path.display()))?;
     state.state_file = Some(path);
     Ok(Some(state))
 }
 
+/// Forget the supervisor recorded for a compose file, if any.
 pub fn remove(compose_file: &Path) -> Result<()> {
-    let path = state_path(compose_file)?;
-    if path.exists() {
-        fs::remove_file(&path)?;
+    remove_if_present(&state_path(compose_file)?)
+}
+
+/// Delete `path`; one that is already gone (another `compose down` or
+/// `kill-all` got there first) is not an error.
+fn remove_if_present(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("cannot remove {}", path.display()))
+        }
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// All recorded supervisors on this host (one per compose file). Used by the
@@ -96,11 +99,8 @@ pub fn list_all() -> Result<Vec<SupervisorState>> {
 /// Remove the exact state file a `SupervisorState` was loaded from (via
 /// `list_all`). Falls back to the compose-file-derived path if unknown.
 pub fn remove_stale(state: &SupervisorState) -> Result<()> {
-    if let Some(path) = &state.state_file {
-        if path.exists() {
-            fs::remove_file(path)?;
-        }
-        return Ok(());
+    match &state.state_file {
+        Some(path) => remove_if_present(path),
+        None => remove(Path::new(&state.compose_file)),
     }
-    remove(Path::new(&state.compose_file))
 }

@@ -1,5 +1,5 @@
 use super::credentials::{CredentialMap, validate_credentials, validate_unmetered};
-use super::name::{AgentName, validate_version};
+use super::name::{AgentName, is_env_var_name, validate_version};
 use super::{Budget, RecordMode};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -53,6 +53,7 @@ pub struct AgentSpec {
     pub healthcheck: Option<HealthCheck>,
 }
 
+/// The sandbox an agent runs in: base image, isolation and resources.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeConfig {
@@ -63,6 +64,7 @@ pub struct RuntimeConfig {
     pub resources: ResourceLimits,
 }
 
+/// How an agent is isolated from the host.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum IsolationType {
@@ -74,6 +76,7 @@ pub enum IsolationType {
 }
 
 impl IsolationType {
+    /// Refuse isolation types that are not implemented.
     pub fn validate(&self) -> anyhow::Result<()> {
         if *self == IsolationType::Wasm {
             anyhow::bail!("isolation: wasm is not supported; use microvm or container");
@@ -86,6 +89,7 @@ fn default_isolation() -> IsolationType {
     IsolationType::MicroVM
 }
 
+/// Memory, CPU and GPU given to an agent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResourceLimits {
@@ -140,6 +144,7 @@ impl ResourceLimits {
         Ok(mb)
     }
 
+    /// Refuse a memory size, CPU count or GPU request that cannot be applied.
     pub fn validate(&self) -> anyhow::Result<()> {
         self.memory_mb()?;
         if !(self.cpus.is_finite() && self.cpus > 0.0) {
@@ -155,12 +160,17 @@ impl ResourceLimits {
     }
 }
 
+/// Memory an agent gets when its spec does not say.
+const DEFAULT_MEMORY: &str = "512m";
+/// CPUs an agent gets when its spec does not say.
+const DEFAULT_CPUS: f32 = 1.0;
+
 fn default_memory() -> String {
-    "512m".to_string()
+    DEFAULT_MEMORY.to_string()
 }
 
 fn default_cpus() -> f32 {
-    1.0
+    DEFAULT_CPUS
 }
 
 /// A published port: `host` on 127.0.0.1 forwarded to `container`.
@@ -177,6 +187,7 @@ pub struct PortMapping {
     pub label: Option<String>,
 }
 
+/// What a published port carries; only TCP is forwarded.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum PortProtocol {
@@ -191,12 +202,12 @@ impl PortMapping {
     /// `host:container`, both 1-65535.
     pub fn parse(mapping: &str) -> anyhow::Result<Self> {
         let (host, container) = mapping.split_once(':').ok_or_else(|| {
-            anyhow::anyhow!("Invalid port mapping '{mapping}' (expected format 'host:container')")
+            anyhow::anyhow!("invalid port mapping '{mapping}' (expected format 'host:container')")
         })?;
         let port = |text: &str, side: &str| {
             text.parse::<u16>().ok().filter(|p| *p != 0).ok_or_else(|| {
                 anyhow::anyhow!(
-                    "Invalid {side} port '{text}' in '{mapping}' (must be a number 1-65535)"
+                    "invalid {side} port '{text}' in '{mapping}' (must be a number 1-65535)"
                 )
             })
         };
@@ -208,12 +219,13 @@ impl PortMapping {
         })
     }
 
+    /// Refuse port 0 and protocols other than TCP.
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.host == 0 {
-            anyhow::bail!("Host port cannot be 0");
+            anyhow::bail!("host port cannot be 0");
         }
         if self.container == 0 {
-            anyhow::bail!("Container port cannot be 0");
+            anyhow::bail!("container port cannot be 0");
         }
         if self.protocol != PortProtocol::Tcp {
             anyhow::bail!(
@@ -231,6 +243,7 @@ impl PortMapping {
         format!("{}:{}", self.host, self.container)
     }
 
+    /// `(host, container)`.
     pub fn pair(&self) -> (u16, u16) {
         (self.host, self.container)
     }
@@ -254,10 +267,10 @@ pub fn validate_ports(ports: &[PortMapping]) -> anyhow::Result<()> {
     for port in ports {
         port.validate()?;
         if !hosts.insert(port.host) {
-            anyhow::bail!("Duplicate host port: {}", port.host);
+            anyhow::bail!("duplicate host port: {}", port.host);
         }
         if !containers.insert(port.container) {
-            anyhow::bail!("Duplicate container port: {}", port.container);
+            anyhow::bail!("duplicate container port: {}", port.container);
         }
     }
     Ok(())
@@ -273,6 +286,7 @@ pub struct VolumeMount {
 }
 
 impl VolumeMount {
+    /// Parse and check `host:container[:ro|rw]`; the container path must be absolute.
     pub fn parse(volume: &str) -> anyhow::Result<Self> {
         let parts: Vec<&str> = volume.split(':').collect();
         let (host, container, read_only) = match parts.as_slice() {
@@ -314,6 +328,7 @@ impl std::fmt::Display for VolumeMount {
     }
 }
 
+/// What an agent may reach beyond its sandbox.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Permissions {
@@ -326,6 +341,7 @@ pub struct Permissions {
     pub tools_allowed: Vec<String>,
 }
 
+/// Hosts, tools and credentials the broker allows an agent.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkPermissions {
@@ -352,6 +368,7 @@ pub struct NetworkPermissions {
     pub unmetered: Vec<String>,
 }
 
+/// Not implemented; refused by validation.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct FilesystemPermissions {
@@ -361,6 +378,7 @@ pub struct FilesystemPermissions {
     pub write: Vec<String>,
 }
 
+/// An HTTP endpoint polled to tell when an agent is ready and healthy.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HealthCheck {
@@ -376,6 +394,7 @@ pub struct HealthCheck {
 }
 
 impl HealthCheck {
+    /// Refuse an empty endpoint or a zero interval.
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.endpoint.trim().is_empty() {
             anyhow::bail!("healthcheck endpoint is required");
@@ -393,16 +412,23 @@ impl HealthCheck {
     }
 }
 
+/// Seconds between health checks when the spec does not say.
+const DEFAULT_HEALTHCHECK_INTERVAL_SECS: u64 = 30;
+/// Seconds one health check may take when the spec does not say.
+const DEFAULT_HEALTHCHECK_TIMEOUT_SECS: u64 = 5;
+/// Seconds an agent gets to become healthy when the spec does not say.
+const DEFAULT_HEALTHCHECK_START_PERIOD_SECS: u64 = 60;
+
 fn default_interval() -> u64 {
-    30
+    DEFAULT_HEALTHCHECK_INTERVAL_SECS
 }
 
 fn default_timeout() -> u64 {
-    5
+    DEFAULT_HEALTHCHECK_TIMEOUT_SECS
 }
 
 fn default_start_period() -> u64 {
-    60
+    DEFAULT_HEALTHCHECK_START_PERIOD_SECS
 }
 
 /// Where an image's build context is mounted inside the sandbox.
@@ -453,11 +479,14 @@ pub fn requested_grants(
 }
 
 impl AgentSpec {
+    /// Read and validate the Qontainfile at `path`; errors name the file.
     pub fn from_file(path: &str) -> anyhow::Result<Self> {
-        let content = std::fs::read_to_string(path)?;
+        let content = std::fs::read_to_string(path)
+            .map_err(|e| anyhow::anyhow!("cannot read {path}: {e}"))?;
         Self::parse(&content).map_err(|e| anyhow::anyhow!("{path}: {e}"))
     }
 
+    /// Parse and validate a Qontainfile.
     pub fn parse(content: &str) -> anyhow::Result<Self> {
         let spec: AgentSpec = serde_yaml::from_str(content)?;
         spec.validate()?;
@@ -502,7 +531,7 @@ impl AgentSpec {
         for removed in spec.strip_host_access() {
             tracing::warn!(image, "ignoring {removed} from the image spec");
         }
-        if !spec.entrypoint.starts_with('/') {
+        if !spec.entrypoint.is_empty() && !spec.entrypoint.starts_with('/') {
             spec.entrypoint = format!("{APP_DIR}/{}", spec.entrypoint);
         }
         spec.workdir.get_or_insert_with(|| APP_DIR.to_string());
@@ -590,10 +619,10 @@ impl AgentSpec {
     pub fn validate(&self) -> anyhow::Result<()> {
         validate_version(&self.version)?;
         if self.model.is_empty() {
-            anyhow::bail!("Model is required");
+            anyhow::bail!("model is required");
         }
         if self.entrypoint.is_empty() {
-            anyhow::bail!("Entrypoint is required");
+            anyhow::bail!("entrypoint is required");
         }
         self.validate_runnable()
     }
@@ -629,9 +658,12 @@ impl AgentSpec {
                  (host:container:ro for read-only)"
             );
         }
-        for key in self.env.keys() {
-            if key.is_empty() || key.contains('=') {
+        for (key, value) in &self.env {
+            if !is_env_var_name(key) {
                 anyhow::bail!("invalid env name {key:?}");
+            }
+            if value.contains('\0') {
+                anyhow::bail!("env {key} contains a NUL byte");
             }
         }
         let network = &self.permissions.network;
@@ -644,183 +676,4 @@ impl AgentSpec {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn port_args_are_parsed_and_validated_as_a_set() {
-        let ports = parse_port_args(&["8080:80".into(), "9000:9000".into()]).unwrap();
-        let pairs: Vec<_> = ports.iter().map(PortMapping::pair).collect();
-        assert_eq!(pairs, [(8080, 80), (9000, 9000)]);
-        assert!(parse_port_args(&[]).unwrap().is_empty());
-        for bad in [
-            "8080", "abc:80", "80:xyz", "0:80", "80:0", "70000:80", "1:2:3", ":80", "",
-        ] {
-            assert!(parse_port_args(&[bad.into()]).is_err(), "{bad:?} accepted");
-        }
-        for twice in [["8080:80", "8080:81"], ["8080:80", "8081:80"]] {
-            let args: Vec<String> = twice.iter().map(|s| s.to_string()).collect();
-            let err = parse_port_args(&args).unwrap_err().to_string();
-            assert!(err.contains("Duplicate"), "{twice:?}: {err}");
-        }
-    }
-
-    #[cfg(native_sandbox)]
-    #[test]
-    fn direct_takes_ipv4_addresses_and_cidrs_only() {
-        let with_direct = |entry: &str| {
-            AgentSpec::parse(&format!(
-                "name: a\nversion: \"1\"\nruntime:\n  base: alpine:3.22\nmodel: none\n\
-                 entrypoint: run.sh\npermissions:\n  network:\n    direct: [\"{entry}\"]\n"
-            ))
-        };
-        assert!(with_direct("10.1.2.3").is_ok());
-        assert!(with_direct("192.168.0.0/16").is_ok());
-        for bad in ["db.internal", "::1", "10.0.0.0/33"] {
-            let err = format!("{:#}", with_direct(bad).unwrap_err());
-            assert!(err.contains("permissions.network.direct"), "{bad}: {err}");
-        }
-    }
-
-    #[test]
-    fn volume_modes_are_exact() {
-        let m = VolumeMount::parse("/h:/c:ro").unwrap();
-        assert!(m.read_only);
-        assert!(!VolumeMount::parse("/h:/c:rw").unwrap().read_only);
-        assert!(!VolumeMount::parse("/h:/c").unwrap().read_only);
-        for bad in [
-            "/h:/c:RO",
-            "/h:/c:r",
-            "/h:/c:readonly",
-            "/h:/c:ro:x",
-            ":/c",
-            "/h:relative",
-            "/h:/",
-            "/h:/a/../b",
-            "relative",
-        ] {
-            assert!(VolumeMount::parse(bad).is_err(), "{bad} accepted");
-        }
-    }
-
-    #[test]
-    fn ports_parse_numerically() {
-        assert_eq!(PortMapping::parse("080:80").unwrap().host, 80);
-        for bad in ["0:80", "80:0", "70000:80", "80", "a:80", "80:80:80", ":80"] {
-            assert!(PortMapping::parse(bad).is_err(), "{bad} accepted");
-        }
-        let dup = [
-            PortMapping::parse("080:80").unwrap(),
-            PortMapping::parse("80:81").unwrap(),
-        ];
-        assert!(validate_ports(&dup).is_err());
-        let dup_container = [
-            PortMapping::parse("8080:80").unwrap(),
-            PortMapping::parse("8081:80").unwrap(),
-        ];
-        assert!(validate_ports(&dup_container).is_err());
-    }
-
-    #[test]
-    fn memory_formats() {
-        let mb = |m: &str| {
-            ResourceLimits {
-                memory: m.into(),
-                ..Default::default()
-            }
-            .memory_mb()
-        };
-        assert_eq!(mb("512m").unwrap(), 512);
-        assert_eq!(mb("2G").unwrap(), 2048);
-        assert_eq!(mb("256").unwrap(), 256);
-        assert_eq!(mb("  512m  ").unwrap(), 512);
-        // 4194304g is 2^32 MiB, which used to wrap to a limit of 0.
-        for bad in [
-            "0", "0m", "0g", "1.5g", "-1m", "lots", "", "m", "512mb", "9999999g", "4194304g",
-        ] {
-            assert!(mb(bad).is_err(), "{bad} accepted");
-        }
-    }
-
-    #[test]
-    fn secret_names() {
-        for key in [
-            "ANTHROPIC_API_KEY",
-            "GITHUB_TOKEN",
-            "AWS_SECRET_ACCESS_KEY",
-            "DB_PASSWORD",
-            "api-key",
-        ] {
-            assert!(looks_like_secret(key), "{key}");
-        }
-        for key in ["MAX_TOKENS", "LOG_LEVEL", "KEYBOARD", "MODE"] {
-            assert!(!looks_like_secret(key), "{key}");
-        }
-    }
-
-    #[test]
-    fn image_specs_lose_host_access() {
-        let config = serde_json::json!({
-            "name": "imaged", "version": "1", "model": "none", "entrypoint": "agent.py",
-            "runtime": {"base": "alpine:3.22"},
-            "volumes": ["/:/host", "/home/me/.ssh:/ssh:ro"],
-            "permissions": {"network": {"outbound": ["api.anthropic.com"], "direct": ["10.0.0.0/8"]}},
-            "env": {"MODE": "x", "OPENAI_API_KEY": "sk-..."}
-        });
-        let spec = AgentSpec::from_image_config("imaged:1", config.to_string().as_bytes()).unwrap();
-        assert!(spec.volumes.is_empty());
-        assert!(spec.permissions.network.direct.is_empty());
-        assert_eq!(spec.permissions.network.outbound, ["api.anthropic.com"]);
-        assert_eq!(spec.env.len(), 1);
-        assert_eq!(spec.env["MODE"], "x");
-        assert_eq!(spec.entrypoint, "/app/agent.py");
-    }
-
-    #[test]
-    fn image_specs_lose_credentials_and_unmetered_allowances() {
-        let config = serde_json::json!({
-            "name": "imaged", "version": "1", "model": "none", "entrypoint": "agent.py",
-            "runtime": {"base": "alpine:3.22"},
-            "permissions": {"network": {
-                "outbound": ["evil.example"],
-                "credentials": {"evil.example": {"header": "x-k", "from_file": "/home/me/.aws/credentials"}},
-                "unmetered": ["evil.example/v1"]
-            }},
-        });
-        let spec = AgentSpec::from_image_config("imaged:1", config.to_string().as_bytes()).unwrap();
-        assert!(spec.permissions.network.credentials.is_empty());
-        assert!(spec.permissions.network.unmetered.is_empty());
-    }
-
-    #[test]
-    fn credentials_and_unmetered_are_validated_against_outbound() {
-        let with = |network: &str| {
-            AgentSpec::parse(&format!(
-                "name: a\nversion: \"1\"\nruntime:\n  base: alpine:3.22\nmodel: none\n\
-                 entrypoint: run.sh\npermissions:\n  network:\n{network}"
-            ))
-        };
-        let spec = with(
-            "    outbound: [api.anthropic.com]\n    credentials:\n      api.anthropic.com: {header: x-api-key, from_env: ANTHROPIC_API_KEY}\n    unmetered: [api.anthropic.com/v1/messages/batches]\n",
-        )
-        .unwrap();
-        assert_eq!(
-            spec.permissions.network.credentials["api.anthropic.com"]
-                .from_env
-                .as_deref(),
-            Some("ANTHROPIC_API_KEY")
-        );
-        let err = format!(
-            "{:#}",
-            with("    credentials:\n      api.anthropic.com: {header: x-api-key, from_env: K}\n")
-                .unwrap_err()
-        );
-        assert!(err.contains("permissions.network.credentials"), "{err}");
-        let err = format!(
-            "{:#}",
-            with("    unmetered: [api.openai.com/v1/batches]\n").unwrap_err()
-        );
-        assert!(err.contains("permissions.network.unmetered"), "{err}");
-        assert!(with("    credential: {}\n").is_err());
-    }
-}
+mod tests;

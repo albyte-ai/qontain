@@ -1,0 +1,10 @@
+---
+source: tests/cli.rs
+expression: "ok(s.cmd().args(*sub).arg(\"--help\"))"
+---
+Check that this host and build can run agents, and say what to fix
+
+Usage: qontain doctor
+
+Options:
+  -h, --help  Print help

@@ -7,6 +7,8 @@ use qontain::state::usage::UsageStore;
 
 /// Events read from the end of each run's log when looking for an agent.
 const EVENT_SCAN_LINES: usize = 5000;
+/// How far back from the end of each run's log events are read.
+const EVENT_SCAN_BYTES: u64 = 64 << 20;
 /// Tool calls shown.
 const TOOL_CALLS_SHOWN: usize = 20;
 
@@ -19,7 +21,7 @@ pub struct InspectArgs {
     #[arg(long, default_value_t = false)]
     pub network: bool,
 
-    /// Show token/cost usage and budget
+    /// Show token and cost usage and the budget
     #[arg(long, default_value_t = false)]
     pub usage: bool,
 
@@ -80,7 +82,7 @@ pub async fn execute(args: InspectArgs, runtime: &dyn Runtime) -> anyhow::Result
         .started_at
         .parse::<u64>()
         .ok()
-        .map(|started| now_secs().saturating_sub(started));
+        .map(|started| qontain::state::clock::now_secs().saturating_sub(started));
     let budget_remaining = budget.as_ref().map(|b| {
         b.remaining(
             usage.total_tokens(),
@@ -146,29 +148,29 @@ pub async fn execute(args: InspectArgs, runtime: &dyn Runtime) -> anyhow::Result
             .collect();
         println!("\n=== Network ===");
         println!("  Ports: {}", ports.join(", "));
-        println!("  Bytes In (via broker): {}", inspection.usage.bytes_in);
-        println!("  Bytes Out (via broker): {}", inspection.usage.bytes_out);
+        println!("  Bytes in (via broker): {}", inspection.usage.bytes_in);
+        println!("  Bytes out (via broker): {}", inspection.usage.bytes_out);
     }
 
     if all || args.usage {
         let u = &inspection.usage;
         println!("\n=== Usage ===");
         println!(
-            "  Tokens Used: {} ({} prompt, {} completion)",
+            "  Tokens used: {} ({} prompt, {} completion)",
             u.total_tokens, u.prompt_tokens, u.completion_tokens
         );
         println!("  Cost: ${:.4}", u.cost_usd);
         println!("  Requests: {}", u.requests);
-        println!("  Tool Calls: {}", u.tool_calls);
+        println!("  Tool calls: {}", u.tool_calls);
         if let Some(remaining) = &inspection.budget_remaining {
-            println!("  Budget Remaining: {remaining}");
+            println!("  Budget remaining: {remaining}");
         }
     }
 
     if all || args.tools {
         match &inspection.run_id {
-            Some(run) => println!("\n=== Tool Calls (run {}) ===", sanitize(run)),
-            None => println!("\n=== Tool Calls ==="),
+            Some(run) => println!("\n=== Tool calls (run {}) ===", sanitize(run)),
+            None => println!("\n=== Tool calls ==="),
         }
         if inspection.tool_calls.is_empty() {
             println!("  (none recorded)");
@@ -206,7 +208,7 @@ fn newest_run_with(agent: &str) -> (Option<String>, Vec<Event>) {
             continue;
         }
         let path = dir.join(format!("{run}.jsonl"));
-        let Ok(lines) = qontain::tail::last_lines(&path, EVENT_SCAN_LINES, 64 << 20) else {
+        let Ok(lines) = qontain::tail::last_lines(&path, EVENT_SCAN_LINES, EVENT_SCAN_BYTES) else {
             continue;
         };
         let events: Vec<Event> = lines
@@ -227,11 +229,4 @@ fn detail_str(event: &Event, key: &str) -> String {
         Some(other) => other.to_string(),
         None => String::new(),
     }
-}
-
-fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }

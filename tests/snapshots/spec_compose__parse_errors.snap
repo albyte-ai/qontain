@@ -1,0 +1,27 @@
+---
+source: tests/spec_compose.rs
+expression: report
+---
+## compose empty
+missing field `agents`
+
+## compose bad version
+unsupported compose version "2"; only "1" exists
+
+## compose unknown field
+agents.a: unknown field `budjet`, expected one of `image`, `build`, `ports`, `env`, `volumes`, `depends_on`, `tools`, `networks`, `budget`, `replicas`, `entrypoint`, `healthcheck`, `outbound`, `accept_image_policy`, `isolation`, `credentials`, `unmetered`, `record` at line 5 column 5
+
+## compose dependency cycle
+circular dependency involving 'a'
+
+## compose unknown dependency
+agent 'a' depends on 'ghost' which is not defined
+
+## compose wire to nobody
+wire 'a.out' references destination agent 'ghost' which is not defined
+
+## compose bad wire source
+wire 'from' must be 'agent.channel', got 'a'
+
+## compose unsupported schema keyword
+wire 'a.out' schema: $: unsupported schema keyword 'oneOf'; supported: type, enum, const, properties, required, additionalProperties, items, minItems, maxItems, minLength, maxLength, minimum, maximum, exclusiveMinimum, exclusiveMaximum, pattern

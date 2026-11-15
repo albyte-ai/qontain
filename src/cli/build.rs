@@ -5,7 +5,7 @@ use qontain::spec::agent::looks_like_secret;
 
 #[derive(Args)]
 pub struct BuildArgs {
-    /// Path to the Qontainfile (default: ./Qontainfile.yaml)
+    /// Path to the Qontainfile
     #[arg(short, long, default_value = "Qontainfile.yaml")]
     pub file: String,
 
@@ -13,7 +13,7 @@ pub struct BuildArgs {
     #[arg(short, long)]
     pub tag: Option<String>,
 
-    /// Don't use cache when building
+    /// Build without the layer cache
     #[arg(long, default_value_t = false)]
     pub no_cache: bool,
 }
@@ -31,15 +31,16 @@ pub async fn execute(args: BuildArgs) -> anyhow::Result<()> {
     println!("Building agent image: {}", tag);
     println!("  Agent: {}", spec.name);
     println!("  Model: {}", spec.model);
-    println!("  Tools: {:?}", spec.tools);
-    println!("  Ports: {:?}", spec.port_args());
+    println!("  Tools: {}", spec.tools.join(", "));
+    println!("  Ports: {}", spec.port_args().join(", "));
 
     // Pull the base now so a bad base image fails the build, not the run.
     ImageBuilder::new()?
         .build(&spec, &tag, args.no_cache)
         .await?;
 
-    let file = std::fs::canonicalize(&args.file)?;
+    let file = std::fs::canonicalize(&args.file)
+        .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", args.file))?;
     let context = file
         .parent()
         .ok_or_else(|| anyhow::anyhow!("{} has no parent directory", file.display()))?;
@@ -49,7 +50,7 @@ pub async fn execute(args: BuildArgs) -> anyhow::Result<()> {
         context,
     )?;
 
-    println!("\nSuccessfully built image: {} ({})", tag, digest);
+    println!("\nBuilt image {tag} ({digest})");
     Ok(())
 }
 
@@ -84,34 +85,4 @@ fn image_spec(spec: &AgentSpec) -> anyhow::Result<AgentSpec> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn spec(tail: &str) -> AgentSpec {
-        AgentSpec::parse(&format!(
-            "name: a\nversion: \"1\"\nruntime:\n  base: alpine:3.22\nmodel: none\nentrypoint: run.sh\n{tail}"
-        ))
-        .unwrap()
-    }
-
-    #[test]
-    fn images_carry_no_host_mounts_or_direct_openings() {
-        let built = image_spec(&spec(
-            "volumes: [\"/home:/home\"]\npermissions:\n  network:\n    direct: [10.0.0.1]\n    outbound: [api.anthropic.com]\nenv:\n  MODE: x\n",
-        ))
-        .unwrap();
-        assert!(built.volumes.is_empty());
-        assert!(built.permissions.network.direct.is_empty());
-        assert_eq!(built.permissions.network.outbound, ["api.anthropic.com"]);
-        assert_eq!(built.env["MODE"], "x");
-    }
-
-    #[test]
-    fn secret_looking_env_is_refused() {
-        let err = image_spec(&spec("env:\n  OPENAI_API_KEY: sk-x\n  MAX_TOKENS: \"5\"\n"))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("OPENAI_API_KEY"), "{err}");
-        assert!(!err.contains("MAX_TOKENS"), "{err}");
-    }
-}
+mod tests;

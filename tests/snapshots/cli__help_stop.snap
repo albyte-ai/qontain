@@ -1,0 +1,15 @@
+---
+source: tests/cli.rs
+expression: "ok(s.cmd().args(*sub).arg(\"--help\"))"
+---
+Stop a running agent
+
+Usage: qontain stop [OPTIONS] <AGENT>
+
+Arguments:
+  <AGENT>  Agent name or ID
+
+Options:
+  -f, --force              Kill the agent immediately
+  -t, --timeout <TIMEOUT>  Seconds to wait for the agent to stop before killing it [default: 10]
+  -h, --help               Print help

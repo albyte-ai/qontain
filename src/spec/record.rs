@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+/// What the flight recorder keeps of an agent's traffic.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RecordMode {
@@ -16,6 +17,7 @@ pub enum RecordMode {
 }
 
 impl RecordMode {
+    /// Whether bodies are recorded.
     pub fn is_full(&self) -> bool {
         *self == RecordMode::Full
     }

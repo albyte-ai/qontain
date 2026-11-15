@@ -3,12 +3,13 @@ use super::agent::{
     validate_ports,
 };
 use super::credentials::{CredentialMap, validate_credential_shapes, validate_unmetered};
-use super::name::{AgentName, parse_wire_source};
+use super::name::{AgentName, is_env_var_name, parse_wire_source};
 use super::{Budget, RecordMode};
 use crate::network::provider::prices::{PriceMap, validate_prices};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+/// A compose file: several agents, their wires and a shared cost ceiling.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ComposeSpec {
@@ -21,7 +22,7 @@ pub struct ComposeSpec {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub networks: HashMap<String, NetworkConfig>,
     /// Declared agent-to-agent channels: "researcher.findings -> coder".
-    /// Messages flow ONLY along declared wires; everything else is denied.
+    /// Messages flow only along declared wires; everything else is denied.
     #[serde(default)]
     pub wires: Vec<WireSpec>,
     /// Aggregate spend ceiling across every agent of the run: the broker's
@@ -56,7 +57,7 @@ impl WireSpec {
         parse_wire_source(&self.from)?;
         self.from
             .split_once('.')
-            .ok_or_else(|| anyhow::anyhow!("Wire 'from' must be 'agent.channel'"))
+            .ok_or_else(|| anyhow::anyhow!("wire 'from' must be 'agent.channel'"))
     }
 }
 
@@ -69,36 +70,45 @@ pub fn validate_wires(wires: &[WireSpec], is_agent: impl Fn(&str) -> bool) -> an
         let (from_agent, _) = parse_wire_source(&wire.from)?;
         if !is_agent(from_agent.as_str()) {
             anyhow::bail!(
-                "Wire '{}' references source agent '{}' which is not defined",
+                "wire '{}' references source agent '{}' which is not defined",
                 wire.from,
                 from_agent
             );
         }
         if !is_agent(&wire.to) {
             anyhow::bail!(
-                "Wire '{}' references destination agent '{}' which is not defined",
+                "wire '{}' references destination agent '{}' which is not defined",
                 wire.from,
                 wire.to
             );
         }
         if !sources.insert(wire.from.as_str()) {
             anyhow::bail!(
-                "Wire '{}' is declared twice; a channel has one destination",
+                "wire '{}' is declared twice; a channel has one destination",
                 wire.from
             );
         }
         if let Some(schema) = &wire.schema {
             super::schema::check(schema)
-                .map_err(|e| anyhow::anyhow!("Wire '{}' schema: {e}", wire.from))?;
+                .map_err(|e| anyhow::anyhow!("wire '{}' schema: {e}", wire.from))?;
         }
     }
     Ok(())
 }
 
+/// The only compose file format version.
+const COMPOSE_VERSION: &str = "1";
+
+/// The version and model of an agent run from a plain OCI image, which has
+/// no spec to name them.
+const OCI_AGENT_VERSION: &str = "1.0";
+const OCI_AGENT_MODEL: &str = "none";
+
 fn default_version() -> String {
-    "1".to_string()
+    COMPOSE_VERSION.to_string()
 }
 
+/// One agent of a compose file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentService {
@@ -187,12 +197,8 @@ impl AgentService {
         let image = self
             .image
             .clone()
-            .ok_or_else(|| anyhow::anyhow!("Agent '{name}' must specify 'image'"))?;
-        let local = crate::runtime::image::agent_image_store()
-            .and_then(|store| store.resolve(&image))
-            .is_ok_and(|found| found.is_some());
-
-        let mut spec = if local {
+            .ok_or_else(|| anyhow::anyhow!("agent '{name}' must specify 'image'"))?;
+        let mut spec = if Self::is_local_image(&name, &image)? {
             let mut spec = AgentSpec::from_image(&image)?;
             if let Some(isolation) = &self.isolation {
                 spec.runtime.isolation = isolation.clone();
@@ -230,7 +236,7 @@ impl AgentService {
                 .filter_map(|(field, asked)| asked.then_some(field))
                 .collect();
                 anyhow::bail!(
-                    "Agent '{name}': image {image} asks for {grants}, and qontain does not grant \
+                    "agent '{name}': image {image} asks for {grants}, and qontain does not grant \
                      an image's own policy. Set {} on the service ([] for none), or add \
                      `accept_image_policy: true` to grant what the image asks for",
                     unset.join(" and ")
@@ -243,14 +249,14 @@ impl AgentService {
         } else {
             let mut spec = AgentSpec {
                 name: String::new(),
-                version: "1.0".to_string(),
+                version: OCI_AGENT_VERSION.to_string(),
                 description: String::new(),
                 runtime: RuntimeConfig {
                     base: image,
                     isolation: self.isolation.clone().unwrap_or(IsolationType::Container),
                     resources: ResourceLimits::default(),
                 },
-                model: "none".to_string(),
+                model: OCI_AGENT_MODEL.to_string(),
                 tools: self.tools.clone().unwrap_or_default(),
                 ports: Vec::new(),
                 permissions: Default::default(),
@@ -279,35 +285,49 @@ impl AgentService {
             .map(|p| PortMapping::parse(p))
             .collect::<anyhow::Result<_>>()?;
         spec.validate_runnable()
-            .map_err(|e| anyhow::anyhow!("Agent '{name}': {e}"))?;
+            .map_err(|e| anyhow::anyhow!("agent '{name}': {e}"))?;
         Ok(spec)
+    }
+
+    /// Whether `image` names a locally stored agent image. A name that is
+    /// not an image reference is an OCI image for the runtime to reject; a
+    /// stored image that cannot be read is an error, not a reason to run a
+    /// registry image of the same name instead.
+    fn is_local_image(name: &AgentName, image: &str) -> anyhow::Result<bool> {
+        if qontain_oci::ImageReference::parse(image).is_err() {
+            return Ok(false);
+        }
+        let found = crate::runtime::image::agent_image_store()
+            .and_then(|store| store.resolve(image))
+            .map_err(|e| anyhow::anyhow!("agent '{name}': local image {image}: {e}"))?;
+        Ok(found.is_some())
     }
 
     /// Checks that need only this service.
     fn validate(&self, name: &str) -> anyhow::Result<()> {
-        let context = |e: anyhow::Error| anyhow::anyhow!("Agent '{name}': {e}");
+        let context = |e: anyhow::Error| anyhow::anyhow!("agent '{name}': {e}");
         match (&self.image, &self.build) {
             (_, Some(_)) => anyhow::bail!(
-                "Agent '{name}' uses 'build:', which compose does not support; build the image \
+                "agent '{name}' uses 'build:', which compose does not support; build the image \
                  with `qontain build` and reference it with 'image:'"
             ),
-            (None, None) => anyhow::bail!("Agent '{name}' must specify 'image'"),
+            (None, None) => anyhow::bail!("agent '{name}' must specify 'image'"),
             (Some(image), None) if image.trim().is_empty() => {
-                anyhow::bail!("Agent '{name}' has an empty 'image'")
+                anyhow::bail!("agent '{name}' has an empty 'image'")
             }
             _ => {}
         }
         match self.replicas {
-            Some(0) => anyhow::bail!("Agent '{name}' sets replicas=0; remove the agent instead"),
+            Some(0) => anyhow::bail!("agent '{name}' sets replicas=0; remove the agent instead"),
             Some(n) if n > 1 => anyhow::bail!(
-                "Agent '{name}' sets replicas={n} but multi-replica is not yet supported; \
+                "agent '{name}' sets replicas={n} but multi-replica is not yet supported; \
                  use separate agents instead"
             ),
             _ => {}
         }
         if !self.networks.is_empty() {
             anyhow::bail!(
-                "Agent '{name}' sets 'networks', which is not supported yet: every agent gets its \
+                "agent '{name}' sets 'networks', which is not supported yet: every agent gets its \
                  own isolated network and talks to others over declared wires"
             );
         }
@@ -319,7 +339,7 @@ impl AgentService {
             .as_deref()
             .is_some_and(|e| e.trim().is_empty())
         {
-            anyhow::bail!("Agent '{name}' has an empty 'entrypoint'; omit it to use the image's");
+            anyhow::bail!("agent '{name}' has an empty 'entrypoint'; omit it to use the image's");
         }
         let ports = self
             .ports
@@ -337,12 +357,15 @@ impl AgentService {
         if let Some(healthcheck) = &self.healthcheck {
             healthcheck.validate().map_err(context)?;
         }
-        for key in self.env.keys() {
-            if key.is_empty() || key.contains('=') {
-                anyhow::bail!("Agent '{name}': invalid env name {key:?}");
+        for (key, value) in &self.env {
+            if !is_env_var_name(key) {
+                anyhow::bail!("agent '{name}': invalid env name {key:?}");
+            }
+            if value.contains('\0') {
+                anyhow::bail!("agent '{name}': env {key} contains a NUL byte");
             }
             if key == crate::network::broker::wire_auth::WIRE_KEY_ENV {
-                anyhow::bail!("Agent '{name}': {key} is set by qontain, not the compose file");
+                anyhow::bail!("agent '{name}': {key} is set by qontain, not the compose file");
             }
         }
         // The outbound allowlist may come from the image, so the hosts are
@@ -362,7 +385,8 @@ impl ComposeSpec {
     /// Relative volume host paths resolve against the compose file's
     /// directory, as in docker compose, not the caller's working directory.
     pub fn from_file(path: &str) -> anyhow::Result<Self> {
-        let content = std::fs::read_to_string(path)?;
+        let content = std::fs::read_to_string(path)
+            .map_err(|e| anyhow::anyhow!("cannot read {path}: {e}"))?;
         let mut spec: ComposeSpec =
             serde_yaml::from_str(&content).map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
         let base = std::path::Path::new(path)
@@ -380,21 +404,23 @@ impl ComposeSpec {
         Ok(spec)
     }
 
+    /// Parse and validate a compose file.
     pub fn parse(content: &str) -> anyhow::Result<Self> {
         let spec: ComposeSpec = serde_yaml::from_str(content)?;
         spec.validate()?;
         Ok(spec)
     }
 
+    /// Check every agent, its dependencies, ports and wires.
     pub fn validate(&self) -> anyhow::Result<()> {
-        if self.version != "1" {
+        if self.version != COMPOSE_VERSION {
             anyhow::bail!(
                 "unsupported compose version {:?}; only \"1\" exists",
                 self.version
             );
         }
         if self.agents.is_empty() {
-            anyhow::bail!("At least one agent must be defined");
+            anyhow::bail!("at least one agent must be defined");
         }
         if let Some(ceiling) = self.max_total_cost_usd
             && !(ceiling.is_finite() && ceiling > 0.0)
@@ -411,20 +437,20 @@ impl ComposeSpec {
 
         let mut all_host_ports: HashMap<u16, &str> = HashMap::new();
         for (name, service) in &self.agents {
-            AgentName::parse(name).map_err(|e| anyhow::anyhow!("Agent '{name}': {e}"))?;
+            AgentName::parse(name).map_err(|e| anyhow::anyhow!("agent '{name}': {e}"))?;
             service.validate(name)?;
             for dep in &service.depends_on {
                 if dep == name {
-                    anyhow::bail!("Agent '{}' cannot depend on itself", name);
+                    anyhow::bail!("agent '{}' cannot depend on itself", name);
                 }
                 if !self.agents.contains_key(dep) {
-                    anyhow::bail!("Agent '{}' depends on '{}' which is not defined", name, dep);
+                    anyhow::bail!("agent '{}' depends on '{}' which is not defined", name, dep);
                 }
             }
             for port in &service.ports {
                 let host = PortMapping::parse(port)?.host;
                 if let Some(other) = all_host_ports.insert(host, name) {
-                    anyhow::bail!("Duplicate host port '{host}' in agents '{other}' and '{name}'");
+                    anyhow::bail!("duplicate host port '{host}' in agents '{other}' and '{name}'");
                 }
             }
         }
@@ -433,6 +459,7 @@ impl ComposeSpec {
         validate_wires(&self.wires, |agent| self.agents.contains_key(agent))
     }
 
+    /// Agent names with every dependency before its dependents; errors on a cycle.
     pub fn startup_order(&self) -> anyhow::Result<Vec<String>> {
         let mut order = Vec::new();
         let mut state: HashMap<&str, VisitState> = HashMap::new();
@@ -452,7 +479,7 @@ impl ComposeSpec {
     ) -> anyhow::Result<()> {
         match state.get(name) {
             Some(VisitState::InProgress) => {
-                anyhow::bail!("Circular dependency detected involving '{}'", name);
+                anyhow::bail!("circular dependency involving '{}'", name);
             }
             Some(VisitState::Done) => return Ok(()),
             None => {}
@@ -471,9 +498,13 @@ impl ComposeSpec {
     }
 }
 
-/// Resolve a volume's relative host path against `base`.
+/// Resolve a volume's relative host path against `base`. An entry without
+/// a container path is left as written: it names the container path too,
+/// which must be absolute, so validation refuses a relative one.
 fn resolve_volume(volume: &str, base: &std::path::Path) -> String {
-    let (host, rest) = volume.split_once(':').unwrap_or((volume, ""));
+    let Some((host, rest)) = volume.split_once(':') else {
+        return volume.to_string();
+    };
     if host.is_empty() || std::path::Path::new(host).is_absolute() {
         return volume.to_string();
     }
@@ -482,12 +513,7 @@ fn resolve_volume(volume: &str, base: &std::path::Path) -> String {
         .components()
         .filter(|c| !matches!(c, std::path::Component::CurDir))
         .collect();
-    let resolved = resolved.to_string_lossy();
-    if rest.is_empty() {
-        resolved.to_string()
-    } else {
-        format!("{resolved}:{rest}")
-    }
+    format!("{}:{rest}", resolved.to_string_lossy())
 }
 
 #[derive(Clone, Copy)]
@@ -495,3 +521,6 @@ enum VisitState {
     InProgress,
     Done,
 }
+
+#[cfg(test)]
+mod tests;

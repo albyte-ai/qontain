@@ -308,7 +308,7 @@ What was built, and where it departs from the proposal above.
   `password_env`, `ca_file` and `run`.
 - **Tests.** Contract tests run admission against the ledger and against
   leases, and the lease store against memory and a real Redis
-  (`QONTAIN_TEST_REDIS_URL`). A property test (`tests/shared_budget_test.rs`)
+  (`QONTAIN_TEST_REDIS_URL`). A property test (`tests/state_budget_store_leased.rs`)
   runs 2-4 in-process brokers on one store with random request sizes,
   metering overruns, a broker crash and a store outage (a TCP relay to Redis
   that is cut), and checks the bound above and that nothing is admitted

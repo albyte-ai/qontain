@@ -1,0 +1,51 @@
+---
+source: tests/spec_agent.rs
+expression: report
+---
+## empty
+missing field `name`
+
+## not yaml
+name: invalid type: sequence, expected a string at line 1 column 7
+
+## missing entrypoint
+missing field `entrypoint`
+
+## unknown field
+unknown field `budjet`, expected one of `name`, `version`, `description`, `runtime`, `model`, `tools`, `ports`, `permissions`, `budget`, `record`, `env`, `volumes`, `entrypoint`, `workdir`, `healthcheck` at line 8 column 1
+
+## bad name
+invalid agent name "Bad_Name!": must start with a lowercase letter or digit
+
+## bad version
+version is required
+
+## wasm isolation
+isolation: wasm is not supported; use microvm or container
+
+## unknown isolation
+runtime.isolation: unknown variant `vm`, expected one of `microvm`, `container`, `wasm` at line 5 column 14
+
+## zero budget
+budget max_tokens must be greater than 0
+
+## negative cost
+budget max_cost_usd must be positive and finite, got -1
+
+## bad on_exceed
+budget.on_exceed: unknown variant `explode`, expected one of `stop`, `warn`, `pause` at line 10 column 14
+
+## bad port
+host port cannot be 0
+
+## bad memory
+resources.memory "lots" is invalid: use megabytes with an optional m or g suffix, e.g. 512m or 2g
+
+## unmetered not allowlisted
+permissions.network.unmetered: unmetered entry api.anthropic.com/v1/messages/batches: api.anthropic.com is not in the outbound allowlist
+
+## credential not allowlisted
+permissions.network.credentials: credential for api.anthropic.com: the host is not in the outbound allowlist; add it to outbound
+
+## credential without source
+permissions.network.credentials: credential for api.anthropic.com: set from_env or from_file

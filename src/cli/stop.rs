@@ -6,11 +6,11 @@ pub struct StopArgs {
     /// Agent name or ID
     pub agent: String,
 
-    /// Force stop (kill immediately)
+    /// Kill the agent immediately
     #[arg(short, long, default_value_t = false)]
     pub force: bool,
 
-    /// Timeout in seconds before force kill
+    /// Seconds to wait for the agent to stop before killing it
     #[arg(short, long, default_value_t = 10)]
     pub timeout: u64,
 }

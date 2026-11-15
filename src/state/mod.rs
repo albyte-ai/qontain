@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use store::JsonFileStore;
 
+/// A running agent as recorded in the state file.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AgentState {
     pub id: String,
@@ -48,32 +49,38 @@ pub struct StateStore {
 }
 
 impl StateStore {
+    /// The store at `~/.qontain/state.json`.
     pub fn new() -> Result<Self> {
         Self::with_path(paths::qontain_dir()?.join("state.json"))
     }
 
+    /// The store at `path`.
     pub fn with_path(path: PathBuf) -> Result<Self> {
         Ok(Self {
             file: JsonFileStore::new(path)?,
         })
     }
 
+    /// Record an agent, replacing any record with its id.
     pub fn register_agent(&self, state: AgentState) -> Result<()> {
         self.file.update(|store| {
             store.agents.insert(state.id.clone(), state);
         })
     }
 
+    /// Forget the agent with `id`; an unknown id is not an error.
     pub fn remove_agent(&self, id: &str) -> Result<()> {
         self.file.update(|store| {
             store.agents.remove(id);
         })
     }
 
+    /// Every recorded agent.
     pub fn list_agents(&self) -> Result<Vec<AgentState>> {
         Ok(self.file.load()?.agents.into_values().collect())
     }
 
+    /// The agent with this id, or else this name.
     pub fn get_agent(&self, id_or_name: &str) -> Result<Option<AgentState>> {
         let mut store = self.file.load()?;
         if let Some(agent) = store.agents.remove(id_or_name) {
@@ -93,24 +100,17 @@ pub fn signal_target(pid: u32) -> Option<nix::unistd::Pid> {
         .map(nix::unistd::Pid::from_raw)
 }
 
-#[cfg(test)]
-mod signal_target_tests {
-    use super::signal_target;
-
-    #[test]
-    fn only_positive_i32_pids_are_signalled() {
-        assert_eq!(signal_target(0), None);
-        assert_eq!(
-            signal_target(u32::MAX),
-            None,
-            "would be kill(-1): every process"
-        );
-        assert_eq!(
-            signal_target(u32::MAX - 1),
-            None,
-            "would be a process group"
-        );
-        assert_eq!(signal_target(i32::MAX as u32 + 1), None);
-        assert_eq!(signal_target(42).map(|p| p.as_raw()), Some(42));
-    }
+/// Whether a process with `pid` exists. One owned by another user (signal
+/// 0 refused with EPERM) exists too: treating it as gone would forget a
+/// supervisor started with sudo while it still runs.
+pub fn is_running(pid: u32) -> bool {
+    signal_target(pid).is_some_and(|p| {
+        matches!(
+            nix::sys::signal::kill(p, None),
+            Ok(()) | Err(nix::errno::Errno::EPERM)
+        )
+    })
 }
+
+#[cfg(test)]
+mod tests;

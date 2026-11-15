@@ -1,10 +1,12 @@
+use super::compose::DEFAULT_COMPOSE_FILE;
 use super::text::sanitize;
 use clap::Args;
 use qontain::spec::{Budget, BudgetRemaining, ComposeSpec};
 use qontain::state::StateStore;
 use qontain::state::usage::UsageStore;
 
-const DEFAULT_COMPOSE_FILE: &str = "qontain-compose.yaml";
+/// ANSI: clear the screen and move the cursor home.
+const CLEAR_SCREEN: &str = "\x1B[2J\x1B[H";
 
 #[derive(Args)]
 pub struct TopArgs {
@@ -17,7 +19,7 @@ pub struct TopArgs {
     #[arg(short, long, default_value_t = 0)]
     pub watch: u64,
 
-    /// Output as JSON
+    /// Output as JSON, one line per refresh
     #[arg(long, default_value_t = false)]
     pub json: bool,
 }
@@ -44,7 +46,7 @@ pub async fn execute(args: TopArgs) -> anyhow::Result<()> {
         }
         tokio::time::sleep(std::time::Duration::from_secs(args.watch)).await;
         if !args.json {
-            print!("\x1B[2J\x1B[H");
+            print!("{CLEAR_SCREEN}");
         }
     }
 }
@@ -71,7 +73,7 @@ fn rows(usage_store: &UsageStore, compose: Option<&ComposeSpec>) -> anyhow::Resu
         Some(c) => c.agents.keys().cloned().collect(),
         None => registered.iter().map(|a| a.name.clone()).collect(),
     };
-    let now = now_secs();
+    let now = qontain::state::clock::now_secs();
 
     Ok(names
         .into_iter()
@@ -135,11 +137,4 @@ fn render(rows: &[Row]) {
             left,
         );
     }
-}
-
-fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }

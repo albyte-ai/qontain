@@ -55,17 +55,17 @@ pub enum Command {
     Stop(stop::StopArgs),
     /// Show the flight recorder for a run (egress, tool calls, channel messages)
     Events(events::EventsArgs),
-    /// Live per-agent usage: tokens, cost, requests, tool calls, budget left
+    /// Show live per-agent usage: tokens, cost, requests, tool calls and budget left
     Top(top::TopArgs),
-    /// Run the egress broker standalone as a sidecar (ECS/k8s/EC2), config-driven
+    /// Run the egress broker standalone from a config file, as a sidecar (ECS, Kubernetes, EC2)
     Broker(broker::BrokerArgs),
-    /// Global kill switch: stop every agent and supervisor on this host
+    /// Stop every agent and supervisor on this host (the global kill switch)
     KillAll(kill_all::KillAllArgs),
-    /// Read-only web dashboard on a loopback address
+    /// Serve a read-only web dashboard on a loopback address
     Dashboard(dashboard::DashboardArgs),
     /// Check that this host and build can run agents, and say what to fix
     Doctor(doctor::DoctorArgs),
-    /// Initialize a new Qontainfile in the current directory
+    /// Create a Qontainfile.yaml in the current directory
     Init,
 }
 
@@ -131,14 +131,30 @@ fn create_mock_runtime() -> MockRuntime {
     }
 }
 
+/// The Qontainfile `qontain init` writes.
+const QONTAINFILE_TEMPLATE: &str = include_str!("../../examples/Qontainfile.yaml");
+
+/// The file `qontain init` creates, in the current directory.
+const INIT_FILE: &str = "Qontainfile.yaml";
+
 async fn init_project() -> anyhow::Result<()> {
-    let template = include_str!("../../examples/Qontainfile.yaml");
-    let path = std::path::Path::new("Qontainfile.yaml");
-    if path.exists() {
-        anyhow::bail!("Qontainfile.yaml already exists in this directory");
-    }
-    std::fs::write(path, template)?;
-    println!("Created Qontainfile.yaml");
+    use std::io::Write;
+    // create_new: never overwrite a file, or write through a symlink, that
+    // appeared after any check.
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(INIT_FILE)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            anyhow::bail!("{INIT_FILE} already exists in this directory")
+        }
+        Err(e) => anyhow::bail!("cannot create {INIT_FILE}: {e}"),
+    };
+    file.write_all(QONTAINFILE_TEMPLATE.as_bytes())
+        .map_err(|e| anyhow::anyhow!("cannot write {INIT_FILE}: {e}"))?;
+    println!("Created {INIT_FILE}");
     println!("Edit it to configure your agent, then run: qontain build");
     Ok(())
 }

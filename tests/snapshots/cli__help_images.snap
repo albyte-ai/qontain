@@ -1,0 +1,11 @@
+---
+source: tests/cli.rs
+expression: "ok(s.cmd().args(*sub).arg(\"--help\"))"
+---
+List local agent images
+
+Usage: qontain images [OPTIONS]
+
+Options:
+      --json  Output as JSON
+  -h, --help  Print help

@@ -1,0 +1,11 @@
+---
+source: tests/cli.rs
+expression: "ok(s.cmd().args(*sub).arg(\"--help\"))"
+---
+Stop every agent in the compose file
+
+Usage: qontain compose down [OPTIONS]
+
+Options:
+  -f, --file <FILE>  Path to the compose file [default: qontain-compose.yaml]
+  -h, --help         Print help

@@ -6,6 +6,12 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::Duration;
 
+/// How far back from the end of a log its last lines are looked for.
+const MAX_TAIL_BYTES: u64 = 64 << 20;
+
+/// How often `--follow` checks the log for new output.
+const FOLLOW_INTERVAL: Duration = Duration::from_millis(250);
+
 #[derive(Args)]
 pub struct LogsArgs {
     /// Agent name or ID
@@ -53,18 +59,23 @@ pub async fn execute(args: LogsArgs) -> anyhow::Result<()> {
         );
     }
 
-    let mut out = std::io::stdout().lock();
+    if !args.follow {
+        let lines = qontain::tail::last_lines(&path, args.tail, MAX_TAIL_BYTES)?;
+        return print_lines(&lines);
+    }
     // Follow from where the tail was read, not from wherever the file has
     // grown to by then, so no line appended in between is lost.
-    let (lines, end) = qontain::tail::last_lines_and_end(&path, args.tail, 64 << 20)?;
+    let (lines, end) = qontain::tail::last_lines_and_end(&path, args.tail, MAX_TAIL_BYTES)?;
+    print_lines(&lines)?;
+    follow(&path, end).await
+}
+
+fn print_lines(lines: &[String]) -> anyhow::Result<()> {
+    let mut out = std::io::stdout().lock();
     for line in lines {
-        writeln!(out, "{}", sanitize(&line))?;
+        writeln!(out, "{}", sanitize(line))?;
     }
     out.flush()?;
-    drop(out);
-    if args.follow {
-        follow(&path, end).await?;
-    }
     Ok(())
 }
 
@@ -75,7 +86,7 @@ async fn follow(path: &Path, mut offset: u64) -> anyhow::Result<()> {
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => return Ok(()),
-            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+            _ = tokio::time::sleep(FOLLOW_INTERVAL) => {}
         }
         let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         if len < offset {
