@@ -7,9 +7,15 @@
 //!
 //!   sudo -E env PATH=$PATH QONTAIN_REQUIRE_PRIVILEGED_TESTS=1 \
 //!     cargo test -p qontain-native --test vmm_view_root -- --test-threads=1
+//!
+//! (The test target keeps the name CI runs it by; the file is named after
+//! src/view.rs, whose minimal root these tests check.)
 
 #![cfg(target_os = "linux")]
 
+mod common;
+
+use common::status_field;
 use qontain_native::{
     NativeContainer, NativeContainerConfig, RootfsMode, SandboxNetwork, SandboxOptions, ViewBind,
     VmmLaunch, VmmView,
@@ -19,12 +25,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 fn privileged() -> bool {
-    let ok =
-        unsafe { libc::geteuid() } == 0 && Path::new("/sys/fs/cgroup/cgroup.controllers").exists();
-    if !ok {
-        qontain_native::skip_privileged_test("needs root and cgroup v2");
-    }
-    ok
+    common::privileged(false)
 }
 
 /// root/ (the guest root), out/ (results, read-write), ro/ (a read-only
@@ -134,14 +135,6 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.base);
     }
-}
-
-fn status_field<'a>(status: &'a str, key: &str) -> &'a str {
-    status
-        .lines()
-        .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))
-        .map(str::trim)
-        .unwrap_or_else(|| panic!("{key} missing from:\n{status}"))
 }
 
 fn host_interfaces() -> Vec<String> {

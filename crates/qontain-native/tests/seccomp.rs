@@ -57,6 +57,7 @@ fn vmm() -> anyhow::Result<()> {
 }
 
 fn raw_clone(flags: libc::c_int) -> i64 {
+    // SAFETY: a probe: integer, null or live-local arguments, in a process that exists only to make it.
     unsafe {
         libc::syscall(
             libc::SYS_clone,
@@ -98,6 +99,7 @@ fn container_policy_blocks_nested_namespaces() {
                 }
             }
             if !fails_with(
+                // SAFETY: a probe: integer, null or live-local arguments, in a process that exists only to make it.
                 unsafe { libc::unshare(libc::CLONE_NEWUSER) }.into(),
                 libc::EPERM,
             ) {
@@ -105,6 +107,7 @@ fn container_policy_blocks_nested_namespaces() {
             }
             // Flags behind a pointer cannot be checked: ENOSYS so libc falls back.
             if !fails_with(
+                // SAFETY: a probe: integer, null or live-local arguments, in a process that exists only to make it.
                 unsafe { libc::syscall(libc::SYS_clone3, std::ptr::null::<u8>(), 0) },
                 libc::ENOSYS,
             ) {
@@ -122,6 +125,7 @@ fn container_policy_blocks_nested_namespaces() {
 fn container_policy_limits_socket_families() {
     probe("container_policy_limits_socket_families", container, || {
         let socket =
+            // SAFETY: a probe: integer, null or live-local arguments, in a process that exists only to make it.
             |family, kind, protocol| unsafe { libc::socket(family, kind, protocol) } as i64;
         // Without the filter most of these succeed unprivileged (netlink
         // audit and uevent, AF_ALG, AF_VSOCK where loaded).
@@ -145,6 +149,7 @@ fn container_policy_limits_socket_families() {
             }
         }
         // High bits in the int argument must not dodge the check.
+        // SAFETY: a probe: integer, null or live-local arguments, in a process that exists only to make it.
         let packet_high_bits = unsafe {
             libc::syscall(
                 libc::SYS_socket,
@@ -167,14 +172,17 @@ fn container_policy_limits_socket_families() {
             if fd < 0 {
                 return 3;
             }
+            // SAFETY: a probe: integer, null or live-local arguments, in a process that exists only to make it.
             unsafe { libc::close(fd as i32) };
         }
         let mut pair = [0; 2];
+        // SAFETY: a probe: integer, null or live-local arguments, in a process that exists only to make it.
         if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, pair.as_mut_ptr()) } != 0
         {
             return 4;
         }
         if !fails_with(
+            // SAFETY: a probe: integer, null or live-local arguments, in a process that exists only to make it.
             unsafe { libc::socketpair(libc::AF_INET, libc::SOCK_STREAM, 0, pair.as_mut_ptr()) }
                 .into(),
             libc::EPERM,
@@ -193,13 +201,16 @@ fn container_policy_blocks_terminal_injection() {
         || {
             let byte = b'x';
             for request in [libc::TIOCSTI, libc::TIOCLINUX, (1 << 32) | libc::TIOCSTI] {
+                // SAFETY: a probe: integer, null or live-local arguments, in a process that exists only to make it.
                 let ret = unsafe { libc::syscall(libc::SYS_ioctl, 0, request, &byte as *const u8) };
                 if !fails_with(ret, libc::EPERM) {
                     return 1;
                 }
             }
             // Ordinary ioctls still pass the filter (the fd may not be a tty).
+            // SAFETY: a probe: integer, null or live-local arguments, in a process that exists only to make it.
             let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+            // SAFETY: a probe: integer, null or live-local arguments, in a process that exists only to make it.
             let ret = unsafe { libc::ioctl(0, libc::TIOCGWINSZ, &mut size) };
             if ret != 0 && errno() == libc::EPERM {
                 return 2;
@@ -215,6 +226,7 @@ fn container_policy_denies_known_dangers_and_answers_enosys_for_the_unknown() {
         "container_policy_denies_known_dangers_and_answers_enosys_for_the_unknown",
         container,
         || {
+            // SAFETY: a probe: integer, null or live-local arguments, in a process that exists only to make it.
             let mount = unsafe {
                 libc::mount(
                     c"none".as_ptr(),
@@ -228,12 +240,14 @@ fn container_policy_denies_known_dangers_and_answers_enosys_for_the_unknown() {
                 return 1;
             }
             if !fails_with(
+                // SAFETY: a probe: integer, null or live-local arguments, in a process that exists only to make it.
                 unsafe { libc::syscall(libc::SYS_bpf, 0, 0, 0) },
                 libc::EPERM,
             ) {
                 return 2;
             }
             if !fails_with(
+                // SAFETY: a probe: integer, null or live-local arguments, in a process that exists only to make it.
                 unsafe { libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) },
                 libc::EPERM,
             ) {
@@ -242,6 +256,7 @@ fn container_policy_denies_known_dangers_and_answers_enosys_for_the_unknown() {
             // Not allowlisted and not known-dangerous: ENOSYS, as if the kernel
             // lacked it, so libc and runtimes fall back.
             for unknown in [libc::SYS_openat2, libc::SYS_futex_waitv] {
+                // SAFETY: a probe: integer, null or live-local arguments, in a process that exists only to make it.
                 if !fails_with(unsafe { libc::syscall(unknown, 0, 0, 0, 0) }, libc::ENOSYS) {
                     return 4;
                 }
@@ -250,6 +265,7 @@ fn container_policy_denies_known_dangers_and_answers_enosys_for_the_unknown() {
             {
                 const X32: i64 = 0x4000_0000;
                 if !fails_with(
+                    // SAFETY: a probe: integer, null or live-local arguments, in a process that exists only to make it.
                     unsafe { libc::syscall(X32 | libc::SYS_getpid) },
                     libc::EPERM,
                 ) {
@@ -266,6 +282,7 @@ fn container_policy_allows_what_ordinary_workloads_use() {
     probe(
         "container_policy_allows_what_ordinary_workloads_use",
         container,
+        // SAFETY: a probe: integer, null or live-local arguments, in a process that exists only to make it.
         || unsafe {
             if libc::getpid() <= 0 {
                 return 1;
@@ -326,11 +343,13 @@ fn vmm_policy_blocks_namespaces_mounts_and_exec_but_keeps_threads_and_files() {
         vmm,
         || {
             if !fails_with(
+                // SAFETY: a probe: integer, null or live-local arguments, in a process that exists only to make it.
                 unsafe { libc::unshare(libc::CLONE_NEWUSER) }.into(),
                 libc::EPERM,
             ) {
                 return 1;
             }
+            // SAFETY: a probe: integer, null or live-local arguments, in a process that exists only to make it.
             let mount = unsafe {
                 libc::mount(
                     c"none".as_ptr(),
@@ -344,6 +363,7 @@ fn vmm_policy_blocks_namespaces_mounts_and_exec_but_keeps_threads_and_files() {
                 return 2;
             }
             if !fails_with(
+                // SAFETY: a probe: integer, null or live-local arguments, in a process that exists only to make it.
                 unsafe { libc::syscall(libc::SYS_clone3, std::ptr::null::<u8>(), 0) },
                 libc::ENOSYS,
             ) {
@@ -355,11 +375,13 @@ fn vmm_policy_blocks_namespaces_mounts_and_exec_but_keeps_threads_and_files() {
             let argv = [c"/bin/true".as_ptr(), std::ptr::null()];
             let envp = [std::ptr::null()];
             if !fails_with(
+                // SAFETY: a probe: integer, null or live-local arguments, in a process that exists only to make it.
                 unsafe { libc::execve(argv[0], argv.as_ptr(), envp.as_ptr()) }.into(),
                 libc::EPERM,
             ) {
                 return 5;
             }
+            // SAFETY: a probe: integer, null or live-local arguments, in a process that exists only to make it.
             if !fails_with(unsafe { libc::setuid(0) }.into(), libc::EPERM) {
                 return 6;
             }
@@ -367,6 +389,7 @@ fn vmm_policy_blocks_namespaces_mounts_and_exec_but_keeps_threads_and_files() {
             {
                 const X32: i64 = 0x4000_0000;
                 if !fails_with(
+                    // SAFETY: a probe: integer, null or live-local arguments, in a process that exists only to make it.
                     unsafe { libc::syscall(X32 | libc::SYS_mount, 0, 0, 0, 0, 0) },
                     libc::EPERM,
                 ) {

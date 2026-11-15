@@ -5,28 +5,25 @@
 //!   sudo -E env PATH=$PATH QONTAIN_REQUIRE_PRIVILEGED_TESTS=1 \
 //!     cargo test -p qontain-native --test sandbox_root -- --test-threads=1
 //!
+//! (The test target keeps the name CI runs it by; the file is named after
+//! src/sandbox.rs, the code it exercises.)
+//!
 //! Each test builds a tiny rootfs from the host's own sh, cat, sleep and ls
 //! (plus their shared libraries) and reads the results the workload writes
 //! to a volume.
 
 #![cfg(target_os = "linux")]
 
+mod common;
+
+use common::status_field;
 use qontain_native::{NativeContainer, NativeContainerConfig, RootfsMode, SandboxOptions};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn privileged() -> bool {
-    let ok = unsafe { libc::geteuid() } == 0
-        && Path::new("/sys/fs/cgroup/cgroup.controllers").exists()
-        && Command::new("iptables")
-            .arg("-S")
-            .output()
-            .is_ok_and(|o| o.status.success());
-    if !ok {
-        qontain_native::skip_privileged_test("needs root, cgroup v2 and iptables");
-    }
-    ok
+    common::privileged(true)
 }
 
 /// A scratch directory tree: rootfs/ and out/ (the workload's volume).
@@ -117,14 +114,6 @@ fn build_rootfs(root: &Path) {
     std::fs::create_dir_all(&scratch).unwrap();
     std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o777)).unwrap();
     std::os::unix::fs::symlink("/tmp", root.join("evil")).unwrap();
-}
-
-fn status_field<'a>(status: &'a str, key: &str) -> &'a str {
-    status
-        .lines()
-        .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))
-        .map(str::trim)
-        .unwrap_or_else(|| panic!("{key} missing from:\n{status}"))
 }
 
 #[test]
