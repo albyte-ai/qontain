@@ -102,11 +102,11 @@ fn the_docker_config_is_used_when_the_environment_names_another_host() {
 }
 
 #[rstest]
-#[case::per_registry_helper("123.dkr.ecr.us-east-1.amazonaws.com", "docker-credential-ecr-login")]
+#[case::per_registry_helper("registry.example.com", "docker-credential-example-login")]
 #[case::default_store("ghcr.io", "docker-credential-desktop")]
 fn credential_helpers_that_are_not_run_are_reported(#[case] registry: &str, #[case] helper: &str) {
     let config = r#"{"auths": {}, "credsStore": "desktop",
-                     "credHelpers": {"123.dkr.ecr.us-east-1.amazonaws.com": "ecr-login"}}"#;
+                     "credHelpers": {"registry.example.com": "example-login"}}"#;
     let lookup = Credentials::lookup_from(registry, env(&[]), Some(config));
     assert!(lookup.credentials.is_none());
     assert!(lookup.note.unwrap().contains(helper));
