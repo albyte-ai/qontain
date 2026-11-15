@@ -1,10 +1,8 @@
 //! Runtimes that start nothing, for tests and for the CLI's
 //! `QONTAIN_MOCK_RUNTIME=1` mode, which the CLI tests drive.
 //!
-//! These are compiled into every build only because the CLI selects
-//! `MockRuntime` at run time; once the CLI tests stop relying on the
-//! environment switch this module can move behind `cfg(test)` or a
-//! `test-util` feature.
+//! These are compiled into every build because the CLI selects
+//! `MockRuntime` at run time.
 
 use super::{AgentInspectInfo, AgentInstance, Runtime, StartConfig};
 use crate::spec::AgentSpec;
@@ -57,6 +55,7 @@ pub enum RuntimeEvent {
 #[derive(Default)]
 pub struct RecordingRuntime {
     events: Mutex<Vec<RuntimeEvent>>,
+    starts: Mutex<Vec<(AgentSpec, StartConfig)>>,
     fail_on: Option<String>,
     hang_on: Option<String>,
 }
@@ -78,6 +77,11 @@ impl RecordingRuntime {
 
     pub fn events(&self) -> Vec<RuntimeEvent> {
         self.events.lock().unwrap().clone()
+    }
+
+    /// The spec and config of each agent started, in order.
+    pub fn starts(&self) -> Vec<(AgentSpec, StartConfig)> {
+        self.starts.lock().unwrap().clone()
     }
 
     pub fn started(&self) -> Vec<String> {
@@ -103,7 +107,7 @@ impl RecordingRuntime {
 
 #[async_trait]
 impl Runtime for RecordingRuntime {
-    async fn start_agent(&self, _spec: &AgentSpec, config: &StartConfig) -> Result<String> {
+    async fn start_agent(&self, spec: &AgentSpec, config: &StartConfig) -> Result<String> {
         if self.hang_on.as_deref() == Some(config.name.as_str()) {
             std::future::pending::<()>().await;
         }
@@ -116,6 +120,10 @@ impl Runtime for RecordingRuntime {
             .lock()
             .unwrap()
             .push(RuntimeEvent::Started(config.name.clone()));
+        self.starts
+            .lock()
+            .unwrap()
+            .push((spec.clone(), config.clone()));
         Ok(format!("id-{}", config.name))
     }
 
@@ -139,3 +147,17 @@ impl Runtime for RecordingRuntime {
         Ok(())
     }
 }
+
+/// Record every event at every level, and print none, for the rest of the
+/// test binary: what a test runs it also logs, as a run with `RUST_LOG`
+/// set would.
+#[cfg(test)]
+pub(crate) fn trace_everything() {
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(std::io::sink)
+        .try_init();
+}
+
+#[cfg(test)]
+mod tests;

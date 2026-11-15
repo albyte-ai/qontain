@@ -3,6 +3,11 @@
 
 use std::path::{Path, PathBuf};
 
+const STATE_FILE: &str = "state.json";
+const IMAGES_DIR: &str = "images";
+const RUN_DIR: &str = "run";
+
+/// The runtime's files under one root directory.
 #[derive(Debug, Clone)]
 pub struct RuntimePaths {
     root: PathBuf,
@@ -23,18 +28,19 @@ impl RuntimePaths {
         &self.root
     }
 
+    /// The record of every agent started, `state.json`.
     pub fn state_file(&self) -> PathBuf {
-        self.root.join("state.json")
+        self.root.join(STATE_FILE)
     }
 
     /// The OCI image cache.
     pub fn images(&self) -> PathBuf {
-        self.root.join("images")
+        self.root.join(IMAGES_DIR)
     }
 
     /// Per-agent run directories live here, one per agent name.
     pub fn run_root(&self) -> PathBuf {
-        self.root.join("run")
+        self.root.join(RUN_DIR)
     }
 
     /// `run/<agent>`: the agent's own root filesystem, overlay upper
@@ -50,14 +56,4 @@ pub fn dirs_for_store() -> anyhow::Result<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn everything_lives_under_the_root() {
-        let paths = RuntimePaths::new("/x/.qontain");
-        assert_eq!(paths.state_file(), Path::new("/x/.qontain/state.json"));
-        assert_eq!(paths.images(), Path::new("/x/.qontain/images"));
-        assert_eq!(paths.run_dir("a"), Path::new("/x/.qontain/run/a"));
-    }
-}
+mod tests;

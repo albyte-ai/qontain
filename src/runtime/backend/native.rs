@@ -10,6 +10,11 @@ use crate::spec::agent::{PortMapping, VolumeMount};
 use crate::state::AgentState;
 use anyhow::Result;
 
+use super::DEFAULT_WORKDIR;
+
+/// The most tasks an agent's cgroup allows.
+const AGENT_PIDS_MAX: u64 = 256;
+
 pub(crate) async fn start(
     spec: &AgentSpec,
     config: &StartConfig,
@@ -23,14 +28,11 @@ pub(crate) async fn start(
         "the native sandbox and microVMs on Linux need root (cgroups, network \
          namespaces and iptables): run qontain with sudo"
     );
-    let (memory_mb, cpus) = match crate::runtime::isolation::IsolationBackend::from_spec(spec)? {
-        crate::runtime::isolation::IsolationBackend::MicroVM(vm) => (vm.memory_mb, vm.vcpus as f32),
-        crate::runtime::isolation::IsolationBackend::Container(c) => (c.memory_mb, c.cpus),
-    };
-
+    // Refuse bad limits before pulling the image.
+    limits(spec)?;
     let image_store = qontain_oci::ImageStore::new(&paths.images())?;
     let pulled = crate::runtime::image::pull_base(&image_store, &spec.runtime.base).await?;
-    let rootfs = pulled.rootfs;
+    let root_path = pulled.rootfs.to_string_lossy().into_owned();
     let broker_url = format!("http://{}", qontain_native::BROKER_VIRTUAL_IP);
     let env = agent_env::with_image_env(
         pulled.env,
@@ -43,39 +45,13 @@ pub(crate) async fn start(
             }),
         ),
     );
-
     let volumes = spec
         .volumes
         .iter()
         .map(|v| VolumeMount::parse(v))
         .collect::<Result<Vec<_>>>()?;
-    let root_path = rootfs.to_string_lossy().into_owned();
     let pairs: Vec<(u16, u16)> = ports.iter().map(PortMapping::pair).collect();
-    let vmm = vmm_launch(use_vm, &root_path, spec, memory_mb, &env, &pairs)?;
-    let cgroup_memory_mb = if vmm.is_some() {
-        memory_mb + super::VMM_MEMORY_OVERHEAD_MB
-    } else {
-        memory_mb
-    };
-    let native_config = qontain_native::NativeContainerConfig {
-        name: config.name.clone(),
-        root_path,
-        entrypoint: spec.entrypoint.clone(),
-        args: vec![],
-        env,
-        workdir: spec.workdir.clone().unwrap_or_else(|| "/".to_string()),
-        memory_bytes: u64::from(cgroup_memory_mb) * 1024 * 1024,
-        cpu_millicores: (cpus * 1000.0) as u32,
-        pids_max: 256,
-        ports: pairs.clone(),
-        volumes: volumes
-            .iter()
-            .map(|v| (v.host.clone(), v.container.clone(), v.read_only))
-            .collect(),
-        allowed_outbound: spec.permissions.network.direct.clone(),
-        broker_port: config.broker.as_ref().map(|b| b.port),
-        vmm,
-    };
+    let native_config = sandbox_config(spec, config, root_path, env, &volumes, &pairs, use_vm)?;
 
     // Forks, waits on pipes and runs ip/iptables, so not on an async
     // worker; and the sandbox's PR_SET_PDEATHSIG is tied to the forking
@@ -115,11 +91,75 @@ pub(crate) async fn start(
     state.id = pid.to_string();
     state.pid = pid;
     state.pid_start_time = crate::runtime::process::ProcessIdentity::capture(pid).start_time;
-    state.isolation = if use_vm { "microvm" } else { "native" }.to_string();
+    state.isolation = if use_vm {
+        super::RECORDED_MICROVM
+    } else {
+        super::RECORDED_NATIVE
+    }
+    .to_string();
     state.cgroup_path = Some(cgroup);
     state.container_ip = Some(container_ip);
     tracing::info!(agent = %config.name, pid, "Agent started natively");
     Ok((state, sandbox))
+}
+
+/// The memory and CPUs a spec asks for: a microVM gets whole vCPUs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Limits {
+    pub memory_mb: u32,
+    pub cpus: f32,
+}
+
+pub(super) fn limits(spec: &AgentSpec) -> Result<Limits> {
+    use crate::runtime::isolation::IsolationBackend;
+    Ok(match IsolationBackend::from_spec(spec)? {
+        IsolationBackend::MicroVM(vm) => Limits {
+            memory_mb: vm.memory_mb,
+            cpus: vm.vcpus as f32,
+        },
+        IsolationBackend::Container(c) => Limits {
+            memory_mb: c.memory_mb,
+            cpus: c.cpus,
+        },
+    })
+}
+
+/// The sandbox an agent runs in: its limits from the spec (a microVM's
+/// cgroup also holds its VMM), and only the spec's `direct` hosts reachable
+/// without the broker.
+pub(super) fn sandbox_config(
+    spec: &AgentSpec,
+    config: &StartConfig,
+    root_path: String,
+    env: Vec<String>,
+    volumes: &[VolumeMount],
+    ports: &[(u16, u16)],
+    use_vm: bool,
+) -> Result<qontain_native::NativeContainerConfig> {
+    let Limits { memory_mb, cpus } = limits(spec)?;
+    let vmm = vmm_launch(use_vm, &root_path, spec, memory_mb, &env, ports)?;
+    Ok(qontain_native::NativeContainerConfig {
+        name: config.name.clone(),
+        root_path,
+        entrypoint: spec.entrypoint.clone(),
+        args: vec![],
+        env,
+        workdir: spec
+            .workdir
+            .clone()
+            .unwrap_or_else(|| DEFAULT_WORKDIR.to_string()),
+        memory_bytes: super::sandbox_memory_bytes(memory_mb, vmm.is_some()),
+        cpu_millicores: (cpus * super::MILLICORES_PER_CPU as f32) as u32,
+        pids_max: AGENT_PIDS_MAX,
+        ports: ports.to_vec(),
+        volumes: volumes
+            .iter()
+            .map(|v| (v.host.clone(), v.container.clone(), v.read_only))
+            .collect(),
+        allowed_outbound: spec.permissions.network.direct.clone(),
+        broker_port: config.broker.as_ref().map(|b| b.port),
+        vmm,
+    })
 }
 
 #[cfg(krun_sandbox)]
@@ -138,7 +178,10 @@ fn vmm_launch(
         vcpus: (spec.runtime.resources.cpus.ceil() as u8).max(1),
         memory_mb,
         root_path: root_path.to_string(),
-        workdir: spec.workdir.clone().unwrap_or_else(|| "/".to_string()),
+        workdir: spec
+            .workdir
+            .clone()
+            .unwrap_or_else(|| DEFAULT_WORKDIR.to_string()),
         exec_path: spec.entrypoint.clone(),
         args: vec![],
         env: env.to_vec(),
@@ -242,56 +285,4 @@ fn has_access_acl(path: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-    fn dir_with_mode(mode: u32) -> (tempfile::TempDir, std::fs::Metadata) {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
-        let meta = std::fs::metadata(dir.path()).unwrap();
-        (dir, meta)
-    }
-
-    #[test]
-    fn the_owner_class_decides_access() {
-        let (_dir, meta) = dir_with_mode(0o700);
-        let (owner, group) = (meta.uid(), meta.gid());
-        let other = owner.wrapping_add(12345);
-        assert_eq!(volume_access(&meta, owner, None), VolumeAccess::Writable);
-        assert_eq!(volume_access(&meta, other, None), VolumeAccess::Denied);
-
-        let (_dir, meta) = dir_with_mode(0o770);
-        assert_eq!(
-            volume_access(&meta, other, Some(group)),
-            VolumeAccess::Writable
-        );
-        assert_eq!(volume_access(&meta, other, None), VolumeAccess::Denied);
-
-        let (_dir, meta) = dir_with_mode(0o777);
-        assert_eq!(
-            volume_access(&meta, other, None),
-            VolumeAccess::WorldWritable
-        );
-        // The owner bits apply to the owner even when others may write.
-        let (_dir, meta) = dir_with_mode(0o577);
-        assert_eq!(volume_access(&meta, owner, None), VolumeAccess::Denied);
-    }
-
-    #[test]
-    fn an_unwritable_rw_volume_fails_naming_the_uid() {
-        let (dir, meta) = dir_with_mode(0o755);
-        let other = meta.uid().wrapping_add(12345);
-        let host = dir.path().to_string_lossy().into_owned();
-        let rw = VolumeMount::parse(&format!("{host}:/data:rw")).unwrap();
-        let err = check_writable_volumes(std::slice::from_ref(&rw), other, None)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains(&format!("host uid {other}")), "{err}");
-        assert!(err.contains(&host), "{err}");
-
-        let ro = VolumeMount::parse(&format!("{host}:/data:ro")).unwrap();
-        check_writable_volumes(&[ro], other, None).unwrap();
-        check_writable_volumes(&[rw], meta.uid(), None).unwrap();
-    }
-}
+mod tests;

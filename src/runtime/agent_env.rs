@@ -1,6 +1,33 @@
 //! The environment an agent starts with, shared by every backend.
 
-use std::collections::HashMap;
+use crate::spec::agent::NetworkPermissions;
+use std::collections::{HashMap, HashSet};
+
+/// What a brokered agent is given in place of an API key. The SDKs refuse
+/// to build a client without a key, and the broker replaces this one with
+/// the real credential on hosts that have one configured.
+pub const PLACEHOLDER_SECRET: &str = "injected-by-the-qontain-broker";
+
+/// The SDK key variables every brokered agent gets a placeholder for.
+const PLACEHOLDER_KEY_VARS: [&str; 2] = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"];
+
+/// The user name the broker token is sent as in proxy URLs.
+const PROXY_USER: &str = "qontain";
+
+/// Never proxied: the broker itself is added to these.
+const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
+
+const GEMINI_HOST: &str = "generativelanguage.googleapis.com";
+
+/// Host name suffixes of Azure OpenAI resources.
+const AZURE_SUFFIXES: [&str; 3] = [
+    ".openai.azure.com",
+    ".cognitiveservices.azure.com",
+    ".services.ai.azure.com",
+];
+
+/// Docker's default, for an image and agent that set no PATH.
+const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// The egress broker an agent is pointed at: where it reaches it from
 /// inside the sandbox, and the token it must present, if any.
@@ -24,13 +51,13 @@ pub fn broker_env(broker: BrokerEnv) -> Vec<String> {
     env
 }
 
-/// Stand-in API keys for brokered agents. The SDKs refuse to build a client
-/// without a key, and the broker replaces this one with the real credential
-/// on hosts that have one configured.
-pub const PLACEHOLDER_KEYS: [&str; 2] = [
-    "ANTHROPIC_API_KEY=injected-by-the-qontain-broker",
-    "OPENAI_API_KEY=injected-by-the-qontain-broker",
-];
+/// `KEY=<placeholder>` for each SDK key variable a brokered agent is given.
+pub fn placeholder_keys() -> Vec<String> {
+    PLACEHOLDER_KEY_VARS
+        .iter()
+        .map(|var| format!("{var}={PLACEHOLDER_SECRET}"))
+        .collect()
+}
 
 /// Forward-proxy variables, so tools without a base-URL variable (pip, npm,
 /// curl and the like) reach allowlisted hosts through the broker's CONNECT
@@ -38,17 +65,10 @@ pub const PLACEHOLDER_KEYS: [&str; 2] = [
 pub fn proxy_env(base_url: &str, token: Option<&str>) -> Vec<String> {
     let (scheme, rest) = base_url.split_once("://").unwrap_or(("http", base_url));
     let proxy_url = match token {
-        Some(token) => format!("{scheme}://qontain:{}@{rest}", percent_encode(token)),
+        Some(token) => format!("{scheme}://{PROXY_USER}:{}@{rest}", percent_encode(token)),
         None => base_url.to_string(),
     };
-    let authority = rest;
-    let authority = authority.split('/').next().unwrap_or_default();
-    let host = authority
-        .rsplit_once(':')
-        .map_or(authority, |(host, _)| host);
-    let mut no_proxy = vec![host, "127.0.0.1", "localhost", "::1"];
-    no_proxy.dedup();
-    let no_proxy = no_proxy.join(",");
+    let no_proxy = no_proxy_hosts(rest).join(",");
     ["HTTPS_PROXY", "https_proxy"]
         .iter()
         .map(|name| format!("{name}={proxy_url}"))
@@ -57,6 +77,17 @@ pub fn proxy_env(base_url: &str, token: Option<&str>) -> Vec<String> {
                 .iter()
                 .map(|name| format!("{name}={no_proxy}")),
         )
+        .collect()
+}
+
+/// The broker's host (from `host[:port][/path]`), then loopback, once each.
+fn no_proxy_hosts(authority_and_path: &str) -> Vec<&str> {
+    let authority = authority_and_path.split('/').next().unwrap_or_default();
+    let host = authority
+        .rsplit_once(':')
+        .map_or(authority, |(host, _)| host);
+    std::iter::once(host)
+        .chain(LOOPBACK_HOSTS.into_iter().filter(|h| *h != host))
         .collect()
 }
 
@@ -73,10 +104,15 @@ fn percent_encode(token: &str) -> String {
         .collect()
 }
 
+/// The name of a `NAME=value` entry.
+fn var_name(entry: &str) -> &str {
+    entry.split('=').next().unwrap_or_default()
+}
+
 /// The agent's own variables: placeholder keys and proxy variables when
-/// brokered, then the
-/// run's (`--env`, compose `env:`), then the spec's, then the broker's.
-/// Later entries win, so an explicit key replaces a placeholder.
+/// brokered, then the run's (`--env`, compose `env:`), then the spec's, then
+/// the broker's. Later entries win, so an explicit key replaces a
+/// placeholder.
 pub fn agent_env(
     run_env: &[String],
     spec_env: &HashMap<String, String>,
@@ -84,27 +120,31 @@ pub fn agent_env(
 ) -> Vec<String> {
     let mut spec: Vec<String> = spec_env.iter().map(|(k, v)| format!("{k}={v}")).collect();
     spec.sort();
-    let placeholders: Vec<String> = broker
+    let defaults: Vec<String> = broker
         .map(|broker| {
-            PLACEHOLDER_KEYS
-                .iter()
-                .map(|k| k.to_string())
+            placeholder_keys()
+                .into_iter()
                 .chain(proxy_env(broker.url, broker.token))
                 .collect()
         })
         .unwrap_or_default();
-    let merged: Vec<String> = placeholders
+    let merged: Vec<String> = defaults
         .into_iter()
         .chain(run_env.iter().cloned())
         .chain(spec)
         .chain(broker.map(broker_env).unwrap_or_default())
         .collect();
-    let key = |entry: &String| entry.split('=').next().unwrap_or_default().to_string();
-    let mut seen = std::collections::HashSet::new();
-    let mut env: Vec<String> = merged
+    last_wins(merged)
+}
+
+/// One entry per variable, the last one given, in the order the winners
+/// were given.
+fn last_wins(entries: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut env: Vec<String> = entries
         .into_iter()
         .rev()
-        .filter(|entry| seen.insert(key(entry)))
+        .filter(|entry| seen.insert(var_name(entry).to_string()))
         .collect();
     env.reverse();
     env
@@ -125,68 +165,105 @@ pub fn agent_env_for(
     agent_env(&run, &spec.env, broker)
 }
 
-const AZURE_SUFFIXES: [&str; 3] = [
-    ".openai.azure.com",
-    ".cognitiveservices.azure.com",
-    ".services.ai.azure.com",
-];
-
 /// Base-URL variables for SDKs whose endpoint depends on the agent's
 /// permissions: Gemini always; Azure OpenAI when the allowlist names
 /// exactly one resource host; Bedrock (with placeholder AWS keys and the
 /// region) when the broker holds a `sigv4` credential for a
 /// `bedrock-runtime` or `bedrock` host, whose requests it re-signs.
-pub fn provider_env(
-    base_url: &str,
-    network: &crate::spec::agent::NetworkPermissions,
-) -> Vec<String> {
-    const PLACEHOLDER: &str = "injected-by-the-qontain-broker";
-    const GEMINI: &str = "generativelanguage.googleapis.com";
-    let mut env = vec![format!("GOOGLE_GEMINI_BASE_URL={base_url}/egress/{GEMINI}")];
-    if network.credentials.contains_key(GEMINI) {
-        env.push(format!("GEMINI_API_KEY={PLACEHOLDER}"));
+pub fn provider_env(base_url: &str, network: &NetworkPermissions) -> Vec<String> {
+    let mut env = gemini_env(base_url, network);
+    env.extend(azure_env(base_url, network));
+    env.extend(bedrock_env(base_url, network));
+    env
+}
+
+fn gemini_env(base_url: &str, network: &NetworkPermissions) -> Vec<String> {
+    let mut env = vec![format!(
+        "GOOGLE_GEMINI_BASE_URL={base_url}/egress/{GEMINI_HOST}"
+    )];
+    if network.credentials.contains_key(GEMINI_HOST) {
+        env.push(format!("GEMINI_API_KEY={PLACEHOLDER_SECRET}"));
     }
-    let mut azure: Vec<String> = network
+    env
+}
+
+/// Whether `host` names one Azure OpenAI resource: a name under one of the
+/// suffixes, not the suffix itself.
+fn is_azure_resource(host: &str) -> bool {
+    AZURE_SUFFIXES.iter().any(|suffix| {
+        host.strip_suffix(suffix)
+            .is_some_and(|resource| !resource.is_empty())
+    })
+}
+
+/// The Azure resource the allowlist names exactly, if it names only one.
+fn azure_resource(network: &NetworkPermissions) -> Option<String> {
+    let mut hosts: Vec<String> = network
         .outbound
         .iter()
-        .filter_map(|e| e.compile().ok())
-        .filter(|e| e.host_pattern().scope() != crate::network::broker::HostScope::Subdomains)
-        .map(|e| e.host_pattern().name().to_string())
-        .filter(|name| {
-            AZURE_SUFFIXES
-                .iter()
-                .any(|s| name.ends_with(s) && name.len() > s.len())
+        .filter_map(|entry| entry.compile().ok())
+        .filter(|entry| {
+            entry.host_pattern().scope() != crate::network::broker::HostScope::Subdomains
         })
+        .map(|entry| entry.host_pattern().name().to_string())
+        .filter(|host| is_azure_resource(host))
         .collect();
-    azure.dedup();
-    if let [host] = &azure[..] {
-        env.push(format!("AZURE_OPENAI_ENDPOINT={base_url}/egress/{host}"));
-        if network
-            .credentials
-            .keys()
-            .any(|k| k.eq_ignore_ascii_case(host))
-        {
-            env.push(format!("AZURE_OPENAI_API_KEY={PLACEHOLDER}"));
-        }
+    hosts.dedup();
+    match <[String; 1]>::try_from(hosts) {
+        Ok([host]) => Some(host),
+        Err(_) => None,
     }
-    let mut aws = false;
+}
+
+fn azure_env(base_url: &str, network: &NetworkPermissions) -> Vec<String> {
+    let Some(host) = azure_resource(network) else {
+        return Vec::new();
+    };
+    let mut env = vec![format!("AZURE_OPENAI_ENDPOINT={base_url}/egress/{host}")];
+    if network
+        .credentials
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case(&host))
+    {
+        env.push(format!("AZURE_OPENAI_API_KEY={PLACEHOLDER_SECRET}"));
+    }
+    env
+}
+
+/// The AWS SDK endpoint variable for a Bedrock host, by its first label.
+fn bedrock_endpoint_var(host: &str) -> Option<&'static str> {
+    match host.split('.').next() {
+        Some("bedrock-runtime") => Some("AWS_ENDPOINT_URL_BEDROCK_RUNTIME"),
+        Some("bedrock") => Some("AWS_ENDPOINT_URL_BEDROCK"),
+        _ => None,
+    }
+}
+
+/// An endpoint variable for each Bedrock host the broker signs for, and
+/// the region and placeholder keys of the first whose region is known.
+fn bedrock_env(base_url: &str, network: &NetworkPermissions) -> Vec<String> {
+    let mut env = Vec::new();
+    let mut has_region = false;
     for (host, credential) in &network.credentials {
         let Some(sigv4) = &credential.sigv4 else {
             continue;
         };
         let host = host.to_ascii_lowercase();
-        let var = match host.split('.').next() {
-            Some("bedrock-runtime") => "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
-            Some("bedrock") => "AWS_ENDPOINT_URL_BEDROCK",
-            _ => continue,
+        let Some(var) = bedrock_endpoint_var(&host) else {
+            continue;
         };
         env.push(format!("{var}={base_url}/egress/{host}"));
-        if !aws && let Some(region) = sigv4.region_for(&host) {
-            env.push(format!("AWS_REGION={region}"));
-            env.push(format!("AWS_DEFAULT_REGION={region}"));
-            env.push(format!("AWS_ACCESS_KEY_ID={PLACEHOLDER}"));
-            env.push(format!("AWS_SECRET_ACCESS_KEY={PLACEHOLDER}"));
-            aws = true;
+        if has_region {
+            continue;
+        }
+        if let Some(region) = sigv4.region_for(&host) {
+            env.extend([
+                format!("AWS_REGION={region}"),
+                format!("AWS_DEFAULT_REGION={region}"),
+                format!("AWS_ACCESS_KEY_ID={PLACEHOLDER_SECRET}"),
+                format!("AWS_SECRET_ACCESS_KEY={PLACEHOLDER_SECRET}"),
+            ]);
+            has_region = true;
         }
     }
     env
@@ -197,193 +274,17 @@ pub fn provider_env(
 /// from either, Docker's default applies. Docker merges the image
 /// environment itself, so only the native and microVM backends use this.
 pub fn with_image_env(image: Vec<String>, agent: Vec<String>) -> Vec<String> {
-    const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-    let key = |entry: &String| entry.split('=').next().unwrap_or_default().to_string();
-    let overridden: std::collections::HashSet<String> = agent.iter().map(key).collect();
+    let overridden: HashSet<String> = agent.iter().map(|e| var_name(e).to_string()).collect();
     let mut env: Vec<String> = image
         .into_iter()
-        .filter(|entry| !overridden.contains(&key(entry)))
+        .filter(|entry| !overridden.contains(var_name(entry)))
         .chain(agent)
         .collect();
-    if !env.iter().any(|entry| key(entry) == "PATH") {
+    if !env.iter().any(|entry| var_name(entry) == "PATH") {
         env.insert(0, DEFAULT_PATH.to_string());
     }
     env
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn brokered_agents_get_placeholder_keys_that_explicit_keys_replace() {
-        let get = |env: &[String], k: &str| {
-            env.iter()
-                .filter_map(|e| e.split_once('='))
-                .filter(|(name, _)| *name == k)
-                .map(|(_, v)| v.to_string())
-                .collect::<Vec<_>>()
-        };
-        let brokered = agent_env(&[], &HashMap::new(), Some(url("http://b")));
-        assert_eq!(
-            get(&brokered, "ANTHROPIC_API_KEY"),
-            ["injected-by-the-qontain-broker"]
-        );
-        let explicit = agent_env(
-            &["ANTHROPIC_API_KEY=sk-real".into()],
-            &HashMap::new(),
-            Some(url("http://b")),
-        );
-        assert_eq!(
-            get(&explicit, "ANTHROPIC_API_KEY"),
-            ["sk-real"],
-            "one entry, the explicit one"
-        );
-        assert!(get(&agent_env(&[], &HashMap::new(), None), "ANTHROPIC_API_KEY").is_empty());
-    }
-
-    #[test]
-    fn brokered_agents_proxy_through_the_broker_unless_told_otherwise() {
-        assert_eq!(
-            proxy_env("http://127.0.0.1:9118", None),
-            [
-                "HTTPS_PROXY=http://127.0.0.1:9118",
-                "https_proxy=http://127.0.0.1:9118",
-                "NO_PROXY=127.0.0.1,localhost,::1",
-                "no_proxy=127.0.0.1,localhost,::1",
-            ]
-        );
-        assert!(
-            proxy_env("http://169.254.169.253", None)
-                .contains(&"NO_PROXY=169.254.169.253,127.0.0.1,localhost,::1".to_string())
-        );
-        let env = agent_env(
-            &["HTTPS_PROXY=http://corp:3128".into()],
-            &HashMap::from([("no_proxy".to_string(), "internal".to_string())]),
-            Some(url("http://172.17.0.1:9000")),
-        );
-        assert!(env.contains(&"HTTPS_PROXY=http://corp:3128".into()));
-        assert!(env.contains(&"https_proxy=http://172.17.0.1:9000".into()));
-        assert!(
-            !env.iter()
-                .any(|e| e.starts_with("http_proxy=") || e.starts_with("HTTP_PROXY="))
-        );
-        assert!(env.contains(&"no_proxy=internal".into()));
-        assert!(env.contains(&"NO_PROXY=172.17.0.1,127.0.0.1,localhost,::1".into()));
-        assert!(
-            !agent_env(&[], &HashMap::new(), None)
-                .iter()
-                .any(|e| e.to_ascii_lowercase().contains("proxy"))
-        );
-    }
-
-    #[test]
-    fn provider_variables_follow_the_permissions_and_yield_to_explicit_ones() {
-        let network: crate::spec::agent::NetworkPermissions = serde_yaml::from_str(
-            "outbound: [=myres.openai.azure.com, openai.azure.com, bedrock-runtime.eu-west-1.amazonaws.com, generativelanguage.googleapis.com]\n\
-             credentials:\n  bedrock-runtime.eu-west-1.amazonaws.com: {sigv4: {service: bedrock}}\n  myres.openai.azure.com: {header: api-key, from_env: K}\n",
-        )
-        .unwrap();
-        let env = provider_env("http://b", &network);
-        for expected in [
-            "GOOGLE_GEMINI_BASE_URL=http://b/egress/generativelanguage.googleapis.com",
-            "AZURE_OPENAI_ENDPOINT=http://b/egress/myres.openai.azure.com",
-            "AZURE_OPENAI_API_KEY=injected-by-the-qontain-broker",
-            "AWS_ENDPOINT_URL_BEDROCK_RUNTIME=http://b/egress/bedrock-runtime.eu-west-1.amazonaws.com",
-            "AWS_REGION=eu-west-1",
-            "AWS_ACCESS_KEY_ID=injected-by-the-qontain-broker",
-        ] {
-            assert!(env.contains(&expected.to_string()), "{expected}: {env:?}");
-        }
-        assert!(!env.iter().any(|e| e.starts_with("GEMINI_API_KEY=")));
-
-        let plain = provider_env("http://b", &Default::default());
-        assert_eq!(
-            plain,
-            ["GOOGLE_GEMINI_BASE_URL=http://b/egress/generativelanguage.googleapis.com"]
-        );
-
-        let mut spec: crate::spec::AgentSpec = serde_yaml::from_str(
-            "name: a\nversion: \"1\"\nruntime: {base: busybox}\nmodel: m\nentrypoint: x\n",
-        )
-        .unwrap();
-        spec.permissions.network = network;
-        let env = agent_env_for(
-            &["AWS_REGION=us-west-2".into()],
-            &spec,
-            Some(url("http://b")),
-        );
-        let regions: Vec<_> = env
-            .iter()
-            .filter(|e| e.starts_with("AWS_REGION="))
-            .collect();
-        assert_eq!(regions, ["AWS_REGION=us-west-2"]);
-        assert!(agent_env_for(&[], &spec, None).is_empty());
-    }
-
-    #[test]
-    fn agent_env_overrides_the_image_env() {
-        let env = with_image_env(
-            vec!["PATH=/usr/local/bin:/usr/bin".into(), "LANG=C.UTF-8".into()],
-            vec!["LANG=en_US.UTF-8".into(), "QONTAIN_BROKER=x".into()],
-        );
-        assert_eq!(
-            env,
-            [
-                "PATH=/usr/local/bin:/usr/bin",
-                "LANG=en_US.UTF-8",
-                "QONTAIN_BROKER=x"
-            ]
-        );
-        let env = with_image_env(vec![], vec!["A=1".into()]);
-        assert!(
-            env[0].starts_with("PATH=/usr/local/sbin:/usr/local/bin:"),
-            "{env:?}"
-        );
-        assert_eq!(env[1], "A=1");
-    }
-
-    #[test]
-    fn run_then_spec_then_broker_variables() {
-        let spec = HashMap::from([("B".to_string(), "2".to_string())]);
-        let env = agent_env(&["A=1".into()], &spec, Some(url("http://10.0.0.1:9")));
-        assert_eq!(env[..2], PLACEHOLDER_KEYS);
-        assert_eq!(env[2..6], proxy_env("http://10.0.0.1:9", None)[..]);
-        assert_eq!(env[6..8], ["A=1", "B=2"]);
-        assert!(
-            env.contains(&"ANTHROPIC_BASE_URL=http://10.0.0.1:9/egress/api.anthropic.com".into())
-        );
-        assert!(env.contains(&"QONTAIN_BROKER=http://10.0.0.1:9".into()));
-        assert_eq!(agent_env(&[], &spec, None), ["B=2"]);
-        assert!(!env.iter().any(|e| e.starts_with("QONTAIN_BROKER_TOKEN=")));
-    }
-
-    #[test]
-    fn brokered_agents_get_the_broker_token_last() {
-        let broker = BrokerEnv {
-            url: "http://b",
-            token: Some("t0ken"),
-        };
-        let env = agent_env(
-            &["QONTAIN_BROKER_TOKEN=forged".into()],
-            &HashMap::new(),
-            Some(broker),
-        );
-        let tokens: Vec<&String> = env
-            .iter()
-            .filter(|e| e.starts_with("QONTAIN_BROKER_TOKEN="))
-            .collect();
-        assert_eq!(tokens, ["QONTAIN_BROKER_TOKEN=t0ken"]);
-    }
-
-    #[test]
-    fn the_proxy_url_carries_the_broker_token_escaped() {
-        let env = proxy_env("http://10.0.0.1:9", Some("a b/c"));
-        assert_eq!(env[0], "HTTPS_PROXY=http://qontain:a%20b%2Fc@10.0.0.1:9");
-        assert!(env.contains(&"NO_PROXY=10.0.0.1,127.0.0.1,localhost,::1".to_string()));
-    }
-
-    fn url(url: &str) -> BrokerEnv<'_> {
-        BrokerEnv { url, token: None }
-    }
-}
+mod tests;

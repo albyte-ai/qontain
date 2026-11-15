@@ -1,9 +1,10 @@
-//! A docker agent's host firewall is kept while it lives. Needs root
+//! A docker agent's host firewall (`src/runtime/backend/docker/host_firewall.rs`)
+//! is kept while it lives. Needs root
 //! (iptables) and a docker daemon, so it skips otherwise; where it must
 //! run, a skip is a failure:
 //!
 //!   sudo -E env PATH=$PATH QONTAIN_REQUIRE_PRIVILEGED_TESTS=1 \
-//!     cargo test --features docker --test docker_firewall_root
+//!     cargo test --features docker --test runtime_backend_docker_host_firewall
 //!
 //! Its own test binary, because it sets HOME.
 
@@ -62,7 +63,7 @@ fn rule_number(rule: &str) -> usize {
 
 #[tokio::test]
 async fn a_deleted_docker_firewall_rule_comes_back_or_the_agent_stops() {
-    let name = "qontain-it-fwdrift";
+    let name = &format!("qontain-it-fwdrift-{}", std::process::id());
     let home = tempfile::tempdir().unwrap();
     let probe = tempfile::tempdir().unwrap();
     std::fs::write(probe.path().join("run.sh"), "#!/bin/sh\nexec sleep 120\n").unwrap();
@@ -92,7 +93,7 @@ async fn a_deleted_docker_firewall_rule_comes_back_or_the_agent_stops() {
         .start_agent(
             &spec,
             &StartConfig {
-                name: name.into(),
+                name: name.to_string(),
                 ports: vec![],
                 env: vec![],
                 network: None,

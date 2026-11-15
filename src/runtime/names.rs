@@ -1,15 +1,20 @@
-//! Agent names: what a name may contain, and making sure two live agents
-//! never share one.
+//! Making sure two live agents never share a name.
 //!
 //! A name becomes a directory under `run/`, a veth and cgroup name, a
-//! docker network and container name, so it must be a plain identifier.
-//! Two agents with one name would share all of those: starting the second
-//! removed the first's firewall and took over its network.
+//! docker network and container name. Two agents with one name would share
+//! all of those: starting the second removed the first's firewall and took
+//! over its network.
 
 use crate::spec::AgentName;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+/// In the run root: the lock every start and reconcile takes, and the
+/// directory of claims (`<name>.json`).
+const LOCK_FILE: &str = ".names.lock";
+const CLAIMS_DIR: &str = ".names";
+const CLAIM_SUFFIX: &str = ".json";
 
 /// Exclusive `flock` on `run/.names.lock`, held while a start checks and
 /// claims a name and while reconcile decides what is orphaned, across every
@@ -20,26 +25,20 @@ pub(crate) struct NamesLock {
 }
 
 impl NamesLock {
+    /// Blocks until no other process holds the lock.
     pub(crate) fn acquire(run_root: &Path) -> Result<Self> {
-        use std::os::fd::AsRawFd;
         std::fs::create_dir_all(run_root)
             .with_context(|| format!("cannot create {}", run_root.display()))?;
-        let path = run_root.join(".names.lock");
+        let path = run_root.join(LOCK_FILE);
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .open(&path)
             .with_context(|| format!("cannot open {}", path.display()))?;
-        loop {
-            if unsafe { nix::libc::flock(file.as_raw_fd(), nix::libc::LOCK_EX) } == 0 {
-                return Ok(Self { _file: file });
-            }
-            let err = std::io::Error::last_os_error();
-            if err.kind() != std::io::ErrorKind::Interrupted {
-                return Err(err).with_context(|| format!("cannot lock {}", path.display()));
-            }
-        }
+        file.lock()
+            .with_context(|| format!("cannot lock {}", path.display()))?;
+        Ok(Self { _file: file })
     }
 }
 
@@ -66,6 +65,7 @@ impl Claim {
     }
 }
 
+/// A recorded claim, removed when dropped.
 #[derive(Debug)]
 pub(crate) struct NameReservation {
     path: PathBuf,
@@ -73,15 +73,20 @@ pub(crate) struct NameReservation {
 
 impl NameReservation {
     pub(crate) fn claims_dir(run_root: &Path) -> PathBuf {
-        run_root.join(".names")
+        run_root.join(CLAIMS_DIR)
+    }
+
+    fn claim_file(run_root: &Path, name: &str) -> PathBuf {
+        Self::claims_dir(run_root).join(format!("{name}{CLAIM_SUFFIX}"))
     }
 
     /// Record the claim. Call with `NamesLock` held, after checking the
     /// name is free.
     pub(crate) fn create(run_root: &Path, name: &AgentName, claim: &Claim) -> Result<Self> {
         let dir = Self::claims_dir(run_root);
-        std::fs::create_dir_all(&dir)?;
-        let path = dir.join(format!("{name}.json"));
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("cannot create {}", dir.display()))?;
+        let path = Self::claim_file(run_root, name.as_str());
         std::fs::write(&path, serde_json::to_vec(claim)?)
             .with_context(|| format!("cannot write {}", path.display()))?;
         Ok(Self { path })
@@ -89,7 +94,7 @@ impl NameReservation {
 
     /// The live claim on `name`, if any.
     pub(crate) fn live_claim(run_root: &Path, name: &str) -> Option<Claim> {
-        let raw = std::fs::read(Self::claims_dir(run_root).join(format!("{name}.json"))).ok()?;
+        let raw = std::fs::read(Self::claim_file(run_root, name)).ok()?;
         serde_json::from_slice::<Claim>(&raw)
             .ok()
             .filter(Claim::is_live)
@@ -102,9 +107,11 @@ impl NameReservation {
         };
         entries
             .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_str()?.strip_suffix(".json")?.to_string();
-                Some((name.clone(), Self::live_claim(run_root, &name)?))
+            .filter_map(|entry| {
+                let file_name = entry.file_name().into_string().ok()?;
+                let name = file_name.strip_suffix(CLAIM_SUFFIX)?;
+                let claim = Self::live_claim(run_root, name)?;
+                Some((name.to_string(), claim))
             })
             .collect()
     }
@@ -134,59 +141,4 @@ pub(crate) fn ensure_unique_attribution<'a>(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_claim_lasts_while_its_owner_lives() {
-        let dir = tempfile::tempdir().unwrap();
-        let name = AgentName::parse("worker").unwrap();
-        let me = crate::runtime::process::ProcessIdentity::capture(std::process::id());
-        let claim = Claim {
-            pid: me.pid,
-            start_time: me.start_time,
-            instance_id: "i".into(),
-            attribution: None,
-        };
-        let reservation = NameReservation::create(dir.path(), &name, &claim).unwrap();
-        assert!(NameReservation::live_claim(dir.path(), "worker").is_some());
-        assert_eq!(NameReservation::live_claims(dir.path()).len(), 1);
-        drop(reservation);
-        assert!(NameReservation::live_claim(dir.path(), "worker").is_none());
-
-        let dead = Claim {
-            pid: u32::MAX - 1,
-            ..claim
-        };
-        let _stale = NameReservation::create(dir.path(), &name, &dead).unwrap();
-        assert!(NameReservation::live_claim(dir.path(), "worker").is_none());
-    }
-
-    #[test]
-    fn the_lock_is_exclusive_across_open_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let held = NamesLock::acquire(dir.path()).unwrap();
-        let path = dir.path().to_path_buf();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let waiter = std::thread::spawn(move || {
-            let _second = NamesLock::acquire(&path).unwrap();
-            tx.send(()).unwrap();
-        });
-        assert!(
-            rx.recv_timeout(std::time::Duration::from_millis(200))
-                .is_err()
-        );
-        drop(held);
-        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-        waiter.join().unwrap();
-    }
-
-    #[test]
-    fn attribution_collisions_with_other_agents_are_refused() {
-        let live = [("a", "0.77.1.2"), ("b", "0.77.3.4")];
-        assert!(ensure_unique_attribution("c", "0.77.9.9", live).is_ok());
-        assert!(ensure_unique_attribution("a", "0.77.1.2", live).is_ok());
-        let err = ensure_unique_attribution("c", "0.77.3.4", live).unwrap_err();
-        assert!(err.to_string().contains("agent b already uses"), "{err}");
-    }
-}
+mod tests;

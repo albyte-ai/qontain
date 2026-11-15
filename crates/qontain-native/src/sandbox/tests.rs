@@ -100,6 +100,10 @@ fn a_valid_start_yields_its_volumes_as_bind_mounts() {
     |c: &mut NativeContainerConfig, _: &mut SandboxOptions| c.volumes = vec![("/srv".into(), "/a/../etc".into(), false)],
     "'..'"
 )]
+#[case::a_relative_volume_target(
+    |c: &mut NativeContainerConfig, _: &mut SandboxOptions| c.volumes = vec![("/srv".into(), "data".into(), true)],
+    "absolute"
+)]
 #[case::a_hostname_as_a_direct_destination(
     |c: &mut NativeContainerConfig, _: &mut SandboxOptions| c.allowed_outbound = vec!["example.com".into()],
     "hostnames belong"
@@ -139,6 +143,20 @@ fn a_start_that_cannot_be_confined_as_asked_is_refused_before_the_host_changes(
         .unwrap()
         .to_string();
     assert!(error.contains(why), "{error}");
+}
+
+#[test]
+fn a_nul_in_the_environment_is_refused_before_the_host_changes() {
+    let scratch = Scratch::new("sandbox-nul");
+    let config = NativeContainerConfig {
+        env: vec!["A=\0".into()],
+        ..config(&scratch)
+    };
+    let error = NativeContainer::start_with(&config, &SandboxOptions::default())
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("NUL"), "{error}");
 }
 
 #[test]

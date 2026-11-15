@@ -6,13 +6,17 @@
 //! "registered" unseen, and only ever removes what belongs to no live agent
 //! or live claim: a dead agent's name may already belong to a new one.
 //!
-//! Docker networks are not swept yet: qontain-docker has no way to list
-//! the networks qontain created (by label).
+//! Docker networks are not swept: qontain-docker has no way to list the
+//! networks qontain created (by label).
 
+use crate::runtime::backend;
 use crate::runtime::names::NameReservation;
 use crate::state::AgentState;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+/// A cgroup named this plus an agent's name belongs to the agent's VMM.
+const VMM_CGROUP_PREFIX: &str = "vm-";
 
 /// What belongs to live agents and live claims.
 #[derive(Debug, Default)]
@@ -37,20 +41,46 @@ impl Live {
         }
         live
     }
+
+    /// Whether a run directory of this name belongs to no live agent.
+    /// Dot-names are the runtime's own (the names lock and claims).
+    fn is_stale_run_dir(&self, name: &str) -> bool {
+        !name.starts_with('.') && !self.names.contains(name)
+    }
+
+    /// Whether a cgroup of this name belongs to no live agent or its VMM.
+    fn is_stale_cgroup(&self, name: &str) -> bool {
+        let agent = name.strip_prefix(VMM_CGROUP_PREFIX).unwrap_or(name);
+        !self.names.contains(agent) && !self.names.contains(name)
+    }
+
+    /// Whether a dead agent's veth is left to remove: it had one (native
+    /// and microVM agents) and no live agent has taken its name, and so
+    /// the veth's.
+    fn owns_orphaned_veth(&self, dead: &AgentState) -> bool {
+        [backend::RECORDED_NATIVE, backend::RECORDED_MICROVM].contains(&dead.isolation.as_str())
+            && !self.names.contains(&dead.name)
+    }
 }
 
-/// Run directories under `run_root` that no live agent owns.
-pub(crate) fn stale_run_dirs(run_root: &Path, live: &Live) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(run_root) else {
+/// The subdirectories of `dir` with UTF-8 names, by name.
+fn subdirectories(dir: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     entries
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .filter_map(|e| {
-            let name = e.file_name().into_string().ok()?;
-            (!name.starts_with('.') && !live.names.contains(&name)).then(|| e.path())
-        })
+        .filter_map(|e| Some((e.file_name().into_string().ok()?, e.path())))
+        .collect()
+}
+
+/// Run directories under `run_root` that no live agent owns.
+pub(crate) fn stale_run_dirs(run_root: &Path, live: &Live) -> Vec<PathBuf> {
+    subdirectories(run_root)
+        .into_iter()
+        .filter(|(name, _)| live.is_stale_run_dir(name))
+        .map(|(_, path)| path)
         .collect()
 }
 
@@ -61,31 +91,36 @@ pub(crate) fn sweep(run_root: &Path, live: &Live, dead: &[AgentState]) {
         tracing::info!(dir = %dir.display(), "Removing a dead agent's run directory");
         crate::runtime::rootfs::remove_run_dir(&dir);
     }
-    #[cfg(native_sandbox)]
-    for agent in dead {
-        if (agent.isolation == "native" || agent.isolation == "microvm")
-            && !live.names.contains(&agent.name)
-        {
-            let _ = qontain_native::cleanup_orphaned_veth(&agent.name);
-        }
+    for agent in dead.iter().filter(|agent| live.owns_orphaned_veth(agent)) {
+        remove_veth(&agent.name);
     }
-    #[cfg(not(native_sandbox))]
-    let _ = dead;
     #[cfg(target_os = "linux")]
     if nix::unistd::geteuid().is_root() {
-        sweep_cgroups(
-            Path::new(crate::runtime::process::cgroup::QONTAIN_CGROUP_ROOT),
-            live,
-        );
-        #[cfg(feature = "docker")]
-        crate::runtime::backend::docker::host_firewall::remove_stale(|tag| {
-            live.instances.contains(tag)
-        });
+        sweep_privileged(live);
     }
 }
 
-/// Empty agent cgroups (`<name>` and the VMM's `vm-<name>`) of agents that
-/// are not live. `rmdir` refuses a cgroup that still has processes.
+#[cfg(native_sandbox)]
+fn remove_veth(agent: &str) {
+    let _ = qontain_native::cleanup_orphaned_veth(agent);
+}
+
+#[cfg(not(native_sandbox))]
+fn remove_veth(_agent: &str) {}
+
+/// What only root can remove: cgroups and host firewall rules.
+#[cfg(target_os = "linux")]
+fn sweep_privileged(live: &Live) {
+    sweep_cgroups(
+        Path::new(crate::runtime::process::cgroup::QONTAIN_CGROUP_ROOT),
+        live,
+    );
+    #[cfg(feature = "docker")]
+    backend::docker::host_firewall::remove_stale(|tag| live.instances.contains(tag));
+}
+
+/// Remove the empty cgroups of agents that are not live. `rmdir` refuses a
+/// cgroup that still has processes.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn sweep_cgroups(root: &Path, live: &Live) {
     for dir in stale_cgroups(root, live) {
@@ -97,84 +132,12 @@ pub(crate) fn sweep_cgroups(root: &Path, live: &Live) {
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn stale_cgroups(root: &Path, live: &Live) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .filter_map(|e| {
-            let name = e.file_name().into_string().ok()?;
-            let agent = name.strip_prefix("vm-").unwrap_or(&name);
-            (!live.names.contains(agent) && !live.names.contains(&name)).then(|| e.path())
-        })
+    subdirectories(root)
+        .into_iter()
+        .filter(|(name, _)| live.is_stale_cgroup(name))
+        .map(|(_, path)| path)
         .collect()
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn agent(name: &str, instance: &str) -> AgentState {
-        AgentState {
-            id: format!("{name}-id"),
-            name: name.into(),
-            instance_id: Some(instance.into()),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn live_agents_and_claims_are_live() {
-        let run = tempfile::tempdir().unwrap();
-        let me = crate::runtime::process::ProcessIdentity::capture(std::process::id());
-        let _claim = NameReservation::create(
-            run.path(),
-            &crate::spec::AgentName::parse("starting").unwrap(),
-            &crate::runtime::names::Claim {
-                pid: me.pid,
-                start_time: me.start_time,
-                instance_id: "i-starting".into(),
-                attribution: None,
-            },
-        )
-        .unwrap();
-        let live = Live::collect(&[agent("running", "i-running")], run.path());
-        assert!(live.names.contains("running") && live.names.contains("starting"));
-        assert!(live.instances.contains("i-running") && live.instances.contains("i-starting"));
-    }
-
-    #[test]
-    fn only_run_dirs_of_agents_that_are_gone_are_swept() {
-        let run = tempfile::tempdir().unwrap();
-        for dir in ["live", "dead", ".names"] {
-            std::fs::create_dir_all(run.path().join(dir)).unwrap();
-        }
-        std::fs::write(run.path().join(".names.lock"), "").unwrap();
-        let live = Live::collect(&[agent("live", "i")], run.path());
-        assert_eq!(stale_run_dirs(run.path(), &live), [run.path().join("dead")]);
-
-        sweep(run.path(), &live, &[]);
-        assert!(run.path().join("live").exists());
-        assert!(!run.path().join("dead").exists());
-        assert!(run.path().join(".names").exists());
-    }
-
-    #[test]
-    fn cgroups_of_live_agents_and_their_vmms_are_kept() {
-        let root = tempfile::tempdir().unwrap();
-        for dir in ["live", "vm-live", "dead", "vm-dead"] {
-            std::fs::create_dir_all(root.path().join(dir)).unwrap();
-        }
-        let live = Live::collect(&[agent("live", "i")], root.path());
-        let mut stale = stale_cgroups(root.path(), &live);
-        stale.sort();
-        assert_eq!(
-            stale,
-            [root.path().join("dead"), root.path().join("vm-dead")]
-        );
-        sweep_cgroups(root.path(), &live);
-        assert!(root.path().join("vm-live").exists());
-        assert!(!root.path().join("vm-dead").exists());
-    }
-}
+mod tests;

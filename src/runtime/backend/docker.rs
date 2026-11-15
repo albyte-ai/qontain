@@ -8,17 +8,33 @@
 pub(crate) mod host_firewall;
 
 use crate::runtime::port_forward::PortForwarder;
-use crate::runtime::{AbortOnDrop, StartConfig, agent_env};
+use crate::runtime::{StartConfig, agent_env};
 use crate::spec::AgentSpec;
 use crate::spec::agent::PortMapping;
 use crate::state::AgentState;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use std::sync::Arc;
 
 /// Opt-in to brokered docker agents where qontain cannot cut off their
 /// direct egress (Docker Desktop on macOS runs containers in a VM).
 pub const ALLOW_DOCKER_EGRESS_ENV: &str = "QONTAIN_ALLOW_DOCKER_EGRESS";
+
+/// How a docker agent with open egress reaches the host, and the extra
+/// host entry that makes the name resolve on Linux too.
+const HOST_GATEWAY_NAME: &str = "host.docker.internal";
+const HOST_GATEWAY_ENTRY: &str = "host.docker.internal:host-gateway";
+
+/// `DockerBackend::create_agent_network` names an agent's network this
+/// plus the agent's name.
+const AGENT_NETWORK_PREFIX: &str = "qontain-";
+
+/// The tag docker pulls for a reference that names none.
+const DEFAULT_TAG: &str = "latest";
+
+const BYTES_PER_MIB: i64 = 1024 * 1024;
+/// Docker's CFS period, in microseconds: a quota of one period is one CPU.
+const CPU_PERIOD_US: f32 = 100_000.0;
 
 /// How a docker agent's network is set up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +85,44 @@ impl DockerCleanup for qontain_docker::DockerBackend {
     }
 }
 
+/// What the daemon says about containers, for telling whether a docker
+/// agent runs; a trait so the decision is testable without a daemon.
+#[async_trait]
+pub(crate) trait ContainerStatus: Send + Sync {
+    /// The container's state as docker reports it (`Running`, `Exited`, ...).
+    async fn state(&self, container: &str) -> Result<String>;
+    /// The ids of the running containers qontain created.
+    async fn running_ids(&self) -> Result<Vec<String>>;
+}
+
+#[async_trait]
+impl ContainerStatus for qontain_docker::DockerBackend {
+    async fn state(&self, container: &str) -> Result<String> {
+        Ok(self.inspect_container(container).await?.status)
+    }
+
+    async fn running_ids(&self) -> Result<Vec<String>> {
+        let running = self.list_running(qontain_docker::MANAGED_LABEL).await?;
+        Ok(running.into_iter().map(|c| c.id).collect())
+    }
+}
+
+/// Whether a docker agent's container runs: `Some(true)` or `Some(false)`
+/// when the daemon can say, `None` when it cannot. A failed inspect alone
+/// does not mean the container is gone: the daemon may be unreachable, and
+/// taking a live agent for exited would drop its record and remove its
+/// host firewall rules while it runs.
+pub(crate) async fn is_running(docker: &dyn ContainerStatus, container: &str) -> Option<bool> {
+    match docker.state(container).await {
+        Ok(state) => Some(state.to_lowercase().contains("running")),
+        Err(_) => docker
+            .running_ids()
+            .await
+            .ok()
+            .map(|running| running.iter().any(|id| id == container)),
+    }
+}
+
 /// Everything a docker agent holds on the host. Torn down container first:
 /// the firewall must stay until the container can no longer use the
 /// network, and the network can only go once nothing is attached.
@@ -85,6 +139,16 @@ pub(crate) struct DockerParts {
 }
 
 impl DockerParts {
+    /// What a docker start creates, for an agent another process started:
+    /// its container and the network named after it.
+    pub(crate) fn created_for(container: &str, agent: &str) -> Self {
+        Self {
+            container: Some(container.to_string()),
+            network: Some(format!("{AGENT_NETWORK_PREFIX}{agent}")),
+            ..Default::default()
+        }
+    }
+
     pub(crate) async fn teardown(mut self, docker: &dyn DockerCleanup) {
         if let Some(container) = self.container.take() {
             docker.remove_container(&container).await;
@@ -150,6 +214,75 @@ impl Drop for DockerAgentGuard {
     }
 }
 
+/// `base` with `:latest` added when it names neither a tag nor a digest.
+/// Only the last path component can carry a tag: `registry:5000/app` has
+/// none, and docker would pull every tag of it.
+pub(crate) fn image_reference(base: &str) -> String {
+    let last = base.rsplit('/').next().unwrap_or(base);
+    if last.contains(':') || base.contains('@') {
+        base.to_string()
+    } else {
+        format!("{base}:{DEFAULT_TAG}")
+    }
+}
+
+/// The container a docker agent runs as, given its network and
+/// environment. Docker publishes no ports on an internal network, so a
+/// locked-down agent's are published by qontain instead.
+pub(crate) fn container_config(
+    spec: &AgentSpec,
+    name: &str,
+    ports: &[PortMapping],
+    egress: Egress,
+    network_mode: Option<String>,
+    env: Vec<String>,
+) -> Result<qontain_docker::DockerContainerConfig> {
+    let volumes = spec
+        .volumes
+        .iter()
+        .map(|v| {
+            let mount = crate::spec::agent::VolumeMount::parse(v)?;
+            Ok(qontain_docker::VolumeMount {
+                host_path: mount.host,
+                container_path: mount.container,
+                read_only: mount.read_only,
+            })
+        })
+        .collect::<Result<_>>()?;
+    let ports = match egress {
+        Egress::Lockdown => Vec::new(),
+        Egress::Unbrokered | Egress::Open => ports
+            .iter()
+            .map(|p| qontain_docker::PortMapping {
+                host_port: p.host,
+                container_port: p.container,
+                protocol: "tcp".to_string(),
+            })
+            .collect(),
+    };
+    let extra_hosts = match egress {
+        Egress::Open => vec![HOST_GATEWAY_ENTRY.to_string()],
+        Egress::Unbrokered | Egress::Lockdown => Vec::new(),
+    };
+    let resources = &spec.runtime.resources;
+    Ok(qontain_docker::DockerContainerConfig {
+        name: name.to_string(),
+        image: image_reference(&spec.runtime.base),
+        // Empty entrypoint: no override, the image's CMD runs.
+        command: Some(spec.entrypoint.clone())
+            .filter(|entrypoint| !entrypoint.is_empty())
+            .into_iter()
+            .collect(),
+        env,
+        ports,
+        volumes,
+        memory_bytes: Some(i64::from(resources.memory_mb()?) * BYTES_PER_MIB),
+        cpu_quota: Some((resources.cpus * CPU_PERIOD_US) as i64),
+        network_mode,
+        extra_hosts,
+    })
+}
+
 /// Start a docker agent. On success the caller registers `state` and then
 /// defuses the guard; on failure everything created is already removed.
 pub(crate) async fn start(
@@ -181,6 +314,15 @@ pub(crate) async fn start(
     }
 }
 
+/// The network a docker agent is started on, and how it reaches the broker.
+struct AgentNetwork {
+    mode: Option<String>,
+    broker_url: Option<String>,
+    /// The host firewall to guard once the container exists.
+    #[cfg(target_os = "linux")]
+    firewall: Option<host_firewall::Watch>,
+}
+
 async fn start_guarded(
     docker: &qontain_docker::DockerBackend,
     spec: &AgentSpec,
@@ -190,130 +332,21 @@ async fn start_guarded(
     egress: Egress,
     guard: &mut DockerAgentGuard,
 ) -> Result<AgentState> {
-    // A reference without a tag gets :latest; "python:3.12-slim" passes.
-    let image = if spec.runtime.base.contains(':') {
-        spec.runtime.base.clone()
-    } else {
-        format!("{}:latest", spec.runtime.base)
-    };
-    let volumes = spec
-        .volumes
-        .iter()
-        .map(|v| {
-            let mount = crate::spec::agent::VolumeMount::parse(v)?;
-            Ok(qontain_docker::VolumeMount {
-                host_path: mount.host,
-                container_path: mount.container,
-                read_only: mount.read_only,
-            })
-        })
-        .collect::<Result<_>>()?;
-
-    let network_mode = match egress {
-        Egress::Unbrokered => config.network.clone(),
-        Egress::Lockdown | Egress::Open => {
-            let network = docker
-                .create_agent_network(&config.name, egress == Egress::Lockdown)
-                .await?;
-            guard.parts.network = Some(network.clone());
-            Some(network)
-        }
-    };
-    #[cfg(target_os = "linux")]
-    let mut watch = None;
-    let mut broker_host = "host.docker.internal".to_string();
-    if egress == Egress::Lockdown
-        && let (Some(network), Some(broker)) = (&network_mode, &config.broker)
-    {
-        let gateway = docker
-            .network_gateway(network)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("network {network} has no gateway"))?;
-        let ip: std::net::IpAddr = gateway.parse()?;
-        let (_, listener) = broker
-            .broker
-            .bind(std::net::SocketAddr::new(ip, broker.port))
-            .await?;
-        guard.parts.listener = Some(Box::new(AbortOnDrop(tokio::spawn(async move {
-            if let Err(e) = listener.serve().await {
-                tracing::error!(error = %e, "Egress broker listener exited");
-            }
-        }))));
-        #[cfg(target_os = "linux")]
-        if nix::unistd::geteuid().is_root() {
-            let bridge = docker.network_bridge(network).await?;
-            let (gateway, port) = (gateway.clone(), broker.port);
-            let tag = state.instance_id.clone().unwrap_or_default();
-            let firewall = tokio::task::spawn_blocking(move || {
-                host_firewall::HostFirewall::lock(&bridge, &gateway, port, &tag)
-            })
-            .await??;
-            watch = Some(firewall.watch());
-            guard.parts.firewall = Some(Box::new(firewall));
-        } else {
-            eprintln!(
-                "warning: not running as root, so docker agent {} can reach services \
-                 listening on this host; run qontain with sudo to block them",
-                config.name
-            );
-        }
-        broker_host = gateway;
-    }
-
-    let broker_url = config
-        .broker
-        .as_ref()
-        .map(|b| format!("http://{broker_host}:{}", b.port));
+    let tag = state.instance_id.clone().unwrap_or_default();
+    let network = agent_network(docker, config, egress, &tag, guard).await?;
     let env = agent_env::agent_env_for(
         &config.env,
         spec,
-        broker_url.as_deref().map(|url| agent_env::BrokerEnv {
-            url,
-            token: config.broker.as_ref().and_then(|b| b.token.as_deref()),
-        }),
+        network
+            .broker_url
+            .as_deref()
+            .map(|url| agent_env::BrokerEnv {
+                url,
+                token: config.broker.as_ref().and_then(|b| b.token.as_deref()),
+            }),
     );
-    let extra_hosts = if egress == Egress::Open {
-        vec!["host.docker.internal:host-gateway".to_string()]
-    } else {
-        Vec::new()
-    };
-    let (memory_bytes, cpu_quota) =
-        match crate::runtime::isolation::IsolationBackend::from_spec(spec)? {
-            crate::runtime::isolation::IsolationBackend::Container(backend) => (
-                Some(i64::from(backend.memory_mb) * 1024 * 1024),
-                Some((backend.cpus * 100_000.0) as i64),
-            ),
-            _ => (None, None),
-        };
-    let docker_ports = if egress == Egress::Lockdown {
-        Vec::new()
-    } else {
-        ports
-            .iter()
-            .map(|p| qontain_docker::PortMapping {
-                host_port: p.host,
-                container_port: p.container,
-                protocol: "tcp".to_string(),
-            })
-            .collect()
-    };
-    let docker_config = qontain_docker::DockerContainerConfig {
-        name: config.name.clone(),
-        image: image.clone(),
-        // Empty entrypoint: no override, the image's CMD runs.
-        command: if spec.entrypoint.is_empty() {
-            vec![]
-        } else {
-            vec![spec.entrypoint.clone()]
-        },
-        env,
-        ports: docker_ports,
-        volumes,
-        memory_bytes,
-        cpu_quota,
-        network_mode,
-        extra_hosts,
-    };
+    let docker_config =
+        container_config(spec, &config.name, ports, egress, network.mode.clone(), env)?;
 
     // By name until the id is known, so a container created by a start that
     // then fails is still removed.
@@ -321,28 +354,115 @@ async fn start_guarded(
     let container = docker.create_and_start(&docker_config).await?;
     guard.parts.container = Some(container.id.clone());
     #[cfg(target_os = "linux")]
-    if let Some(watch) = watch {
+    if let Some(firewall) = network.firewall {
         let fail_closed = stop_on_firewall_loss(docker, &container.id, &config.name);
-        guard.parts.firewall_guard = Some(Box::new(watch.start(fail_closed)?));
+        guard.parts.firewall_guard = Some(Box::new(firewall.start(fail_closed)?));
     }
     let info = docker.inspect_container(&container.id).await?;
     if egress == Egress::Lockdown && !ports.is_empty() {
-        let forwarder = PortForwarder::start(
-            info.ip_address.parse()?,
-            &ports.iter().map(PortMapping::pair).collect::<Vec<_>>(),
-        )
-        .await?;
-        guard.parts.ports = Some(Box::new(forwarder));
+        let address = info
+            .ip_address
+            .parse()
+            .with_context(|| format!("container {} address {:?}", container.id, info.ip_address))?;
+        let pairs: Vec<(u16, u16)> = ports.iter().map(PortMapping::pair).collect();
+        guard.parts.ports = Some(Box::new(PortForwarder::start(address, &pairs).await?));
     }
 
     state.id = container.id.clone();
-    state.image = image;
+    state.image = docker_config.image;
     // Docker manages the process: there is no host pid to signal.
     state.pid = 0;
-    state.isolation = "docker".to_string();
+    state.isolation = super::RECORDED_DOCKER.to_string();
     state.container_ip = Some(info.ip_address).filter(|ip| !ip.is_empty());
     tracing::info!(agent = %config.name, id = %container.id, "Agent started in Docker");
     Ok(state)
+}
+
+/// The requested network for an unbrokered agent; for a brokered one a
+/// network of its own, internal and locked down unless egress is open.
+async fn agent_network(
+    docker: &qontain_docker::DockerBackend,
+    config: &StartConfig,
+    egress: Egress,
+    tag: &str,
+    guard: &mut DockerAgentGuard,
+) -> Result<AgentNetwork> {
+    let Some(broker) = &config.broker else {
+        return Ok(AgentNetwork {
+            mode: config.network.clone(),
+            broker_url: None,
+            #[cfg(target_os = "linux")]
+            firewall: None,
+        });
+    };
+    let lockdown = egress == Egress::Lockdown;
+    let network = docker.create_agent_network(&config.name, lockdown).await?;
+    guard.parts.network = Some(network.clone());
+    #[cfg(target_os = "linux")]
+    let (host, firewall) = if lockdown {
+        lock_down(docker, &network, broker, tag, &config.name, guard).await?
+    } else {
+        (HOST_GATEWAY_NAME.to_string(), None)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let host = {
+        let _ = tag;
+        HOST_GATEWAY_NAME.to_string()
+    };
+    Ok(AgentNetwork {
+        mode: Some(network),
+        broker_url: Some(format!("http://{host}:{}", broker.port)),
+        #[cfg(target_os = "linux")]
+        firewall,
+    })
+}
+
+/// Serve the broker on the network's gateway, the one host address the
+/// agent can reach, and, as root, firewall every other port on it. Returns
+/// the gateway and the firewall to guard.
+#[cfg(target_os = "linux")]
+async fn lock_down(
+    docker: &qontain_docker::DockerBackend,
+    network: &str,
+    broker: &crate::runtime::BrokerHandle,
+    tag: &str,
+    name: &str,
+    guard: &mut DockerAgentGuard,
+) -> Result<(String, Option<host_firewall::Watch>)> {
+    let gateway = docker
+        .network_gateway(network)
+        .await?
+        .with_context(|| format!("network {network} has no gateway"))?;
+    let ip: std::net::IpAddr = gateway
+        .parse()
+        .with_context(|| format!("network {network} gateway {gateway:?}"))?;
+    let (_, listener) = broker
+        .broker
+        .bind(std::net::SocketAddr::new(ip, broker.port))
+        .await?;
+    guard.parts.listener = Some(Box::new(crate::runtime::AbortOnDrop(tokio::spawn(
+        async move {
+            if let Err(e) = listener.serve().await {
+                tracing::error!(error = %e, "Egress broker listener exited");
+            }
+        },
+    ))));
+    if !nix::unistd::geteuid().is_root() {
+        eprintln!(
+            "warning: not running as root, so docker agent {name} can reach services \
+             listening on this host; run qontain with sudo to block them"
+        );
+        return Ok((gateway, None));
+    }
+    let bridge = docker.network_bridge(network).await?;
+    let (rule_gateway, port, tag) = (gateway.clone(), broker.port, tag.to_string());
+    let firewall = tokio::task::spawn_blocking(move || {
+        host_firewall::HostFirewall::lock(&bridge, &rule_gateway, port, &tag)
+    })
+    .await??;
+    let watch = firewall.watch();
+    guard.parts.firewall = Some(Box::new(firewall));
+    Ok((gateway, Some(watch)))
 }
 
 /// Kills the agent's container, for a host firewall that cannot be put
@@ -364,112 +484,4 @@ fn stop_on_firewall_loss(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Mutex;
-
-    #[derive(Default)]
-    struct Log(Mutex<Vec<String>>);
-
-    impl Log {
-        fn push(&self, event: impl Into<String>) {
-            self.0.lock().unwrap().push(event.into());
-        }
-        fn events(&self) -> Vec<String> {
-            self.0.lock().unwrap().clone()
-        }
-    }
-
-    struct FakeDocker(Arc<Log>);
-
-    #[async_trait]
-    impl DockerCleanup for FakeDocker {
-        async fn remove_container(&self, container: &str) {
-            self.0.push(format!("container {container}"));
-        }
-        async fn remove_network(&self, network: &str) {
-            self.0.push(format!("network {network}"));
-        }
-    }
-
-    struct Released(Arc<Log>, &'static str);
-
-    impl Drop for Released {
-        fn drop(&mut self) {
-            self.0.push(self.1);
-        }
-    }
-
-    fn armed_guard(log: &Arc<Log>) -> DockerAgentGuard {
-        let mut guard = DockerAgentGuard::new(Arc::new(FakeDocker(log.clone())));
-        guard.parts = DockerParts {
-            container: Some("c1".into()),
-            network: Some("qontain-w".into()),
-            ports: Some(Box::new(Released(log.clone(), "ports"))),
-            listener: Some(Box::new(Released(log.clone(), "listener"))),
-            firewall_guard: Some(Box::new(Released(log.clone(), "firewall guard"))),
-            firewall: Some(Box::new(Released(log.clone(), "firewall"))),
-        };
-        guard
-    }
-
-    #[tokio::test]
-    async fn teardown_removes_the_container_before_the_firewall() {
-        let log = Arc::new(Log::default());
-        armed_guard(&log).teardown().await;
-        assert_eq!(
-            log.events(),
-            [
-                "container c1",
-                "ports",
-                "listener",
-                "firewall guard",
-                "firewall",
-                "network qontain-w"
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_defused_guard_leaves_the_agent_running() {
-        let log = Arc::new(Log::default());
-        let parts = armed_guard(&log).defuse();
-        tokio::task::yield_now().await;
-        assert!(log.events().is_empty(), "{:?}", log.events());
-        parts.teardown(&FakeDocker(log.clone())).await;
-        assert_eq!(log.events()[0], "container c1");
-        assert_eq!(log.events().last().unwrap(), "network qontain-w");
-    }
-
-    #[tokio::test]
-    async fn an_abandoned_start_is_still_torn_down_in_order() {
-        let log = Arc::new(Log::default());
-        drop(armed_guard(&log));
-        for _ in 0..100 {
-            if log.events().len() == 6 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert_eq!(
-            log.events(),
-            [
-                "container c1",
-                "ports",
-                "listener",
-                "firewall guard",
-                "firewall",
-                "network qontain-w"
-            ]
-        );
-    }
-
-    #[test]
-    fn brokered_docker_agents_need_closed_egress_or_an_explicit_opt_in() {
-        assert_eq!(egress(true, true, false).unwrap(), Egress::Lockdown);
-        assert_eq!(egress(false, false, false).unwrap(), Egress::Unbrokered);
-        let err = egress(false, true, false).unwrap_err().to_string();
-        assert!(err.contains(ALLOW_DOCKER_EGRESS_ENV), "{err}");
-        assert_eq!(egress(false, true, true).unwrap(), Egress::Open);
-    }
-}
+mod tests;

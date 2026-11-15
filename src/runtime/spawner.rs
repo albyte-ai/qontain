@@ -14,20 +14,25 @@ use std::sync::{Mutex, OnceLock};
 
 type Job = Box<dyn FnOnce() + Send>;
 
-fn spawner() -> &'static Mutex<mpsc::Sender<Job>> {
-    static SPAWNER: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
-    SPAWNER.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<Job>();
-        std::thread::Builder::new()
-            .name("qontain-spawner".into())
-            .spawn(move || {
-                for job in rx {
-                    job();
-                }
-            })
-            .expect("cannot start the qontain spawner thread");
-        Mutex::new(tx)
-    })
+const THREAD_NAME: &str = "qontain-spawner";
+
+/// The spawner thread's queue, started on first use.
+fn spawner() -> Result<&'static Mutex<mpsc::Sender<Job>>> {
+    static SPAWNER: OnceLock<std::io::Result<Mutex<mpsc::Sender<Job>>>> = OnceLock::new();
+    SPAWNER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Job>();
+            std::thread::Builder::new()
+                .name(THREAD_NAME.into())
+                .spawn(move || {
+                    for job in rx {
+                        job();
+                    }
+                })
+                .map(|_| Mutex::new(tx))
+        })
+        .as_ref()
+        .map_err(|e| anyhow::anyhow!("cannot start the {THREAD_NAME} thread: {e}"))
 }
 
 /// Run `f` on the spawner thread and await its result.
@@ -41,7 +46,7 @@ where
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
         let _ = tx.send(result);
     });
-    spawner()
+    spawner()?
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .send(job)
@@ -54,14 +59,4 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn jobs_run_on_one_long_lived_thread() {
-        let a = on_spawner(|| std::thread::current().id()).await.unwrap();
-        let b = on_spawner(|| std::thread::current().id()).await.unwrap();
-        assert_eq!(a, b);
-        assert_ne!(a, std::thread::current().id());
-    }
-}
+mod tests;

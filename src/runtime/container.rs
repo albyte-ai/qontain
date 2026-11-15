@@ -1,6 +1,5 @@
 //! `ContainerRuntime`: the runtime that starts agents on whichever backend
 //! their isolation asks for, and holds what keeps them alive.
-//!
 
 use super::types::{AgentInspectInfo, AgentInstance, PortInfo};
 use super::{Runtime, StartConfig};
@@ -25,6 +24,11 @@ use std::time::Duration;
 const KILL_WAIT: Duration = Duration::from_secs(2);
 /// How often a process with no sandbox here is polled while stopping.
 const POLL: Duration = Duration::from_millis(50);
+/// How often `attach` checks whether the agent is still running.
+const ATTACH_POLL: Duration = Duration::from_millis(500);
+
+const DOCKER_UNAVAILABLE: &str = "docker is not available to this qontain (built without the \
+                                  docker feature, or the daemon is unreachable)";
 
 pub struct ContainerRuntime {
     #[cfg(feature = "docker")]
@@ -52,8 +56,9 @@ enum Liveness {
     Unknown,
 }
 
+/// Docker agents are recorded with no host pid.
 fn is_docker(agent: &AgentState) -> bool {
-    agent.pid == 0 || agent.isolation == "docker"
+    agent.pid == 0 || agent.isolation == backend::RECORDED_DOCKER
 }
 
 #[async_trait]
@@ -133,7 +138,7 @@ impl Runtime for ContainerRuntime {
             }
         } else if let Some(agent) = &record {
             if is_docker(agent) {
-                self.stop_docker(agent, force, timeout).await;
+                self.stop_docker(agent, force, timeout).await?;
             } else {
                 stop_process(agent, force, grace).await;
             }
@@ -168,7 +173,7 @@ impl Runtime for ContainerRuntime {
 
         #[cfg(feature = "docker")]
         if let Some(docker) = &self.docker
-            && let Ok(containers) = docker.list_running("managed-by=qontain").await
+            && let Ok(containers) = docker.list_running(qontain_docker::MANAGED_LABEL).await
         {
             for c in containers {
                 if !result.iter().any(|a| a.id == c.id || a.name == c.name) {
@@ -192,10 +197,7 @@ impl Runtime for ContainerRuntime {
             return docker.logs(id_or_name, tail as u64).await;
         }
         let _ = tail;
-        anyhow::bail!(
-            "{id_or_name} is a docker agent, but docker is not available to this qontain \
-             (built without the docker feature, or the daemon is unreachable)"
-        )
+        anyhow::bail!("{id_or_name} is a docker agent, but {DOCKER_UNAVAILABLE}")
     }
 
     async fn inspect(&self, id_or_name: &str) -> Result<AgentInspectInfo> {
@@ -252,7 +254,7 @@ impl Runtime for ContainerRuntime {
         loop {
             tokio::select! {
                 _ = signals.recv() => return Ok(()),
-                _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                _ = tokio::time::sleep(ATTACH_POLL) => {
                     if self.agent_exited(container_id).await {
                         return Ok(());
                     }
@@ -560,10 +562,10 @@ impl ContainerRuntime {
         }
         #[cfg(feature = "docker")]
         if let Some(docker) = &self.docker {
-            return match docker.inspect_container(&agent.id).await {
-                Ok(info) if info.status.to_lowercase().contains("running") => Liveness::Running,
-                Ok(_) => Liveness::Exited,
-                Err(_) => Liveness::Exited,
+            return match backend::docker::is_running(docker, &agent.id).await {
+                Some(true) => Liveness::Running,
+                Some(false) => Liveness::Exited,
+                None => Liveness::Unknown,
             };
         }
         Liveness::Unknown
@@ -599,8 +601,11 @@ impl ContainerRuntime {
         Ok(())
     }
 
+    /// Stop a docker agent and remove what it holds. Without a daemon to
+    /// ask, nothing can be stopped: the record is kept, so the agent is
+    /// not lost track of while its container may still run.
     #[cfg_attr(not(feature = "docker"), allow(unused_variables))]
-    async fn stop_docker(&self, agent: &AgentState, force: bool, timeout: u64) {
+    async fn stop_docker(&self, agent: &AgentState, force: bool, timeout: u64) -> Result<()> {
         #[cfg(feature = "docker")]
         if let Some(docker) = &self.docker {
             if force {
@@ -613,15 +618,17 @@ impl ContainerRuntime {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&agent.id);
-            // Without the parts (another process started it), remove what
-            // a docker start creates: its container and its network.
-            let parts = parts.unwrap_or_else(|| backend::docker::DockerParts {
-                container: Some(agent.id.clone()),
-                network: Some(format!("qontain-{}", agent.name)),
-                ..Default::default()
+            // No parts here: another process started it.
+            let parts = parts.unwrap_or_else(|| {
+                backend::docker::DockerParts::created_for(&agent.id, &agent.name)
             });
             parts.teardown(docker).await;
+            return Ok(());
         }
+        anyhow::bail!(
+            "{} is a docker agent, but {DOCKER_UNAVAILABLE}; it was not stopped",
+            agent.name
+        )
     }
 
     #[cfg_attr(not(feature = "docker"), allow(unused_variables))]
@@ -640,316 +647,4 @@ impl ContainerRuntime {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::runtime::sandbox_registry::{ChildProcess, Sandbox};
-
-    fn runtime() -> (ContainerRuntime, tempfile::TempDir) {
-        let dir = tempfile::tempdir().unwrap();
-        let runtime = ContainerRuntime::with_paths(RuntimePaths::new(dir.path())).unwrap();
-        (runtime, dir)
-    }
-
-    fn record(id: &str, name: &str, pid: u32) -> AgentState {
-        AgentState {
-            id: id.into(),
-            name: name.into(),
-            image: "img".into(),
-            pid,
-            pid_start_time: ProcessIdentity::capture(pid).start_time,
-            isolation: "native".into(),
-            ..Default::default()
-        }
-    }
-
-    fn sleeper() -> std::process::Child {
-        std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap()
-    }
-
-    #[tokio::test]
-    async fn stop_releases_a_sandbox_whose_record_is_gone() {
-        let (runtime, _dir) = runtime();
-        let child = sleeper();
-        let pid = child.id();
-        runtime
-            .sandboxes
-            .insert("id-1", "orphan", Sandbox::new(ChildProcess::new(child)));
-        runtime.stop_agent("orphan", false, 5).await.unwrap();
-        assert!(
-            runtime.sandboxes.get("id-1").is_none(),
-            "sandbox still held"
-        );
-        #[cfg(target_os = "linux")]
-        assert!(
-            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
-            "agent still running or unreaped"
-        );
-        let _ = pid;
-    }
-
-    #[tokio::test]
-    async fn an_exited_sandbox_is_not_running_and_stops_at_once() {
-        let (runtime, _dir) = runtime();
-        let child = sleeper();
-        let pid = child.id();
-        runtime
-            .state
-            .register_agent(record("id-2", "quitter", pid))
-            .unwrap();
-        runtime
-            .sandboxes
-            .insert("id-2", "quitter", Sandbox::new(ChildProcess::new(child)));
-        assert!(runtime.is_agent_running("quitter").await.unwrap());
-        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), Signal::SIGKILL).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while runtime.is_agent_running("quitter").await.unwrap() {
-            assert!(std::time::Instant::now() < deadline, "exit never noticed");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let started = std::time::Instant::now();
-        runtime.stop_agent("quitter", false, 5).await.unwrap();
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "{:?}",
-            started.elapsed()
-        );
-        assert!(runtime.state.get_agent("quitter").unwrap().is_none());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn a_zombie_is_not_counted_as_running() {
-        let (runtime, _dir) = runtime();
-        let mut child = std::process::Command::new("true").spawn().unwrap();
-        let agent = record("id-3", "zombie", child.id());
-        runtime.state.register_agent(agent).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while super::super::process::proc_stat(child.id()).is_some_and(|s| s.state != 'Z') {
-            assert!(std::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(!runtime.is_agent_running("zombie").await.unwrap());
-        assert!(runtime.list_agents(false).await.unwrap().is_empty());
-        let all = runtime.list_agents(true).await.unwrap();
-        assert_eq!(all.len(), 1);
-        assert_eq!(all[0].status, "exited");
-        let started = std::time::Instant::now();
-        runtime.stop_agent("zombie", false, 5).await.unwrap();
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "waited on a zombie"
-        );
-        child.wait().unwrap();
-    }
-
-    #[tokio::test]
-    async fn listing_does_not_prune_state() {
-        let (runtime, _dir) = runtime();
-        runtime
-            .state
-            .register_agent(record("dead", "dead", u32::MAX - 1))
-            .unwrap();
-        assert!(runtime.list_agents(false).await.unwrap().is_empty());
-        assert!(runtime.inspect("dead").await.is_ok());
-        assert!(runtime.state.get_agent("dead").unwrap().is_some());
-    }
-
-    #[tokio::test]
-    async fn inspect_reports_the_recorded_budget() {
-        let (runtime, _dir) = runtime();
-        let mut agent = record("b", "budgeted", std::process::id());
-        agent.budget = Some(crate::spec::Budget {
-            max_tokens: Some(10),
-            max_cost_usd: None,
-            max_duration_secs: None,
-            max_tool_calls: None,
-            max_concurrent_requests: None,
-            on_exceed: Default::default(),
-            ..Default::default()
-        });
-        runtime.state.register_agent(agent).unwrap();
-        let info = runtime.inspect("budgeted").await.unwrap();
-        assert_eq!(info.status, "running");
-        assert_eq!(info.budget.unwrap().max_tokens, Some(10));
-    }
-
-    #[tokio::test]
-    async fn pausing_a_recorded_process_stops_and_continues_it() {
-        let (runtime, _dir) = runtime();
-        let mut child = sleeper();
-        runtime
-            .state
-            .register_agent(record("p", "pausey", child.id()))
-            .unwrap();
-        // Signals are delivered asynchronously: wait for the state change.
-        let pid = child.id();
-        let reaches = |stopped: bool| async move {
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while std::time::Instant::now() < deadline {
-                let state = super::super::process::proc_stat(pid).map(|s| s.state);
-                if cfg!(not(target_os = "linux")) || (state == Some('T')) == stopped {
-                    return true;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            false
-        };
-        runtime.pause_agent("pausey").await.unwrap();
-        assert!(reaches(true).await, "not stopped");
-        runtime.resume_agent("pausey").await.unwrap();
-        assert!(reaches(false).await, "not continued");
-        child.kill().unwrap();
-        child.wait().unwrap();
-    }
-
-    #[tokio::test]
-    async fn docker_agents_cannot_be_paused_yet() {
-        let (runtime, _dir) = runtime();
-        let mut agent = record("d", "dockerish", 0);
-        agent.isolation = "docker".into();
-        runtime.state.register_agent(agent).unwrap();
-        let err = runtime.pause_agent("dockerish").await.unwrap_err();
-        assert!(err.to_string().contains("cannot be paused"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn a_name_held_by_a_live_agent_is_refused() {
-        let (runtime, _dir) = runtime();
-        runtime
-            .state
-            .register_agent(record("held", "worker", std::process::id()))
-            .unwrap();
-        let name = AgentName::parse("worker").unwrap();
-        let err = runtime.claim_name(&name, "i", None).await.unwrap_err();
-        assert!(err.to_string().contains("already running"), "{err}");
-        // The live agent's record is untouched.
-        assert!(runtime.state.get_agent("held").unwrap().is_some());
-    }
-
-    #[tokio::test]
-    async fn a_refused_duplicate_start_leaves_the_live_agents_usage_alone() {
-        let (runtime, dir) = runtime();
-        runtime
-            .state
-            .register_agent(record("held", "worker", std::process::id()))
-            .unwrap();
-        let usage_file = dir.path().join("usage.json");
-        let usage = crate::state::usage::UsageStore::with_path(usage_file.clone()).unwrap();
-        usage.record("worker", 100, 50, 0.25, 0, 0).unwrap();
-        usage.flush().unwrap();
-        let spec = AgentSpec::parse(
-            "name: worker\nversion: \"1\"\nruntime:\n  base: alpine\n  isolation: container\n\
-             model: none\nentrypoint: a\n",
-        )
-        .unwrap();
-        let config = StartConfig {
-            name: "worker".into(),
-            ports: vec![],
-            env: vec![],
-            network: None,
-            broker: None,
-            reset_usage: Some(usage_file.clone()),
-        };
-        let err = runtime.start_agent(&spec, &config).await.unwrap_err();
-        assert!(err.to_string().contains("already running"), "{err}");
-        let fresh = crate::state::usage::UsageStore::with_path(usage_file).unwrap();
-        assert_eq!(fresh.get("worker").unwrap().total_tokens(), 150);
-        assert_eq!(usage.get("worker").unwrap().cost_usd, 0.25);
-    }
-
-    #[tokio::test]
-    async fn a_dead_agents_name_can_be_reused() {
-        let (runtime, _dir) = runtime();
-        runtime
-            .state
-            .register_agent(record("gone", "worker", u32::MAX - 1))
-            .unwrap();
-        let name = AgentName::parse("worker").unwrap();
-        let claim = runtime.claim_name(&name, "i", None).await.unwrap();
-        assert!(runtime.state.get_agent("gone").unwrap().is_none());
-        // A second start of the same name while the first is starting.
-        let err = runtime.claim_name(&name, "j", None).await.unwrap_err();
-        assert!(err.to_string().contains("already starting"), "{err}");
-        drop(claim);
-        assert!(runtime.claim_name(&name, "k", None).await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn a_live_agents_attribution_address_is_not_reused() {
-        let (runtime, _dir) = runtime();
-        let mut agent = record("vm", "first", std::process::id());
-        agent.container_ip = Some("0.77.1.1".into());
-        runtime.state.register_agent(agent).unwrap();
-        let name = AgentName::parse("second").unwrap();
-        let err = runtime
-            .claim_name(&name, "i", Some("0.77.1.1".into()))
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("agent first already uses"),
-            "{err}"
-        );
-        assert!(
-            runtime
-                .claim_name(&name, "i", Some("0.77.1.2".into()))
-                .await
-                .is_ok()
-        );
-    }
-
-    #[tokio::test]
-    async fn the_first_start_reconciles_dead_agents_but_not_live_ones() {
-        let (runtime, dir) = runtime();
-        runtime
-            .state
-            .register_agent(record("dead", "dead", u32::MAX - 1))
-            .unwrap();
-        runtime
-            .state
-            .register_agent(record("live", "live", std::process::id()))
-            .unwrap();
-        let paths = RuntimePaths::new(dir.path());
-        for name in ["dead", "live"] {
-            std::fs::create_dir_all(paths.run_dir(name)).unwrap();
-        }
-        let _claim = runtime
-            .claim_name(&AgentName::parse("new").unwrap(), "i", None)
-            .await
-            .unwrap();
-        assert!(runtime.state.get_agent("dead").unwrap().is_none());
-        assert!(runtime.state.get_agent("live").unwrap().is_some());
-        assert!(!paths.run_dir("dead").exists());
-        assert!(paths.run_dir("live").exists());
-    }
-
-    #[tokio::test]
-    async fn invalid_names_are_rejected_before_anything_starts() {
-        let (runtime, dir) = runtime();
-        let spec = AgentSpec::parse(
-            "name: a\nversion: \"1\"\nruntime:\n  base: alpine\nmodel: none\nentrypoint: a\n",
-        )
-        .unwrap();
-        for bad in ["../escape", "-rf", "a/b", "UPPER", ""] {
-            let config = StartConfig {
-                name: bad.into(),
-                ports: vec![],
-                env: vec![],
-                network: None,
-                broker: None,
-                reset_usage: None,
-            };
-            let err = runtime.start_agent(&spec, &config).await.unwrap_err();
-            assert!(
-                err.to_string().to_lowercase().contains("agent name"),
-                "{bad}: {err}"
-            );
-        }
-        assert!(
-            !dir.path().join("run").exists(),
-            "a start got past validation"
-        );
-    }
-}
+mod tests;

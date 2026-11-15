@@ -17,9 +17,33 @@ use anyhow::Result;
 #[cfg(native_sandbox)]
 pub(crate) const VMM_MEMORY_OVERHEAD_MB: u32 = 256;
 
+#[cfg(native_sandbox)]
+const BYTES_PER_MIB: u64 = 1024 * 1024;
+
+/// A sandbox's CPU limit is in thousandths of a CPU.
+#[cfg(native_sandbox)]
+pub(crate) const MILLICORES_PER_CPU: u32 = 1000;
+
+/// The memory a sandbox's cgroup allows: the agent's, plus the VMM's own
+/// overhead when it holds one.
+#[cfg(native_sandbox)]
+pub(crate) fn sandbox_memory_bytes(memory_mb: u32, holds_vmm: bool) -> u64 {
+    let overhead_mb = if holds_vmm { VMM_MEMORY_OVERHEAD_MB } else { 0 };
+    (u64::from(memory_mb) + u64::from(overhead_mb)) * BYTES_PER_MIB
+}
+
 /// Opt-in to running a `microvm` agent with namespace isolation when this
 /// host or build cannot run microVMs.
 pub const ALLOW_DOWNGRADE_ENV: &str = "QONTAIN_ALLOW_ISOLATION_DOWNGRADE";
+
+/// An agent's working directory when its spec names none.
+#[cfg_attr(not(any(native_sandbox, krun_any)), allow(dead_code))]
+pub(crate) const DEFAULT_WORKDIR: &str = "/";
+
+/// How a started agent's isolation is recorded in its state.
+pub(crate) const RECORDED_DOCKER: &str = "docker";
+pub(crate) const RECORDED_NATIVE: &str = "native";
+pub(crate) const RECORDED_MICROVM: &str = "microvm";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Backend {
@@ -111,7 +135,6 @@ pub(crate) fn choose(
              refusing to run with weaker namespace isolation. Set {ALLOW_DOWNGRADE_ENV}=1 to \
              allow that"
         ),
-        IsolationType::Wasm => unreachable!("refused by IsolationType::validate"),
         _ => anyhow::bail!(
             "this build has no backend for isolation {isolation:?}: native and microVM need \
              Linux, and on macOS qontain runs agents with `--features docker`"
@@ -145,73 +168,4 @@ pub(crate) fn downgrade_allowed() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const NATIVE_ONLY: Capabilities = Capabilities {
-        docker: false,
-        vsock_vm: false,
-        native: true,
-        tsi_vm: false,
-    };
-
-    #[test]
-    fn a_microvm_is_never_silently_downgraded() {
-        let err = choose(&IsolationType::MicroVM, NATIVE_ONLY, false).unwrap_err();
-        assert!(err.to_string().contains(ALLOW_DOWNGRADE_ENV), "{err}");
-    }
-
-    #[test]
-    fn the_downgrade_is_explicit_and_reported() {
-        let choice = choose(&IsolationType::MicroVM, NATIVE_ONLY, true).unwrap();
-        assert_eq!(choice.backend, Backend::Native { vm: false });
-        assert!(choice.downgraded);
-    }
-
-    #[test]
-    fn microvms_run_where_supported() {
-        let tsi = Capabilities {
-            tsi_vm: true,
-            ..NATIVE_ONLY
-        };
-        assert_eq!(
-            choose(&IsolationType::MicroVM, tsi, false).unwrap(),
-            Choice {
-                backend: Backend::Native { vm: true },
-                downgraded: false
-            }
-        );
-        let vsock = Capabilities {
-            vsock_vm: true,
-            ..NATIVE_ONLY
-        };
-        assert_eq!(
-            choose(&IsolationType::MicroVM, vsock, false)
-                .unwrap()
-                .backend,
-            Backend::VsockVm
-        );
-    }
-
-    #[test]
-    fn containers_prefer_docker_when_built_in() {
-        let docker = Capabilities {
-            docker: true,
-            ..NATIVE_ONLY
-        };
-        assert_eq!(
-            choose(&IsolationType::Container, docker, false)
-                .unwrap()
-                .backend,
-            Backend::Docker
-        );
-        assert_eq!(
-            choose(&IsolationType::Container, NATIVE_ONLY, false)
-                .unwrap()
-                .backend,
-            Backend::Native { vm: false }
-        );
-        assert!(choose(&IsolationType::Container, Capabilities::default(), false).is_err());
-        assert!(choose(&IsolationType::Wasm, docker, true).is_err());
-    }
-}
+mod tests;

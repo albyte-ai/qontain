@@ -2,6 +2,10 @@
 
 use serde::Serialize;
 
+/// Published ports are TCP.
+const TCP: &str = "tcp";
+
+/// An agent as `qontain ps` lists it.
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentInstance {
     pub id: String,
@@ -12,6 +16,7 @@ pub struct AgentInstance {
     pub started_at: String,
 }
 
+/// A port published on the host and the agent port it reaches.
 #[derive(Debug, Clone, Serialize)]
 pub struct PortInfo {
     pub host_port: u16,
@@ -24,11 +29,12 @@ impl PortInfo {
         Self {
             host_port,
             container_port,
-            protocol: "tcp".to_string(),
+            protocol: TCP.to_string(),
         }
     }
 }
 
+/// An agent as `qontain inspect` shows it.
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentInspectInfo {
     pub id: String,

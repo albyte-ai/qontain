@@ -26,15 +26,6 @@ pub mod testing;
 pub mod types;
 
 pub use container::ContainerRuntime;
-
-/// Refuse a spec this host cannot start before anything is started for it
-/// (broker, state, output). A no-op under the mock runtime.
-pub fn preflight(spec: &crate::spec::agent::AgentSpec) -> anyhow::Result<()> {
-    if crate::mode::mock_runtime() {
-        return Ok(());
-    }
-    backend::preflight(spec)
-}
 pub use paths::RuntimePaths;
 pub use types::{AgentInspectInfo, AgentInstance, PortInfo};
 
@@ -43,11 +34,25 @@ use crate::state::AgentState;
 use anyhow::Result;
 use async_trait::async_trait;
 
+/// Refuse a spec this host cannot start before anything is started for it
+/// (broker, state, output). A no-op under the mock runtime.
+pub fn preflight(spec: &AgentSpec) -> Result<()> {
+    if crate::mode::mock_runtime() {
+        return Ok(());
+    }
+    backend::preflight(spec)
+}
+
+/// How one agent is started, besides its spec.
 #[derive(Debug, Clone)]
 pub struct StartConfig {
+    /// The agent's name, unique among live agents.
     pub name: String,
+    /// `host:container` port mappings to publish.
     pub ports: Vec<String>,
+    /// `KEY=VALUE` variables from the invocation (`run -e`, compose `env:`).
     pub env: Vec<String>,
+    /// The docker network an unbrokered docker agent joins.
     pub network: Option<String>,
     /// The run's egress broker. When set, the agent's traffic is routed
     /// through it and standard LLM SDK base-URL variables point at it.
@@ -77,12 +82,18 @@ impl std::fmt::Debug for BrokerHandle {
     }
 }
 
+/// Starts, watches and stops agents.
 #[async_trait]
 pub trait Runtime: Send + Sync {
+    /// Start an agent; returns its id.
     async fn start_agent(&self, spec: &AgentSpec, config: &StartConfig) -> Result<String>;
+    /// Stop an agent: SIGTERM, then after `timeout` seconds SIGKILL; at
+    /// once with `force`.
     async fn stop_agent(&self, id_or_name: &str, force: bool, timeout: u64) -> Result<()>;
+    /// Running agents, and with `include_stopped` the exited ones on record.
     async fn list_agents(&self, include_stopped: bool) -> Result<Vec<AgentInstance>>;
     async fn inspect(&self, id_or_name: &str) -> Result<AgentInspectInfo>;
+    /// Follow the agent until it exits or SIGINT/SIGTERM arrives.
     async fn attach(&self, container_id: &str) -> Result<()>;
 
     /// The agent's state record, which carries its sandbox address for
@@ -120,6 +131,7 @@ pub trait Runtime: Send + Sync {
 pub trait AgentControl: Send + Sync {
     async fn is_running(&self, id: &str) -> Result<bool>;
     async fn pause(&self, id: &str) -> Result<()>;
+    /// Stop at once, without a grace period.
     async fn stop(&self, id: &str) -> Result<()>;
 }
 
@@ -174,3 +186,6 @@ impl Drop for AbortOnDrop {
         self.0.abort();
     }
 }
+
+#[cfg(test)]
+mod tests;

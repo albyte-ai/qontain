@@ -1,3 +1,6 @@
+//! Booting an agent's microVM: the launch config qontain hands its VMM
+//! process, and that process's side (`qontain __krun-exec`).
+
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -5,6 +8,17 @@ use std::path::PathBuf;
 /// Hidden CLI argument that turns the qontain binary into the per-agent VMM.
 pub const EXEC_SUBCOMMAND: &str = "__krun-exec";
 const LAUNCH_ENV: &str = "QONTAIN_KRUN_LAUNCH";
+/// `0` runs macOS VMMs without a sandbox profile.
+const MACOS_SANDBOX_ENV: &str = "QONTAIN_MACOS_SANDBOX";
+/// `vsock` runs Linux microVMs vsock-only, as on macOS.
+const NETWORK_ENV: &str = "QONTAIN_MICROVM_NETWORK";
+/// The guest helper binary to install, instead of the one beside qontain.
+const GUEST_ENV: &str = "QONTAIN_GUEST";
+const GUEST_BINARY: &str = "qontain-guest";
+#[cfg(target_os = "linux")]
+const KVM_DEVICE: &str = "/dev/kvm";
+/// A process ended by signal `n` exits with this plus `n`, as in a shell.
+const SIGNALLED_EXIT_BASE: i32 = 128;
 
 pub use super::backend::vsock_plan::{
     BROKER_GUEST_URL, BROKER_VSOCK_PORT, GUEST_HELPER_PATH, PUBLISH_VSOCK_BASE, attribution_addr,
@@ -40,7 +54,7 @@ pub struct VmLaunch {
 
 /// Whether to confine macOS VMMs: yes unless `QONTAIN_MACOS_SANDBOX=0`.
 pub fn sandbox_requested() -> bool {
-    cfg!(target_os = "macos") && sandbox_setting(std::env::var("QONTAIN_MACOS_SANDBOX").ok())
+    cfg!(target_os = "macos") && sandbox_setting(std::env::var(MACOS_SANDBOX_ENV).ok())
 }
 
 fn sandbox_setting(value: Option<String>) -> bool {
@@ -79,11 +93,15 @@ fn apply_sandbox(writable: &[String]) -> Result<()> {
     }
     let profile = std::ffi::CString::new(sandbox_profile(writable))?;
     let mut error: *mut std::ffi::c_char = std::ptr::null_mut();
+    // SAFETY: `profile` is NUL-terminated and outlives the call; `error` is
+    // a valid place for the error string pointer.
     let ret = unsafe { sandbox_init(profile.as_ptr(), 0, &mut error) };
     if ret != 0 {
         let message = if error.is_null() {
             "unknown error".to_string()
         } else {
+            // SAFETY: on failure sandbox_init sets `error` to a
+            // NUL-terminated string it allocated.
             unsafe { std::ffi::CStr::from_ptr(error) }
                 .to_string_lossy()
                 .into_owned()
@@ -105,7 +123,7 @@ pub fn microvm_supported() -> bool {
     std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open("/dev/kvm")
+        .open(KVM_DEVICE)
         .is_ok()
 }
 
@@ -118,21 +136,20 @@ pub fn microvm_supported() -> bool {
 /// macOS has no namespace sandbox, so its VMs are vsock-only. Linux uses
 /// vsock-only VMs when asked to, which is how the macOS path is tested.
 pub fn uses_vsock_network() -> bool {
-    cfg!(target_os = "macos")
-        || std::env::var("QONTAIN_MICROVM_NETWORK").is_ok_and(|v| v == "vsock")
+    cfg!(target_os = "macos") || std::env::var(NETWORK_ENV).is_ok_and(|v| v == "vsock")
 }
 
 /// The `qontain-guest` binary for this host's architecture: QONTAIN_GUEST,
 /// else next to the qontain binary.
 pub fn guest_helper() -> Result<PathBuf> {
-    if let Ok(path) = std::env::var("QONTAIN_GUEST") {
+    if let Ok(path) = std::env::var(GUEST_ENV) {
         return Ok(PathBuf::from(path));
     }
     let exe = std::env::current_exe().context("cannot locate the qontain binary")?;
-    let helper = exe.with_file_name("qontain-guest");
+    let helper = exe.with_file_name(GUEST_BINARY);
     anyhow::ensure!(
         helper.exists(),
-        "qontain-guest not found next to {} (set QONTAIN_GUEST)",
+        "{GUEST_BINARY} not found next to {} (set {GUEST_ENV})",
         exe.display()
     );
     Ok(helper)
@@ -262,11 +279,14 @@ extern "C" fn on_stop_signal(signal: nix::libc::c_int) {
         let fd = SHUTDOWN_FD.load(std::sync::atomic::Ordering::Relaxed);
         if fd >= 0 {
             let one: u64 = 1;
-            unsafe { nix::libc::write(fd, (&one as *const u64).cast(), 8) };
+            // SAFETY: write is async-signal-safe; the buffer is `one`, which
+            // outlives the call, and its size is passed.
+            unsafe { nix::libc::write(fd, (&one as *const u64).cast(), size_of::<u64>()) };
             return;
         }
     }
-    unsafe { nix::libc::_exit(128 + signal) }
+    // SAFETY: _exit is async-signal-safe and ends the process at once.
+    unsafe { nix::libc::_exit(SIGNALLED_EXIT_BASE + signal) }
 }
 
 /// The VMM may be PID 1 of a PID namespace, which ignores signals it has no
@@ -278,6 +298,8 @@ fn install_stop_handlers(_vm: &qontain_krun::MicroVM) {
     }
     use nix::sys::signal::{SigHandler, Signal, signal};
     for sig in [Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP] {
+        // SAFETY: the handler only calls async-signal-safe functions
+        // (write, _exit) and reads an atomic.
         unsafe {
             let _ = signal(sig, SigHandler::Handler(on_stop_signal));
         }
@@ -285,28 +307,4 @@ fn install_stop_handlers(_vm: &qontain_krun::MicroVM) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_macos_vmm_sandbox_is_on_unless_set_to_0() {
-        assert!(sandbox_setting(None));
-        assert!(sandbox_setting(Some("1".into())));
-        assert!(sandbox_setting(Some(String::new())));
-        assert!(!sandbox_setting(Some("0".into())));
-    }
-
-    #[test]
-    fn the_sandbox_profile_confines_writes_and_networking() {
-        let profile = sandbox_profile(&["/tmp/root fs".into(), "/Users/a/\"q\"".into()]);
-        assert!(profile.starts_with("(version 1)\n(allow default)\n"));
-        assert!(profile.contains("(deny network-outbound (remote ip))"));
-        assert!(profile.contains("(deny process-exec)"));
-        assert!(profile.contains("(deny file-write*)"));
-        assert!(profile.contains("(subpath \"/tmp/root fs\")"));
-        assert!(
-            profile.contains(r#"(subpath "/Users/a/\"q\"")"#),
-            "{profile}"
-        );
-    }
-}
+mod tests;

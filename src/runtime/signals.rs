@@ -8,12 +8,15 @@
 use anyhow::Result;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
+/// Handlers for SIGINT and SIGTERM, installed while this lives.
 pub struct StopSignals {
     interrupt: Signal,
     terminate: Signal,
 }
 
 impl StopSignals {
+    /// Install both handlers; from then on neither signal kills the
+    /// process.
     pub fn register() -> Result<Self> {
         Ok(Self {
             interrupt: signal(SignalKind::interrupt())?,
@@ -29,3 +32,6 @@ impl StopSignals {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -31,6 +31,11 @@ const VIEW: vsock_plan::VmmView = vsock_plan::VmmView::Minimal;
 #[cfg(not(krun_sandbox))]
 const VIEW: vsock_plan::VmmView = vsock_plan::VmmView::Host;
 
+/// The guest helper runs as any user in the guest.
+const GUEST_HELPER_MODE: u32 = 0o755;
+/// The agent's sockets directory is private to its owner.
+const SOCKETS_DIR_MODE: u32 = 0o700;
+
 pub(crate) async fn start(
     spec: &AgentSpec,
     config: &StartConfig,
@@ -124,7 +129,10 @@ pub(crate) async fn start(
         vcpus: vcpus.min(u32::from(u8::MAX)) as u8,
         memory_mb,
         root_path: plan.root.clone(),
-        workdir: spec.workdir.clone().unwrap_or_else(|| "/".to_string()),
+        workdir: spec
+            .workdir
+            .clone()
+            .unwrap_or_else(|| super::DEFAULT_WORKDIR.to_string()),
         exec_path: microvm::GUEST_HELPER_PATH.to_string(),
         args: plan.helper_args.clone(),
         env,
@@ -181,7 +189,7 @@ pub(crate) async fn start(
     state.id = pid.to_string();
     state.pid = pid;
     state.pid_start_time = crate::runtime::process::ProcessIdentity::capture(pid).start_time;
-    state.isolation = "microvm".to_string();
+    state.isolation = super::RECORDED_MICROVM.to_string();
     state.container_ip = Some(attribution.ip().to_string());
     tracing::info!(agent = %config.name, pid, "Agent started in a vsock-only microVM");
     Ok((state, sandbox))
@@ -220,11 +228,9 @@ impl Vmm<'_> {
             entrypoint: String::new(),
             args: vec![],
             env: vec![],
-            workdir: "/".to_string(),
-            memory_bytes: (u64::from(self.memory_mb) + u64::from(super::VMM_MEMORY_OVERHEAD_MB))
-                * 1024
-                * 1024,
-            cpu_millicores: self.vcpus.saturating_mul(1000),
+            workdir: super::DEFAULT_WORKDIR.to_string(),
+            memory_bytes: super::sandbox_memory_bytes(self.memory_mb, true),
+            cpu_millicores: self.vcpus.saturating_mul(super::MILLICORES_PER_CPU),
             pids_max: VMM_PIDS_MAX,
             ports: vec![],
             volumes: vec![],
@@ -302,7 +308,7 @@ fn prepare_guest_root(root: &Path, mount_points: &[String]) -> Result<()> {
         .write_file_beneath(
             microvm::GUEST_HELPER_PATH,
             &mut std::fs::File::open(microvm::guest_helper()?)?,
-            0o755,
+            GUEST_HELPER_MODE,
         )
         .with_context(|| format!("cannot install the guest helper in {}", root.display()))?;
     for point in mount_points {
@@ -335,7 +341,7 @@ impl SocketDir {
                 .with_context(|| format!("cannot remove stale {}", path.display()))?;
         }
         std::fs::DirBuilder::new()
-            .mode(0o700)
+            .mode(SOCKETS_DIR_MODE)
             .create(path)
             .with_context(|| format!("cannot create {}", path.display()))?;
         Ok(Self(path.to_path_buf()))
@@ -354,21 +360,4 @@ impl Drop for SocketDir {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_sockets_dir_starts_empty_and_private_and_goes_with_the_agent() {
-        use std::os::unix::fs::PermissionsExt;
-        let run = tempfile::tempdir().unwrap();
-        let path = vsock_plan::sockets_dir(run.path());
-        std::fs::create_dir(&path).unwrap();
-        std::fs::write(path.join("port-1.sock"), "stale").unwrap();
-        let dir = SocketDir::create(&path).unwrap();
-        assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o700);
-        drop(dir);
-        assert!(!path.exists());
-    }
-}
+mod tests;

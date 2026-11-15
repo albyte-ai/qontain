@@ -1,7 +1,7 @@
 //! Deciding when an agent is ready to serve the agents that depend on it.
 
 use crate::spec::compose::AgentService;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -9,6 +9,9 @@ use std::time::Duration;
 /// when it declares no explicit healthcheck.
 pub const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_PORT_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Agents publish their ports here, so it is where readiness is checked.
+const PUBLISHED_HOST: &str = "127.0.0.1";
 
 /// Wait until a TCP port accepts connections, polling every `interval`,
 /// or time out.
@@ -26,58 +29,44 @@ pub async fn wait_for_port(
         }
         if tokio::time::Instant::now() + interval > deadline {
             anyhow::bail!(
-                "Readiness check timed out after {:?} waiting for {host}:{port} to accept \
-                 connections",
-                timeout
+                "Readiness check timed out after {timeout:?} waiting for {host}:{port} to accept \
+                 connections"
             );
         }
         tokio::time::sleep(interval).await;
     }
 }
 
-/// Poll `endpoint` every `interval_secs` until it answers 2xx, giving up
-/// after `start_period_secs`. Each request may take `request_timeout_secs`
-/// (the healthcheck's `timeout_secs`).
+/// Poll `endpoint` every `interval` until it answers 2xx, giving up after
+/// `start_period`. Each request may take `request_timeout`.
 pub async fn wait_for_healthy(
     endpoint: &str,
-    start_period_secs: u64,
-    interval_secs: u64,
-    request_timeout_secs: u64,
+    start_period: Duration,
+    interval: Duration,
+    request_timeout: Duration,
 ) -> Result<()> {
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(request_timeout_secs))
+        .timeout(request_timeout)
         .build()
-        .map_err(|e| anyhow::anyhow!("Failed to create HTTP client: {}", e))?;
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(start_period_secs);
-
+        .context("cannot build the health check client")?;
+    let deadline = tokio::time::Instant::now() + start_period;
     loop {
         if tokio::time::Instant::now() > deadline {
-            anyhow::bail!(
-                "Health check timed out after {}s waiting for {}",
-                start_period_secs,
-                endpoint
-            );
+            anyhow::bail!("Health check timed out after {start_period:?} waiting for {endpoint}");
         }
-
         match client.get(endpoint).send().await {
             Ok(resp) if resp.status().is_success() => {
                 tracing::info!(endpoint, "Health check passed");
                 return Ok(());
             }
             Ok(resp) => {
-                tracing::debug!(
-                    endpoint,
-                    status = %resp.status(),
-                    "Health check returned non-success, retrying"
-                );
+                tracing::debug!(endpoint, status = %resp.status(), "Health check failed; retrying");
             }
-            Err(_) => {
-                tracing::debug!(endpoint, "Health check connection failed, retrying");
+            Err(e) => {
+                tracing::debug!(endpoint, error = %e, "Health check got no answer; retrying");
             }
         }
-
-        tokio::time::sleep(Duration::from_secs(interval_secs)).await;
+        tokio::time::sleep(interval).await;
     }
 }
 
@@ -95,26 +84,28 @@ pub async fn wait_ready(
     if let Some(hc) = &service.healthcheck {
         println!("  Waiting for {name} to become healthy ...");
         let endpoint = health_url(&hc.endpoint, first_host_port(service)?)?;
-        wait_for_healthy(
+        return wait_for_healthy(
             &endpoint,
-            hc.start_period_secs,
-            hc.interval_secs,
-            hc.timeout_secs,
+            Duration::from_secs(hc.start_period_secs),
+            Duration::from_secs(hc.interval_secs),
+            Duration::from_secs(hc.timeout_secs),
         )
-        .await?;
-    } else if depended_upon.contains(name)
-        && let Some(port) = first_host_port(service)?
-    {
-        println!("  Waiting for {name} to accept connections on :{port} ...");
-        wait_for_port(
-            "127.0.0.1",
-            port,
-            DEFAULT_READY_TIMEOUT,
-            DEFAULT_PORT_POLL_INTERVAL,
-        )
-        .await?;
+        .await;
     }
-    Ok(())
+    if !depended_upon.contains(name) {
+        return Ok(());
+    }
+    let Some(port) = first_host_port(service)? else {
+        return Ok(());
+    };
+    println!("  Waiting for {name} to accept connections on :{port} ...");
+    wait_for_port(
+        PUBLISHED_HOST,
+        port,
+        DEFAULT_READY_TIMEOUT,
+        DEFAULT_PORT_POLL_INTERVAL,
+    )
+    .await
 }
 
 /// First declared host port of a service, if any.
@@ -133,10 +124,8 @@ pub fn health_url(endpoint: &str, host_port: Option<u16>) -> Result<String> {
     if !endpoint.starts_with('/') {
         return Ok(endpoint.to_string());
     }
-    let port = host_port.ok_or_else(|| {
-        anyhow::anyhow!(
-            "healthcheck endpoint {endpoint} is a path, but the agent publishes no port"
-        )
+    let port = host_port.with_context(|| {
+        format!("healthcheck endpoint {endpoint} is a path, but the agent publishes no port")
     })?;
-    Ok(format!("http://127.0.0.1:{port}{endpoint}"))
+    Ok(format!("http://{PUBLISHED_HOST}:{port}{endpoint}"))
 }

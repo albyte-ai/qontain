@@ -2,9 +2,8 @@
 //! per sandbox that records its exit status the moment it exits.
 //!
 //! Without the reaper an exited agent stays a zombie until someone polls
-//! it, and a zombie still answers `kill(pid, 0)`: supervise never noticed
-//! that every agent had exited, ps showed it running, and stop waited the
-//! full grace period on it.
+//! it, and a zombie still answers `kill(pid, 0)`: supervise and `ps` would
+//! take it for running, and stop would wait the full grace period on it.
 
 #![cfg_attr(not(any(native_sandbox, krun_any)), allow(dead_code))]
 
@@ -12,6 +11,17 @@ use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::watch;
+
+/// The exit status of a process killed by signal `n` is this plus `n`, as
+/// in a shell.
+#[cfg(any(krun_macos, test))]
+const SIGNALLED_EXIT_BASE: i32 = 128;
+/// The status recorded for an agent whose real status is not known: its
+/// sandbox was released, or it exited without a code or signal.
+const UNKNOWN_EXIT: i32 = -1;
+/// `poll` timeout: none.
+#[cfg(target_os = "linux")]
+const POLL_FOREVER: i32 = -1;
 
 /// The process that is the agent, which this process forked and must reap.
 pub(crate) trait SandboxProcess: Send {
@@ -65,8 +75,8 @@ impl SandboxProcess for ChildProcess {
         use std::os::unix::process::ExitStatusExt;
         let code = status
             .code()
-            .or_else(|| status.signal().map(|s| 128 + s))
-            .unwrap_or(-1);
+            .or_else(|| status.signal().map(|s| SIGNALLED_EXIT_BASE + s))
+            .unwrap_or(UNKNOWN_EXIT);
         self.status = Some(code);
         Ok(Some(code))
     }
@@ -124,7 +134,7 @@ impl Entry {
         let mut sandbox = self.sandbox.lock().unwrap_or_else(|e| e.into_inner());
         let code = match sandbox.as_mut() {
             Some(s) => s.process.try_wait().ok().flatten(),
-            None => Some(-1),
+            None => Some(UNKNOWN_EXIT),
         };
         drop(sandbox);
         if let Some(code) = code {
@@ -173,7 +183,7 @@ impl Entry {
             .take();
         self.exit.send_if_modified(|exit| {
             let unset = exit.is_none();
-            exit.get_or_insert(-1);
+            exit.get_or_insert(UNKNOWN_EXIT);
             unset
         });
         sandbox
@@ -301,7 +311,10 @@ impl ExitWatcher {
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::FromRawFd;
+            // SAFETY: pidfd_open takes a pid and flags and returns a new fd
+            // or -1; it touches no memory of ours.
             let fd = unsafe { nix::libc::syscall(nix::libc::SYS_pidfd_open, pid, 0) };
+            // SAFETY: a non-negative return is a fresh fd nothing else owns.
             let pidfd = (fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) });
             Self { pid, pidfd }
         }
@@ -311,132 +324,52 @@ impl ExitWatcher {
 
     fn wait(self) {
         #[cfg(target_os = "linux")]
-        if let Some(fd) = &self.pidfd {
-            use std::os::fd::AsRawFd;
-            let mut poll = nix::libc::pollfd {
-                fd: fd.as_raw_fd(),
-                events: nix::libc::POLLIN,
-                revents: 0,
-            };
-            loop {
-                let ret = unsafe { nix::libc::poll(&mut poll, 1, -1) };
-                if ret >= 0 || nix::errno::Errno::last() != nix::errno::Errno::EINTR {
-                    return;
-                }
-            }
+        if let Some(pidfd) = &self.pidfd {
+            return wait_readable(pidfd);
         }
-        use nix::libc;
-        loop {
-            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            let ret = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    self.pid as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOWAIT,
-                )
-            };
-            if ret == 0 || nix::errno::Errno::last() != nix::errno::Errno::EINTR {
-                return;
-            }
+        wait_exited(self.pid);
+    }
+}
+
+/// Block until the pidfd is readable, which is when its process exits.
+#[cfg(target_os = "linux")]
+fn wait_readable(pidfd: &std::os::fd::OwnedFd) {
+    use std::os::fd::AsRawFd;
+    let mut poll = nix::libc::pollfd {
+        fd: pidfd.as_raw_fd(),
+        events: nix::libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: `poll` is one valid pollfd that outlives the call, whose
+        // fd stays open while `pidfd` is borrowed.
+        let ret = unsafe { nix::libc::poll(&mut poll, 1, POLL_FOREVER) };
+        if ret >= 0 || nix::errno::Errno::last() != nix::errno::Errno::EINTR {
+            return;
+        }
+    }
+}
+
+/// Block until our child `pid` exits, leaving it unreaped.
+fn wait_exited(pid: u32) {
+    use nix::libc;
+    loop {
+        // SAFETY: siginfo_t is plain data, for which all zeroes is valid.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a valid siginfo_t that outlives the call.
+        let ret = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if ret == 0 || nix::errno::Errno::last() != nix::errno::Errno::EINTR {
+            return;
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
-
-    fn sleeper(secs: &str) -> ChildProcess {
-        ChildProcess::new(
-            std::process::Command::new("sleep")
-                .arg(secs)
-                .spawn()
-                .unwrap(),
-        )
-    }
-
-    #[tokio::test]
-    async fn the_reaper_records_the_real_exit_status() {
-        let registry = SandboxRegistry::default();
-        let child = ChildProcess::new(
-            std::process::Command::new("sh")
-                .args(["-c", "exit 7"])
-                .spawn()
-                .unwrap(),
-        );
-        let entry = registry.insert("id", "name", Sandbox::new(child));
-        assert_eq!(entry.wait_exit(Duration::from_secs(5)).await, Some(7));
-        // Asking again keeps the real status, not -1.
-        assert_eq!(entry.exit_status(), Some(7));
-    }
-
-    #[tokio::test]
-    async fn an_exited_agent_is_reaped_without_being_polled() {
-        let registry = SandboxRegistry::default();
-        let entry = registry.insert("id", "name", Sandbox::new(sleeper("30")));
-        let pid = entry.pid;
-        nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(pid as i32),
-            nix::sys::signal::Signal::SIGKILL,
-        )
-        .unwrap();
-        let mut rx = entry.exit.subscribe();
-        tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|e| e.is_some()))
-            .await
-            .expect("reaper never noticed the exit")
-            .unwrap();
-        assert_eq!(*rx.borrow(), Some(128 + 9));
-        #[cfg(target_os = "linux")]
-        assert!(
-            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
-            "left a zombie"
-        );
-    }
-
-    #[tokio::test]
-    async fn entries_are_found_and_taken_by_id_or_name() {
-        let registry = SandboxRegistry::default();
-        registry.insert("id-1", "worker", Sandbox::new(sleeper("30")));
-        assert_eq!(registry.get("worker").unwrap().id, "id-1");
-        let entry = registry.take("worker").unwrap();
-        assert!(registry.get("id-1").is_none());
-        assert!(entry.signal(nix::sys::signal::Signal::SIGKILL));
-        assert!(entry.wait_exit(Duration::from_secs(5)).await.is_some());
-        assert!(
-            !entry.signal(nix::sys::signal::Signal::SIGKILL),
-            "signalled an exited agent"
-        );
-        drop(entry.take_sandbox());
-    }
-
-    #[test]
-    fn resources_are_released_after_the_process() {
-        struct Marker(Arc<Mutex<Vec<&'static str>>>, &'static str);
-        impl Drop for Marker {
-            fn drop(&mut self) {
-                self.0.lock().unwrap().push(self.1);
-            }
-        }
-        struct Proc {
-            _marker: Marker,
-        }
-        impl SandboxProcess for Proc {
-            fn pid(&self) -> u32 {
-                0
-            }
-            fn try_wait(&mut self) -> Result<Option<i32>> {
-                Ok(Some(0))
-            }
-        }
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let mut sandbox = Sandbox::new(Proc {
-            _marker: Marker(log.clone(), "process"),
-        });
-        sandbox.hold(Marker(log.clone(), "ports"));
-        sandbox.hold(Marker(log.clone(), "rootfs"));
-        drop(sandbox);
-        assert_eq!(*log.lock().unwrap(), ["process", "ports", "rootfs"]);
-    }
-}
+mod tests;

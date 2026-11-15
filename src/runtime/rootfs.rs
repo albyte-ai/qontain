@@ -18,6 +18,26 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
+/// The agent's root, and the overlay's upper and work directories, in its
+/// run directory.
+const ROOTFS_DIR: &str = "rootfs";
+const UPPER_DIR: &str = "upper";
+const WORK_DIR: &str = "work";
+
+/// `cp` flags that copy an image whole: Linux reflinks where it can,
+/// macOS clones (APFS), elsewhere a plain recursive copy.
+#[cfg(target_os = "linux")]
+const COPY_FLAGS: &[&str] = &["-a", "--reflink=auto"];
+#[cfg(target_os = "macos")]
+const COPY_FLAGS: &[&str] = &["-c", "-R", "-p"];
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const COPY_FLAGS: &[&str] = &["-R", "-p"];
+
+#[cfg(target_os = "linux")]
+const MOUNTINFO: &str = "/proc/self/mountinfo";
+/// The mount point is field 5 of each mountinfo line.
+const MOUNTINFO_MOUNT_POINT: usize = 4;
+
 /// Where an agent's root lives inside its run directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RootLayout {
@@ -29,9 +49,9 @@ pub(crate) struct RootLayout {
 impl RootLayout {
     pub(crate) fn in_run_dir(run_dir: &Path) -> Self {
         Self {
-            rootfs: run_dir.join("rootfs"),
-            upper: run_dir.join("upper"),
-            work: run_dir.join("work"),
+            rootfs: run_dir.join(ROOTFS_DIR),
+            upper: run_dir.join(UPPER_DIR),
+            work: run_dir.join(WORK_DIR),
         }
     }
 }
@@ -86,32 +106,29 @@ impl Drop for AgentRoot {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn mount_or_copy(image: &Path, layout: &RootLayout) -> Result<RootKind> {
-    std::fs::create_dir_all(&layout.upper)?;
-    std::fs::create_dir_all(&layout.work)?;
-    match mount_overlay(image, layout) {
-        Ok(()) => return Ok(RootKind::Overlay),
-        Err(e) => {
-            tracing::info!(error = %e, "overlay unavailable; copying the image for the agent")
-        }
+    #[cfg(target_os = "linux")]
+    if overlay_mounted(image, layout)? {
+        return Ok(RootKind::Overlay);
     }
+    copy_tree(image, &layout.rootfs, COPY_FLAGS)?;
+    Ok(RootKind::Copy)
+}
+
+/// Mount the overlay if this process may; without privilege leave no
+/// upper or work directory behind.
+#[cfg(target_os = "linux")]
+fn overlay_mounted(image: &Path, layout: &RootLayout) -> Result<bool> {
+    for dir in [&layout.upper, &layout.work] {
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    }
+    let Err(e) = mount_overlay(image, layout) else {
+        return Ok(true);
+    };
+    tracing::info!(error = %e, "overlay unavailable; copying the image for the agent");
     let _ = std::fs::remove_dir(&layout.upper);
     let _ = std::fs::remove_dir(&layout.work);
-    copy_tree(image, &layout.rootfs, &["-a", "--reflink=auto"])?;
-    Ok(RootKind::Copy)
-}
-
-#[cfg(target_os = "macos")]
-fn mount_or_copy(image: &Path, layout: &RootLayout) -> Result<RootKind> {
-    copy_tree(image, &layout.rootfs, &["-c", "-R", "-p"])?;
-    Ok(RootKind::Copy)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn mount_or_copy(image: &Path, layout: &RootLayout) -> Result<RootKind> {
-    copy_tree(image, &layout.rootfs, &["-R", "-p"])?;
-    Ok(RootKind::Copy)
+    Ok(false)
 }
 
 #[cfg(target_os = "linux")]
@@ -134,6 +151,8 @@ fn mount_overlay(image: &Path, layout: &RootLayout) -> Result<()> {
     let source = CString::new("overlay")?;
     let target = CString::new(layout.rootfs.as_os_str().as_bytes())?;
     let options = CString::new(options)?;
+    // SAFETY: every pointer is a NUL-terminated string that outlives the
+    // call; mount copies what it needs.
     let ret = unsafe {
         nix::libc::mount(
             source.as_ptr(),
@@ -173,6 +192,8 @@ fn copy_tree(from: &Path, to: &Path, flags: &[&str]) -> Result<()> {
 pub(crate) fn unmount(path: &Path) {
     use std::os::unix::ffi::OsStrExt;
     if let Ok(target) = std::ffi::CString::new(path.as_os_str().as_bytes()) {
+        // SAFETY: `target` is NUL-terminated and outlives the call. Failure
+        // (nothing mounted) is fine: callers check what is still mounted.
         unsafe { nix::libc::umount2(target.as_ptr(), nix::libc::MNT_DETACH) };
     }
 }
@@ -180,10 +201,11 @@ pub(crate) fn unmount(path: &Path) {
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn unmount(_path: &Path) {}
 
-/// Whether anything is mounted at or below `path`.
+/// Whether anything is mounted at or below `path`; yes when that cannot be
+/// read, so nothing is deleted through a mount.
 #[cfg(target_os = "linux")]
 pub(crate) fn has_mounts_under(path: &Path) -> bool {
-    std::fs::read_to_string("/proc/self/mountinfo")
+    std::fs::read_to_string(MOUNTINFO)
         .map(|info| mounts_under(&info, path))
         .unwrap_or(true)
 }
@@ -197,10 +219,12 @@ pub(crate) fn has_mounts_under(_path: &Path) -> bool {
 fn mounts_under(mountinfo: &str, path: &Path) -> bool {
     mountinfo
         .lines()
-        .filter_map(|line| line.split(' ').nth(4))
+        .filter_map(|line| line.split(' ').nth(MOUNTINFO_MOUNT_POINT))
         .any(|mount_point| Path::new(&unescape_mountinfo(mount_point)).starts_with(path))
 }
 
+/// Undo the octal escapes the kernel writes for space, tab, newline and
+/// backslash in mountinfo paths.
 fn unescape_mountinfo(field: &str) -> String {
     field
         .replace("\\040", " ")
@@ -243,67 +267,4 @@ pub(crate) fn remove_run_dir(run_dir: &Path) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn image() -> tempfile::TempDir {
-        let image = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(image.path().join("etc")).unwrap();
-        std::fs::write(image.path().join("etc/os-release"), "ID=test\n").unwrap();
-        image
-    }
-
-    #[test]
-    fn the_agent_root_is_not_the_image_cache() {
-        let image = image();
-        let run = tempfile::tempdir().unwrap();
-        let root = AgentRoot::prepare(image.path(), &run.path().join("worker")).unwrap();
-        assert_ne!(root.path(), image.path());
-        assert!(root.path().starts_with(run.path()));
-        assert_eq!(
-            std::fs::read_to_string(root.path().join("etc/os-release")).unwrap(),
-            "ID=test\n"
-        );
-
-        // What the agent writes stays in its own root.
-        std::fs::write(root.path().join("etc/os-release"), "ID=evil\n").unwrap();
-        std::fs::write(root.path().join(".qontain-guest"), "helper").unwrap();
-        assert_eq!(
-            std::fs::read_to_string(image.path().join("etc/os-release")).unwrap(),
-            "ID=test\n"
-        );
-        assert!(!image.path().join(".qontain-guest").exists());
-
-        let path = root.path().to_path_buf();
-        drop(root);
-        assert!(!path.exists(), "agent root left behind");
-        assert!(image.path().join("etc/os-release").exists());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn without_privilege_the_image_is_copied() {
-        if nix::unistd::geteuid().is_root() {
-            return;
-        }
-        let image = image();
-        let run = tempfile::tempdir().unwrap();
-        let root = AgentRoot::prepare(image.path(), run.path()).unwrap();
-        assert_eq!(root.kind(), RootKind::Copy);
-    }
-
-    #[test]
-    fn a_run_dir_inside_the_cache_is_refused() {
-        let image = image();
-        assert!(AgentRoot::prepare(image.path(), &image.path().join("run/x")).is_err());
-    }
-
-    #[test]
-    fn mount_points_below_a_directory_are_found() {
-        let info = "36 35 98:0 / /home/u/.qontain/run/a/rootfs rw - overlay overlay rw\n\
-                    37 35 98:0 / /home/u/with\\040space rw - ext4 /dev/x rw\n";
-        assert!(mounts_under(info, Path::new("/home/u/.qontain/run/a")));
-        assert!(!mounts_under(info, Path::new("/home/u/.qontain/run/b")));
-        assert!(mounts_under(info, Path::new("/home/u/with space")));
-    }
-}
+mod tests;
