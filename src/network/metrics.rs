@@ -24,6 +24,7 @@ struct SurfaceCounters {
     upstream_errors: AtomicU64,
 }
 
+/// The broker's counters since it started.
 #[derive(Default)]
 pub struct BrokerMetrics {
     egress: SurfaceCounters,
@@ -49,6 +50,7 @@ fn saturating_add(counter: &AtomicU64, n: u64) {
 }
 
 impl BrokerMetrics {
+    /// Every counter at zero.
     pub fn new() -> Self {
         Self::default()
     }
@@ -83,6 +85,7 @@ impl BrokerMetrics {
         saturating_add(&self.tunnel_bytes, up.saturating_add(down));
     }
 
+    /// A billable response whose usage could not be read.
     pub fn metering_failed(&self) {
         saturating_add(&self.metering_failures, 1);
     }
@@ -104,18 +107,27 @@ impl BrokerMetrics {
             let _ = writeln!(out, "# TYPE {name} counter");
             let _ = writeln!(out, "{name} {val}");
         };
-        for (prefix, what, s) in [
-            ("egress", "Egress requests", &self.egress),
-            ("channel", "Channel messages", &self.channel),
-            ("tool", "Tool calls", &self.tool),
-            ("tunnel", "CONNECT tunnels", &self.tunnel),
+        for (admitted, prefix, what, s) in [
+            (
+                "qontain_egress_requests_total",
+                "egress",
+                "Egress requests",
+                &self.egress,
+            ),
+            (
+                "qontain_channel_messages_total",
+                "channel",
+                "Channel messages",
+                &self.channel,
+            ),
+            ("qontain_tool_calls_total", "tool", "Tool calls", &self.tool),
+            (
+                "qontain_tunnels_total",
+                "tunnel",
+                "CONNECT tunnels",
+                &self.tunnel,
+            ),
         ] {
-            let admitted = match prefix {
-                "egress" => "qontain_egress_requests_total",
-                "channel" => "qontain_channel_messages_total",
-                "tunnel" => "qontain_tunnels_total",
-                _ => "qontain_tool_calls_total",
-            };
             counter(
                 admitted,
                 &format!("{what} admitted and sent on."),
@@ -162,52 +174,4 @@ impl BrokerMetrics {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn render_is_valid_prometheus_text() {
-        let m = BrokerMetrics::new();
-        m.admitted(Surface::Egress);
-        m.admitted(Surface::Egress);
-        m.denied(Surface::Egress);
-        m.admitted(Surface::Tool);
-        m.denied(Surface::Channel);
-        m.upstream_error(Surface::Tool);
-        m.metering_failed();
-        m.add_usage(600, 400, 0.0105);
-        m.admitted(Surface::Tunnel);
-        m.tunnel_bytes(10, 32);
-
-        let text = m.render_prometheus();
-        for line in [
-            "# TYPE qontain_egress_requests_total counter",
-            "qontain_egress_requests_total 2",
-            "qontain_egress_denied_total 1",
-            "qontain_tool_calls_total 1",
-            "qontain_channel_denied_total 1",
-            "qontain_tool_upstream_errors_total 1",
-            "qontain_metering_failures_total 1",
-            "qontain_prompt_tokens_total 600",
-            "qontain_completion_tokens_total 400",
-            "qontain_cost_usd_total 0.010500",
-            "qontain_tunnels_total 1",
-            "qontain_tunnel_bytes_total 42",
-        ] {
-            assert!(
-                text.lines().any(|l| l == line),
-                "missing {line:?} in {text}"
-            );
-        }
-    }
-
-    #[test]
-    fn counters_saturate_instead_of_wrapping() {
-        let m = BrokerMetrics::new();
-        m.add_usage(u64::MAX, u64::MAX, f64::INFINITY);
-        m.add_usage(10, 10, 1.0);
-        let text = m.render_prometheus();
-        assert!(text.contains(&format!("qontain_prompt_tokens_total {}", u64::MAX)));
-        assert!(text.contains(&format!("qontain_completion_tokens_total {}", u64::MAX)));
-    }
-}
+mod tests;

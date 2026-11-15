@@ -1,7 +1,6 @@
-//! The egress broker: the semantic gateway every agent's outbound LLM/API
-//! call, tool call and agent-to-agent message goes through, which is what
-//! makes attribution, allowlisting, token metering and budget admission
-//! possible at all.
+//! The egress broker: every outbound LLM or API call, tool call and
+//! agent-to-agent message of an agent goes through it, and it attributes,
+//! allowlists, admits, meters and records each one.
 //!
 //! Agents address it as `http://<broker>/egress/{host}/{path...}`; the broker
 //! forwards to `https://{host}/{path...}` and relays the response. LLM SDKs
@@ -21,8 +20,6 @@ mod headers;
 mod host;
 mod inflight;
 mod meter_tap;
-#[cfg(test)]
-mod property_tests;
 mod proxy;
 mod rate;
 mod replay;
@@ -111,6 +108,31 @@ pub fn connect_allowed(policy: &AgentPolicy, host: &str, port: u16) -> bool {
 /// names cannot contain `<`, so it never names a real agent.
 pub const UNKNOWN_AGENT: &str = "<unknown>";
 
+/// The scheme real brokers send upstream with.
+const TLS_SCHEME: &str = "https";
+/// Plain HTTP: what test brokers send upstream with, what wire deliveries
+/// use, and the only scheme the proxy forwards as requests.
+const PLAIN_SCHEME: &str = "http";
+
+/// The variable that sets the body ceiling, in bytes.
+const MAX_BODY_ENV: &str = "QONTAIN_MAX_REQUEST_BYTES";
+/// The variable that, set to [`ENABLED`], makes the recorder required.
+const RECORDER_REQUIRED_ENV: &str = "QONTAIN_RECORDER_REQUIRED";
+const ENABLED: &str = "1";
+/// What stands in for a secret in debug output and recorded bodies.
+const REDACTED: &str = "<redacted>";
+
+/// The `error.type` of every refusal the broker answers with.
+const DENIAL_TYPE: &str = "qontain_egress_denied";
+
+const UPSTREAM_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long an upstream may go without sending anything; a model can think
+/// for minutes before its first byte.
+const UPSTREAM_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+/// The pause after a failed accept on a Unix socket (out of descriptors,
+/// say) before trying again.
+const ACCEPT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Bodies archived per egress event in the flight recorder. Larger responses
 /// are still relayed whole, but are recorded truncated and cannot be
 /// replayed.
@@ -120,7 +142,8 @@ const MAX_RECORDED_BODY: usize = 256 * 1024;
 /// the broker has to buffer.
 const DEFAULT_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
-/// The body ceiling configured by `QONTAIN_MAX_REQUEST_BYTES`.
+/// The body ceiling configured by `QONTAIN_MAX_REQUEST_BYTES`: a positive
+/// number of bytes, else the default.
 pub fn max_body_bytes_from(value: Option<&str>) -> usize {
     value
         .and_then(|v| v.trim().parse().ok())
@@ -174,8 +197,8 @@ fn upstream_client(
     let builder = |native: bool| {
         let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .read_timeout(std::time::Duration::from_secs(300))
+            .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
+            .read_timeout(UPSTREAM_READ_TIMEOUT)
             .tls_built_in_native_certs(native);
         for (host, addr) in resolve {
             builder = builder.resolve(host, *addr);
@@ -193,7 +216,7 @@ fn upstream_client(
         tracing::warn!(error = %e, "Cannot use the system's root certificates; using the bundled ones");
         builder(false)
             .build()
-            .expect("reqwest client with static configuration")
+            .expect("a client that skips the system roots has only infallible settings")
     })
 }
 
@@ -276,15 +299,16 @@ pub struct EgressBroker {
 }
 
 impl EgressBroker {
+    /// A broker that charges `usage` and sends upstream over TLS.
     pub fn new(usage: UsageStore) -> Self {
-        Self::with_scheme(usage, "https")
+        Self::with_scheme(usage, TLS_SCHEME)
     }
 
     /// For tests only: forwards upstream over plain HTTP so a test can stand
     /// in a local upstream. Never use this outside tests; real brokers always
     /// use TLS.
     pub fn new_insecure_for_tests(usage: UsageStore) -> Self {
-        Self::with_scheme(usage, "http")
+        Self::with_scheme(usage, PLAIN_SCHEME)
     }
 
     fn with_scheme(usage: UsageStore, upstream_scheme: &'static str) -> Self {
@@ -296,7 +320,7 @@ impl EgressBroker {
             destination::Destinations::default()
         }));
         // Test brokers reach loopback upstreams by design.
-        let guard = (upstream_scheme == "https").then_some(&destinations);
+        let guard = (upstream_scheme == TLS_SCHEME).then_some(&destinations);
         Self {
             state: Arc::new(BrokerState {
                 attribution: attribution::Attribution::default(),
@@ -314,15 +338,12 @@ impl EgressBroker {
                 metrics_auth: false,
                 tripped: Arc::new(AtomicBool::new(false)),
                 tool_endpoints: HashMap::new(),
-                max_body_bytes: max_body_bytes_from(
-                    std::env::var("QONTAIN_MAX_REQUEST_BYTES").ok().as_deref(),
-                ),
+                max_body_bytes: max_body_bytes_from(std::env::var(MAX_BODY_ENV).ok().as_deref()),
                 in_flight: Arc::default(),
                 tunnels: Arc::default(),
                 tunnel_idle: proxy::DEFAULT_TUNNEL_IDLE,
                 tunnel_max: proxy::DEFAULT_TUNNEL_MAX,
-                recorder_required: std::env::var("QONTAIN_RECORDER_REQUIRED")
-                    .is_ok_and(|v| v == "1"),
+                recorder_required: std::env::var(RECORDER_REQUIRED_ENV).is_ok_and(|v| v == ENABLED),
                 rates: rate::RateLimits::default(),
                 prices: Arc::default(),
                 resolve_overrides: Vec::new(),
@@ -337,7 +358,7 @@ impl EgressBroker {
     pub fn with_test_resolution(mut self, host: &str, addr: SocketAddr) -> Self {
         let state = self.configure();
         assert_eq!(
-            state.upstream_scheme, "http",
+            state.upstream_scheme, PLAIN_SCHEME,
             "test resolution is only for insecure test brokers"
         );
         state.resolve_overrides.push((host.to_string(), addr));
@@ -442,6 +463,7 @@ impl EgressBroker {
         self
     }
 
+    /// The counters `/metrics` renders.
     pub fn metrics(&self) -> Arc<BrokerMetrics> {
         self.state.metrics.clone()
     }
@@ -488,6 +510,7 @@ impl EgressBroker {
         self.state.attribution.register(policy).await
     }
 
+    /// Stop attributing any address to `agent_name`.
     pub async fn unregister(&self, agent_name: &str) {
         self.state.attribution.unregister(agent_name).await;
     }
@@ -588,6 +611,7 @@ pub struct BoundUnixBroker {
 }
 
 impl BoundUnixBroker {
+    /// Serve until the listener fails.
     pub async fn serve(self) -> Result<()> {
         use axum::serve::ListenerExt;
         axum::serve(self.listener.tap_io(|_| {}), self.router).await?;
@@ -611,7 +635,7 @@ impl axum::serve::Listener for AttributedUnixListener {
                 Ok((stream, _)) => return (stream, self.addr),
                 Err(e) => {
                     tracing::warn!(error = %e, "unix socket accept failed");
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
                 }
             }
         }
@@ -630,6 +654,7 @@ pub struct BoundBroker {
 }
 
 impl BoundBroker {
+    /// Serve until the listener fails.
     pub async fn serve(self) -> Result<()> {
         use axum::serve::ListenerExt;
         // Without it, Nagle's algorithm and delayed ACKs add ~40 ms to every
@@ -653,7 +678,7 @@ fn next_req_id() -> String {
 fn deny(status: StatusCode, message: &str) -> Response<Body> {
     deny_body(
         status,
-        serde_json::json!({"error": {"type": "qontain_egress_denied", "message": message}}),
+        serde_json::json!({"error": {"type": DENIAL_TYPE, "message": message}}),
     )
 }
 
@@ -673,7 +698,7 @@ fn deny_with_detail(
     deny_body(
         status,
         serde_json::json!({
-            "error": {"type": "qontain_egress_denied", "message": message, "detail": detail}
+            "error": {"type": DENIAL_TYPE, "message": message, "detail": detail}
         }),
     )
 }
@@ -717,6 +742,17 @@ fn record_body(
             (body.len() > MAX_RECORDED_BODY).into(),
         );
     }
+}
+
+/// Lowercase hex of `bytes`.
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
 }
 
 /// Copy `extra`'s fields into `detail`.
@@ -796,108 +832,4 @@ fn relay(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn body_ceiling_comes_from_the_environment_value_or_the_default() {
-        assert_eq!(max_body_bytes_from(None), DEFAULT_MAX_BODY_BYTES);
-        assert_eq!(max_body_bytes_from(Some("1048576")), 1_048_576);
-        assert_eq!(max_body_bytes_from(Some("0")), DEFAULT_MAX_BODY_BYTES);
-        assert_eq!(max_body_bytes_from(Some("lots")), DEFAULT_MAX_BODY_BYTES);
-    }
-
-    #[tokio::test]
-    async fn denials_are_valid_json_whatever_the_message() {
-        let response = deny(StatusCode::FORBIDDEN, "quote \" and \\ backslash");
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(v["error"]["message"], "quote \" and \\ backslash");
-    }
-
-    fn fixture(name: &str) -> std::path::PathBuf {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/tls")
-            .join(name)
-    }
-
-    /// A TLS server for `localhost` with a certificate from the test CA,
-    /// answering one request per connection.
-    async fn tls_server() -> SocketAddr {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio_rustls::rustls::pki_types::pem::PemObject;
-        use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
-        let certs: Vec<CertificateDer> = CertificateDer::pem_file_iter(fixture("test-server.pem"))
-            .unwrap()
-            .collect::<std::result::Result<_, _>>()
-            .unwrap();
-        let key = PrivateKeyDer::from_pem_file(fixture("test-server.key")).unwrap();
-        let config = tokio_rustls::rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .unwrap();
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok((tcp, _)) = listener.accept().await {
-                let acceptor = acceptor.clone();
-                tokio::spawn(async move {
-                    let Ok(mut tls) = acceptor.accept(tcp).await else {
-                        return;
-                    };
-                    let mut buf = [0u8; 4096];
-                    let _ = tls.read(&mut buf).await;
-                    let _ = tls
-                        .write_all(
-                            b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
-                        )
-                        .await;
-                    let _ = tls.shutdown().await;
-                });
-            }
-        });
-        addr
-    }
-
-    #[tokio::test]
-    async fn an_extra_ca_bundle_is_trusted_upstream() {
-        let addr = tls_server().await;
-        let url = format!("https://localhost:{}/", addr.port());
-        let resolve = [("localhost".to_string(), addr)];
-
-        let without = upstream_client(&resolve, &[], None);
-        assert!(
-            without.get(&url).send().await.is_err(),
-            "the test CA is not a public or system root"
-        );
-        let roots = load_ca_bundle(&fixture("test-ca.pem")).unwrap();
-        assert_eq!(roots.len(), 1);
-        let with = upstream_client(&resolve, &roots, None);
-        let response = with.get(&url).send().await.unwrap();
-        assert_eq!(response.status(), 200);
-        assert_eq!(response.text().await.unwrap(), "ok");
-    }
-
-    #[test]
-    fn ca_bundles_must_hold_certificates() {
-        let dir = tempfile::tempdir().unwrap();
-        let empty = dir.path().join("empty.pem");
-        std::fs::write(&empty, "not a certificate\n").unwrap();
-        let err = load_ca_bundle(&empty).unwrap_err().to_string();
-        assert!(err.contains(EXTRA_CA_ENV), "{err}");
-        assert!(load_ca_bundle(&dir.path().join("missing.pem")).is_err());
-        let two = dir.path().join("two.pem");
-        let ca = std::fs::read_to_string(fixture("test-ca.pem")).unwrap();
-        std::fs::write(&two, format!("{ca}{ca}")).unwrap();
-        assert_eq!(load_ca_bundle(&two).unwrap().len(), 2);
-    }
-
-    #[test]
-    fn request_ids_are_unique() {
-        let ids: std::collections::HashSet<_> = (0..1000).map(|_| next_req_id()).collect();
-        assert_eq!(ids.len(), 1000);
-    }
-}
+mod tests;

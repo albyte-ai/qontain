@@ -1,6 +1,7 @@
 //! Budget admission for egress: estimate a request's footprint, reserve it
 //! against the agent's budget before sending, and apply `on_exceed`.
 
+use crate::network::provider::TOKENS_PER_PRICE_UNIT;
 use crate::network::provider::endpoints::Endpoint;
 use crate::network::provider::prices::{PriceSource, Prices};
 use crate::spec::{Budget, BudgetAction};
@@ -34,6 +35,7 @@ pub(super) struct Estimate {
 }
 
 impl Estimate {
+    /// Input and output tokens together.
     pub fn tokens(&self) -> u64 {
         self.input_tokens.saturating_add(self.output_tokens)
     }
@@ -82,7 +84,8 @@ pub(super) fn estimate(body: &[u8], endpoint: &Endpoint, prices: &Prices) -> Est
     Estimate {
         input_tokens,
         output_tokens,
-        cost: (input_tokens as f64 * in_price + output_tokens as f64 * out_price) / 1_000_000.0,
+        cost: (input_tokens as f64 * in_price + output_tokens as f64 * out_price)
+            / TOKENS_PER_PRICE_UNIT,
         generation: match endpoint {
             Endpoint::Metered { .. } => true,
             Endpoint::Safe { .. } => false,
@@ -93,6 +96,7 @@ pub(super) fn estimate(body: &[u8], endpoint: &Endpoint, prices: &Prices) -> Est
     }
 }
 
+/// What admission decided about one request.
 pub(super) enum Admission {
     /// Send the request; `reservation` is held until it is metered.
     Admitted {
@@ -151,69 +155,4 @@ pub(super) async fn admit(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn generic(body: &[u8]) -> Estimate {
-        estimate(body, &Endpoint::NotProvider, Prices::builtin())
-    }
-
-    #[test]
-    fn estimate_reads_the_output_limit_and_clamps_absurd_values() {
-        let e = generic(br#"{"model":"claude-haiku-4-5","max_tokens":100}"#);
-        assert_eq!(e.output_tokens, 100);
-        assert!(e.generation);
-        assert_eq!(e.model.as_deref(), Some("claude-haiku-4-5"));
-        let expected = (e.input_tokens as f64 * 1.0 + 100.0 * 5.0) / 1e6;
-        assert!((e.cost - expected).abs() < 1e-12);
-
-        let e = generic(br#"{"max_completion_tokens":7}"#);
-        assert_eq!(e.output_tokens, 7);
-        assert!(!e.generation);
-
-        let e = generic(format!(r#"{{"max_tokens":{}}}"#, u64::MAX).as_bytes());
-        assert_eq!(e.output_tokens, MAX_OUTPUT_ESTIMATE);
-        assert!(e.tokens() < u64::MAX);
-
-        assert_eq!(generic(b"not json").output_tokens, DEFAULT_MAX_OUTPUT);
-    }
-
-    #[test]
-    fn the_endpoint_decides_whether_a_request_is_billed() {
-        let gemini = Endpoint::Metered {
-            provider: "gemini",
-            model: Some("gemini-2.5-flash".into()),
-        };
-        let e = estimate(
-            br#"{"generationConfig":{"maxOutputTokens":50}}"#,
-            &gemini,
-            Prices::builtin(),
-        );
-        assert!(
-            e.generation,
-            "a metered endpoint is billed without a body model"
-        );
-        assert_eq!(e.output_tokens, 50);
-        assert_eq!(e.model.as_deref(), Some("gemini-2.5-flash"));
-        let expected = (e.input_tokens as f64 * 0.30 + 50.0 * 2.50) / 1e6;
-        assert!((e.cost - expected).abs() < 1e-12);
-
-        let bedrock = Endpoint::Metered {
-            provider: "bedrock",
-            model: Some("m".into()),
-        };
-        assert_eq!(
-            estimate(
-                br#"{"inferenceConfig":{"maxTokens":9}}"#,
-                &bedrock,
-                Prices::builtin()
-            )
-            .output_tokens,
-            9
-        );
-        let safe = Endpoint::Safe {
-            provider: "anthropic",
-        };
-        assert!(!estimate(br#"{"model":"claude-haiku-4-5"}"#, &safe, Prices::builtin()).generation);
-    }
-}
+mod tests;

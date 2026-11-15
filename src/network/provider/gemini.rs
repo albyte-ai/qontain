@@ -5,6 +5,7 @@
 use super::{LongContextPrice, ModelPrice, Provider, TokenCounts, u64_field};
 use serde_json::Value;
 
+/// Google's Gemini API, on Google AI and on Vertex.
 pub struct Gemini;
 
 impl Provider for Gemini {
@@ -35,19 +36,24 @@ impl Provider for Gemini {
     }
 }
 
+/// Gemini's pro models charge their long-context rates above this many
+/// prompt tokens.
+const LONG_CONTEXT_ABOVE_TOKENS: u64 = 200_000;
+
 const fn tiered(model: &'static str, input: f64, output: f64, long: (f64, f64)) -> ModelPrice {
     ModelPrice {
         model,
         input,
         output,
         long_context: Some(LongContextPrice {
-            above_input_tokens: 200_000,
+            above_input_tokens: LONG_CONTEXT_ABOVE_TOKENS,
             input: long.0,
             output: long.1,
         }),
     }
 }
 
+/// $/1M tokens, list prices.
 pub const PRICES: &[ModelPrice] = &[
     tiered("gemini-3-pro-preview", 2.0, 12.0, (4.0, 18.0)),
     tiered("gemini-2.5-pro", 1.25, 10.0, (2.50, 15.0)),
@@ -58,25 +64,4 @@ pub const PRICES: &[ModelPrice] = &[
 ];
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn thoughts_are_output_and_cached_tokens_are_reads() {
-        let counts = Gemini
-            .counts(&serde_json::json!({
-                "promptTokenCount": 100, "candidatesTokenCount": 20,
-                "thoughtsTokenCount": 5, "cachedContentTokenCount": 40, "totalTokenCount": 125
-            }))
-            .unwrap();
-        assert_eq!(counts.input, 60);
-        assert_eq!(counts.cache_read, 40);
-        assert_eq!(counts.output, 25);
-        assert_eq!(counts.prompt_tokens(), 100);
-        assert!(
-            Gemini
-                .counts(&serde_json::json!({"input_tokens": 1}))
-                .is_none()
-        );
-    }
-}
+mod tests;

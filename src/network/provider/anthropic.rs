@@ -4,6 +4,7 @@
 use super::{LongContextPrice, ModelPrice, Provider, TokenCounts, u64_field};
 use serde_json::Value;
 
+/// Anthropic's Messages API, direct or through Bedrock and Vertex.
 pub struct Anthropic;
 
 impl Provider for Anthropic {
@@ -41,6 +42,7 @@ const fn flat(model: &'static str, input: f64, output: f64) -> ModelPrice {
     ModelPrice::flat(model, input, output)
 }
 
+/// $/1M tokens, list prices.
 pub const PRICES: &[ModelPrice] = &[
     flat("claude-fable-5-1", 10.0, 50.0),
     flat("claude-fable-5", 10.0, 50.0),
@@ -78,3 +80,6 @@ pub const PRICES: &[ModelPrice] = &[
     flat("claude-3-5-haiku", 0.80, 4.0),
     flat("claude-3-haiku", 0.25, 1.25),
 ];
+
+#[cfg(test)]
+mod tests;
