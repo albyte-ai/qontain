@@ -4,6 +4,7 @@ use qontain::runtime::StartConfig;
 use qontain::runtime::broker_session::{self, BrokerSession};
 use qontain::runtime::budget_monitor::MonitoredAgent;
 use qontain::runtime::orchestrator::Orchestrator;
+use qontain::runtime::process::ProcessIdentity;
 use qontain::runtime::signals::StopSignals;
 use qontain::spec::agent::{PortMapping, VolumeMount, parse_port_args};
 use qontain::spec::{AgentName, AgentSpec, Budget};
@@ -328,7 +329,8 @@ fn foreground_args(args: &RunArgs, name: &AgentName) -> anyhow::Result<Vec<OsStr
         push("--network", network.clone());
     }
     if let Some(file) = file {
-        let file = std::fs::canonicalize(file)?;
+        let file =
+            std::fs::canonicalize(file).map_err(|e| anyhow::anyhow!("cannot read {file}: {e}"))?;
         push("--file", file.to_string_lossy().into_owned());
     }
     if *accept_image_policy {
@@ -345,23 +347,33 @@ fn foreground_args(args: &RunArgs, name: &AgentName) -> anyhow::Result<Vec<OsStr
 /// process group, which holds the sandbox and broker until the agent exits
 /// or is stopped. Returns once the agent is registered.
 async fn spawn_background_run(args: &RunArgs, name: &AgentName) -> anyhow::Result<()> {
+    let state = qontain::state::StateStore::new()?;
+    // Checked before the log is opened: opening it empties it.
+    let previous = state.get_agent(name.as_str())?;
+    if let Some(agent) = &previous
+        && ProcessIdentity::from_state(agent).is_alive()
+    {
+        anyhow::bail!("an agent named {name} is already running; stop it or pass another --name");
+    }
+    let previous_id = previous.map(|a| a.id);
+
     let log_path = qontain::runtime::logs::log_dir()?.join(format!("run-{name}.log"));
     let mut child = super::background::spawn(&foreground_args(args, name)?, &log_path)?;
     println!("Starting agent in background: {name}");
 
-    let state = qontain::state::StateStore::new()?;
-    super::background::wait_until_ready(
+    let id = super::background::wait_until_ready(
         &mut child,
         &log_path,
         BACKGROUND_START_TIMEOUT,
         "agent",
-        || Ok(state.get_agent(name.as_str())?.is_some()),
+        || {
+            Ok(state
+                .get_agent(name.as_str())?
+                .map(|a| a.id)
+                .filter(|id| previous_id.as_ref() != Some(id)))
+        },
     )
     .await?;
-    let id = state
-        .get_agent(name.as_str())?
-        .map(|a| a.id)
-        .unwrap_or_default();
     println!(
         "Agent started in background: {} (supervisor pid {}, log {})",
         &id[..id.len().min(12)],

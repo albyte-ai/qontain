@@ -101,8 +101,7 @@ pub async fn snapshot() -> Result<Snapshot> {
                 }
             }
         }
-        let running = crate::state::signal_target(sup.pid)
-            .is_some_and(|pid| nix::sys::signal::kill(pid, None).is_ok());
+        let running = crate::state::is_running(sup.pid);
         let breaker_tripped = match (running && owned_by_current_user(sup.pid), sup.broker_port) {
             (true, Some(port)) => breaker_tripped(port).await,
             _ => None,

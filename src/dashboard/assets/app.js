@@ -170,12 +170,15 @@ function kindCell(e) {
 }
 
 async function renderEvents() {
-  if (!selectedRun) {
+  const run = selectedRun;
+  if (!run) {
     replace("events", [emptyRow(5, "No recorded runs yet.")]);
     return;
   }
-  const response = await fetch(`/api/runs/${encodeURIComponent(selectedRun)}/events?limit=200`);
+  const response = await fetch(`/api/runs/${encodeURIComponent(run)}/events`);
   const events = response.ok ? await response.json() : [];
+  // Another run was picked while this one loaded: its events are on the way.
+  if (run !== selectedRun) return;
   const rows = events.slice().reverse().map((e) => el("tr", {},
     el("td", { class: "num" }, e.seq),
     el("td", {}, new Date(e.ts_ms).toLocaleTimeString()),
@@ -199,6 +202,9 @@ async function refresh() {
     document.getElementById("updated").textContent = `Updated ${new Date(s.generated_at_ms).toLocaleTimeString()}`;
   } catch (e) {
     document.getElementById("updated").textContent = `Could not refresh: ${e.message}`;
+  } finally {
+    // The next refresh starts once this one is done, so slow ones never pile up.
+    setTimeout(refresh, REFRESH_MS);
   }
 }
 
@@ -207,4 +213,3 @@ document.getElementById("recording").addEventListener("change", (event) => {
   renderEvents();
 });
 refresh();
-setInterval(refresh, REFRESH_MS);

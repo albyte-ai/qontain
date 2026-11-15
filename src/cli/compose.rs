@@ -98,7 +98,8 @@ fn supervisor_log(file_abs: &Path) -> anyhow::Result<PathBuf> {
 /// broker, flight recorder and budget monitor alive after this process
 /// exits, and wait until it reports every agent started.
 async fn spawn_supervisor(file: &str, replay: Option<(&str, ReplayMode)>) -> anyhow::Result<()> {
-    let file_abs = std::fs::canonicalize(file)?;
+    let file_abs =
+        std::fs::canonicalize(file).map_err(|e| anyhow::anyhow!("cannot read {file}: {e}"))?;
     if let Some(existing) = qontain::state::supervisor::read(&file_abs)?
         && supervisors::is_alive(existing.pid)
     {
@@ -138,7 +139,10 @@ async fn spawn_supervisor(file: &str, replay: Option<(&str, ReplayMode)>) -> any
         || {
             let written =
                 qontain::state::supervisor::read(&file_abs)?.is_some_and(|s| s.pid == pid);
-            Ok(written || super::background::log_contains(&log_path, &running_line))
+            Ok(
+                (written || super::background::log_contains(&log_path, &running_line))
+                    .then_some(()),
+            )
         },
     )
     .await
@@ -223,8 +227,12 @@ async fn down(file: &str) -> anyhow::Result<()> {
         None => Stopped::NotRunning,
     };
     match stopped {
-        Stopped::Exited => {}
-        Stopped::NotRunning => {}
+        Stopped::Exited | Stopped::NotRunning => {}
+        Stopped::NotPermitted => anyhow::bail!(
+            "cannot signal the supervisor for {}: it runs as another user; run \
+             `qontain compose down` as that user or with sudo",
+            file_abs.display()
+        ),
         Stopped::Killed => eprintln!(
             "Supervisor did not stop within {}s and was killed; stopping its agents directly",
             SUPERVISOR_STOP_GRACE.as_secs()

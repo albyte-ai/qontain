@@ -87,6 +87,16 @@ fn init_leaves_an_existing_qontainfile_alone() {
 }
 
 #[test]
+fn init_does_not_write_through_a_dangling_symlink() {
+    let s = Sandbox::new();
+    let target = s.dir.path().join("elsewhere.yaml");
+    std::os::unix::fs::symlink(&target, s.dir.path().join("Qontainfile.yaml")).unwrap();
+    let stderr = fails(s.cmd().arg("init"));
+    assert!(stderr.contains("already exists"), "{stderr}");
+    assert!(!target.exists());
+}
+
+#[test]
 fn json_output_is_not_mixed_with_logs() {
     let s = Sandbox::new();
     let stdout = ok(s.mock().env("RUST_LOG", "trace").args(["ps", "--json"]));

@@ -7,7 +7,7 @@ async fn a_process_that_exits_during_startup_reports_its_log() {
     std::fs::write(&log, "starting\nboom: bad image\n").unwrap();
     let mut child = Command::new("sh").args(["-c", "exit 3"]).spawn().unwrap();
     let err = wait_until_ready(&mut child, &log, Duration::from_secs(10), "agent", || {
-        Ok(false)
+        Ok(None::<()>)
     })
     .await
     .unwrap_err()
@@ -22,14 +22,15 @@ async fn readiness_wins_and_timeouts_fail() {
     let log = dir.path().join("x.log");
     let mut child = Command::new("sleep").arg("5").spawn().unwrap();
     let mut polls = 0;
-    wait_until_ready(&mut child, &log, Duration::from_secs(10), "x", || {
+    let ready = wait_until_ready(&mut child, &log, Duration::from_secs(10), "x", || {
         polls += 1;
-        Ok(polls > 2)
+        Ok((polls > 2).then_some(polls))
     })
     .await
     .unwrap();
+    assert_eq!(ready, 3);
     let err = wait_until_ready(&mut child, &log, Duration::from_millis(1), "x", || {
-        Ok(false)
+        Ok(None::<()>)
     })
     .await
     .unwrap_err();

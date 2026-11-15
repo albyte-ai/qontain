@@ -5,12 +5,13 @@ use qontain::runtime::broker_session::check_and_trip_breaker;
 use qontain::spec::broker::{BrokerConfig, BudgetStoreConfig};
 use qontain::spec::credentials::resolve_credentials;
 use qontain::spec::name::parse_wire_source;
-use qontain::state::budget_store::LeasedBudgets;
+use qontain::state::budget_store::{LeaseOptions, LeasedBudgets};
 use qontain::state::usage::UsageStore;
 use std::net::SocketAddr;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 /// Run the egress broker standalone — as a sidecar next to agents in an ECS
 /// task, a k8s pod, or on a bare EC2 host — WITHOUT compose or the
@@ -32,6 +33,9 @@ pub struct BrokerArgs {
     #[arg(long, default_value_t = false)]
     pub insecure_public_bind: bool,
 }
+
+/// How long shutdown waits for the shared budget leases to be returned.
+const LEASE_RETURN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A bind other than loopback exposes the broker, including its breaker
 /// control endpoint, to the network: that needs a token, or an explicit
@@ -138,12 +142,22 @@ pub async fn build_broker(
     let log = Arc::new(qontain::state::events::EventLog::create(&run_id)?);
     broker.attach_event_log(log).await;
 
-    if let Err(e) = apply_config(config, &broker).await {
-        if let Some(leased) = &shared {
-            leased.shutdown().await;
+    // Shared budgets hold leases from here on: a start that fails must
+    // return them, or the other brokers lose that headroom until they
+    // expire.
+    let bound = match apply_config(config, &broker).await {
+        Ok(()) => broker.bind(addr).await,
+        Err(e) => Err(e),
+    };
+    let (local, bound) = match bound {
+        Ok(bound) => bound,
+        Err(e) => {
+            if let Some(leased) = &shared {
+                leased.shutdown().await;
+            }
+            return Err(e);
         }
-        return Err(e);
-    }
+    };
 
     match (&shared, config.max_total_cost_usd) {
         (Some(leased), _) => leased.start(),
@@ -158,8 +172,6 @@ pub async fn build_broker(
         }
         (None, None) => {}
     }
-
-    let (local, bound) = broker.bind(addr).await?;
     Ok((local, bound, run_id, shared))
 }
 
@@ -172,7 +184,7 @@ async fn shared_budgets(
     breaker: Arc<std::sync::atomic::AtomicBool>,
     broker_id: &str,
 ) -> anyhow::Result<LeasedBudgets> {
-    use qontain::state::budget_store::{LeaseOptions, RedisBackend};
+    use qontain::state::budget_store::RedisBackend;
     let ca = match &store.ca_file {
         Some(path) => Some(
             std::fs::read(path)
@@ -235,6 +247,9 @@ pub async fn execute(args: BrokerArgs) -> anyhow::Result<()> {
     // Opt-in: also gate /metrics behind the token (default open for scrapers).
     let metrics_auth = std::env::var("QONTAIN_METRICS_AUTH").is_ok_and(|v| v == "1");
 
+    // Installed before the broker exists: a SIGTERM that arrives while it
+    // starts must still return its budget leases, not kill the process.
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let (local, bound, run_id, shared) = build_broker(&config, addr, token, metrics_auth).await?;
     println!("qontain broker listening on {local}");
     println!("  flight recorder: {run_id}");
@@ -269,7 +284,6 @@ pub async fn execute(args: BrokerArgs) -> anyhow::Result<()> {
     // Serve until SIGTERM/SIGINT so it behaves as a well-mannered sidecar
     // (ECS/k8s send SIGTERM on shutdown).
     let serve = tokio::spawn(async move { bound.serve().await });
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
         _ = tokio::signal::ctrl_c() => println!("\nInterrupted; broker shutting down"),
         _ = sigterm.recv() => println!("SIGTERM received; broker shutting down"),
@@ -282,9 +296,12 @@ pub async fn execute(args: BrokerArgs) -> anyhow::Result<()> {
         }
     }
     if let Some(leased) = shared {
-        match tokio::time::timeout(std::time::Duration::from_secs(5), leased.shutdown()).await {
+        match tokio::time::timeout(LEASE_RETURN_TIMEOUT, leased.shutdown()).await {
             Ok(()) => println!("  budget leases returned"),
-            Err(_) => eprintln!("warning: budget leases not returned; they expire in 30s"),
+            Err(_) => eprintln!(
+                "warning: budget leases not returned; they expire in {}s",
+                LeaseOptions::default().ttl.as_secs()
+            ),
         }
     }
     Ok(())

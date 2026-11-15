@@ -50,6 +50,10 @@ pub async fn execute(args: KillAllArgs) -> anyhow::Result<()> {
             Stopped::Survived => report
                 .survivors
                 .push(format!("supervisor pid {} ({})", sup.pid, sup.compose_file)),
+            Stopped::NotPermitted => report.survivors.push(format!(
+                "supervisor pid {} ({}), which runs as another user",
+                sup.pid, sup.compose_file
+            )),
             Stopped::Killed => {
                 report.killed += 1;
                 let _ = supervisor::remove_stale(sup);
@@ -72,10 +76,12 @@ pub async fn execute(args: KillAllArgs) -> anyhow::Result<()> {
                 .push(format!("agent {} ({}): {e:#}", agent.name, agent.id));
         }
     }
+    let mut remaining = 0;
     for agent in store.list_agents()? {
         if agent.pid != 0 && !ProcessIdentity::from_state(&agent).is_alive() {
             let _ = store.remove_agent(&agent.id);
         } else {
+            remaining += 1;
             report
                 .survivors
                 .push(format!("agent {} ({})", agent.name, agent.id));
@@ -86,7 +92,7 @@ pub async fn execute(args: KillAllArgs) -> anyhow::Result<()> {
         "Stopped {} supervisor(s) ({} with SIGKILL) and {} agent(s).",
         report.stopped + report.killed,
         report.killed,
-        agents.len() - report.failures.len()
+        agents.len().saturating_sub(remaining)
     );
     report.into_result()
 }

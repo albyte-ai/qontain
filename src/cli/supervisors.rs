@@ -1,15 +1,21 @@
 //! Stopping background supervisors: SIGTERM, a grace period, then SIGKILL.
 
+use nix::errno::Errno;
 use nix::sys::signal::{Signal, kill};
 use std::time::Duration;
 
 /// How long a SIGKILLed process gets to disappear.
 const KILL_WAIT: Duration = Duration::from_secs(5);
 
+/// How often a signalled process is checked for having exited.
+const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stopped {
     /// It was not running.
     NotRunning,
+    /// It runs as another user, so this process may not signal it.
+    NotPermitted,
     /// It exited after SIGTERM, having torn down its own agents.
     Exited,
     /// It ignored SIGTERM and was SIGKILLed: its agents may still run.
@@ -19,22 +25,13 @@ pub enum Stopped {
 }
 
 pub fn is_alive(pid: u32) -> bool {
-    qontain::state::signal_target(pid).is_some_and(|p| kill(p, None).is_ok())
+    qontain::state::is_running(pid)
 }
 
 /// SIGTERM every live pid, wait up to `grace` for them all to exit, then
 /// SIGKILL the rest. Returns each pid's outcome, in input order.
 pub async fn stop_all(pids: &[u32], grace: Duration) -> Vec<(u32, Stopped)> {
-    let mut outcomes: Vec<(u32, Stopped)> = pids
-        .iter()
-        .map(|&pid| {
-            let target = qontain::state::signal_target(pid);
-            match target {
-                Some(p) if kill(p, Signal::SIGTERM).is_ok() => (pid, Stopped::Exited),
-                _ => (pid, Stopped::NotRunning),
-            }
-        })
-        .collect();
+    let mut outcomes: Vec<(u32, Stopped)> = pids.iter().map(|&pid| (pid, terminate(pid))).collect();
 
     let signalled = |outcomes: &[(u32, Stopped)]| -> Vec<u32> {
         outcomes
@@ -64,10 +61,22 @@ pub async fn stop_all(pids: &[u32], grace: Duration) -> Vec<(u32, Stopped)> {
     outcomes
 }
 
+/// Send SIGTERM; `Exited` means it was delivered.
+fn terminate(pid: u32) -> Stopped {
+    let Some(target) = qontain::state::signal_target(pid) else {
+        return Stopped::NotRunning;
+    };
+    match kill(target, Signal::SIGTERM) {
+        Ok(()) => Stopped::Exited,
+        Err(Errno::EPERM) => Stopped::NotPermitted,
+        Err(_) => Stopped::NotRunning,
+    }
+}
+
 async fn wait_for_exit(mut done: impl FnMut() -> bool, timeout: Duration) {
     let deadline = tokio::time::Instant::now() + timeout;
     while !done() && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(EXIT_POLL_INTERVAL).await;
     }
 }
 

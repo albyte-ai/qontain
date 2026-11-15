@@ -39,7 +39,8 @@ pub async fn execute(args: BuildArgs) -> anyhow::Result<()> {
         .build(&spec, &tag, args.no_cache)
         .await?;
 
-    let file = std::fs::canonicalize(&args.file)?;
+    let file = std::fs::canonicalize(&args.file)
+        .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", args.file))?;
     let context = file
         .parent()
         .ok_or_else(|| anyhow::anyhow!("{} has no parent directory", file.display()))?;

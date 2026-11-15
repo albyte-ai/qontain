@@ -287,6 +287,32 @@ fn the_credential_secret_is_never_written_and_passing_it_to_the_agent_is_warned_
     assert_eq!(files_containing(s.dir.path(), SECRET), Vec::<String>::new());
 }
 
+#[test]
+fn a_detached_run_under_the_name_of_a_running_agent_leaves_its_log_alone() {
+    let s = Sandbox::new();
+    s.write(
+        "agent.yaml",
+        &AGENT.replace(
+            "  base: python:3.12\n",
+            "  base: python:3.12\n  isolation: container\n",
+        ),
+    );
+    s.register_agent("busy", std::process::id(), "0");
+    let log = s.write_state("logs/run-busy.log", "the running agent's output\n");
+    let stderr = fails(
+        s.cmd()
+            .args(["run", "-d", "--name", "busy", "--file", "agent.yaml"]),
+    );
+    assert!(
+        stderr.contains("an agent named busy is already running"),
+        "{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(log).unwrap(),
+        "the running agent's output\n"
+    );
+}
+
 /// The background process re-runs the agent and fails starting it; `run -d`
 /// must report that failure from its log, not just exit.
 #[test]
