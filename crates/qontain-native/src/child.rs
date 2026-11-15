@@ -49,12 +49,36 @@ pub(crate) fn exit_now(code: i32) -> ! {
 #[cfg(coverage)]
 fn write_coverage() {
     unsafe extern "C" {
+        fn __llvm_profile_set_filename(pattern: *const libc::c_char);
         fn __llvm_profile_write_file() -> libc::c_int;
     }
+    // The runtime expands the file name's %p when a pattern is set, and
+    // ignores a pattern equal to the one it has: set the same file with
+    // one more '/' before its name, or this process would write its
+    // parent's file, which the parent's own write at exit then replaces.
+    static mut PATTERN: [u8; 4096] = [0; 4096];
     // SAFETY: every -C instrument-coverage build links the profiler runtime
-    // that defines it. It is not async-signal-safe; coverage builds are
-    // test builds, where that risk is accepted.
-    unsafe { __llvm_profile_write_file() };
+    // that defines both; getenv returns a NUL-terminated string or null.
+    // Only this single-threaded forked process touches PATTERN. None of it
+    // is async-signal-safe; coverage builds are test builds, where that
+    // risk is accepted.
+    unsafe {
+        let pattern = libc::getenv(c"LLVM_PROFILE_FILE".as_ptr());
+        if !pattern.is_null() {
+            let original = std::ffi::CStr::from_ptr(pattern).to_bytes();
+            let buffer = &mut *std::ptr::addr_of_mut!(PATTERN);
+            if let Some(slash) = original.iter().rposition(|&b| b == b'/')
+                && original.len() + 2 <= buffer.len()
+            {
+                buffer[..=slash].copy_from_slice(&original[..=slash]);
+                buffer[slash + 1] = b'/';
+                buffer[slash + 2..original.len() + 1].copy_from_slice(&original[slash + 1..]);
+                buffer[original.len() + 1] = 0;
+                __llvm_profile_set_filename(buffer.as_ptr().cast());
+            }
+        }
+        __llvm_profile_write_file();
+    }
 }
 
 /// A pipe whose ends are close-on-exec and closed on drop.

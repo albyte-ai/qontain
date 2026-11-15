@@ -83,6 +83,7 @@ fn a_record_of_an_unknown_stage_reads_as_the_exec_stage() {
 fn a_failing_child_reports_its_warnings_then_its_stage_and_errno() {
     let pipe = Pipe::new().unwrap();
     let reporter = Reporter::new(&pipe.write);
+    assert_eq!(reporter.fd(), pipe.write.as_raw_fd());
     let code = in_child(|| {
         reporter.warn(Fail(Stage::MountOverlay, libc::ENODEV));
         reporter.fail(Fail(Stage::SetUid, libc::EPERM))

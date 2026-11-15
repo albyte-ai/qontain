@@ -75,7 +75,9 @@ fn a_process_that_is_not_our_child_cannot_be_waited_for() {
 #[test]
 fn dropping_kills_and_reaps() {
     let pid = fork_sleeper();
-    drop(Process::new(pid));
+    let process = Process::new(pid);
+    assert_eq!(process.pid(), pid);
+    drop(process);
     // SAFETY: signal 0 only checks whether the pid exists.
     assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "pid {pid} still exists");
 }

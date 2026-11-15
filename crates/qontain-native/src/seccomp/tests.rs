@@ -314,3 +314,29 @@ fn a_program_longer_than_the_kernel_accepts_is_refused_before_it_is_installed() 
         .to_string();
     assert!(error.contains("4097 instructions"), "{error}");
 }
+
+#[rstest]
+#[case::container(container(), libc::SYS_mount, libc::EPERM)]
+#[case::container_unknown_call(container(), libc::SYS_openat2, libc::ENOSYS)]
+#[case::vmm(vmm(), libc::SYS_execve, libc::EPERM)]
+fn a_policy_installed_after_fork_holds_in_that_process(
+    #[case] policy: Policy,
+    #[case] nr: i64,
+    #[case] errno: i32,
+) {
+    let code = crate::test_support::in_child(|| {
+        if policy.apply_after_fork().is_err() {
+            return 1;
+        }
+        // SAFETY: a probe with null arguments, in a process that exists
+        // only to make it.
+        let (refused, allowed) = unsafe {
+            (
+                libc::syscall(nr, 0, 0, 0, 0, 0) == -1 && crate::child::errno() == errno,
+                libc::getpid() > 0,
+            )
+        };
+        if refused && allowed { 0 } else { 2 }
+    });
+    assert_eq!(code, 0, "the installed policy did not decide as compiled");
+}
