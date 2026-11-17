@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::spec::BudgetAction;
+use crate::state::usage::RESERVATION_TTL_MS;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -137,6 +138,12 @@ async fn tool_call(store: &dyn BudgetStore) -> Reserve {
 /// moves the line.
 async fn admission_contract(name: &str, store: &dyn BudgetStore, local: &UsageStore) {
     let b = budget(Some(1000), Some(1.0), Some(2));
+    assert!(!store.has_ceiling(), "{name}");
+    assert_eq!(
+        store.reservation_ttl(),
+        Duration::from_millis(RESERVATION_TTL_MS),
+        "{name}"
+    );
     let first = reserve(store, &b, 600, 0.01).await;
     let Reserve::Admitted(first) = first else {
         panic!("{name}: first request refused: {first:?}")
@@ -181,12 +188,18 @@ async fn admission_contract(name: &str, store: &dyn BudgetStore, local: &UsageSt
         panic!("{name}: first tool call refused")
     };
     store.release_tool_call("a", call);
+    let calls_before = local.current("a").tool_calls;
     for _ in 0..2 {
         let Reserve::Admitted(call) = tool_call(store).await else {
             panic!("{name}: tool call within max refused")
         };
         store.commit_tool_call("a", call);
     }
+    assert_eq!(
+        local.current("a").tool_calls,
+        calls_before + 2,
+        "{name}: committed calls are counted"
+    );
     assert_eq!(
         tool_call(store).await,
         Reserve::Exhausted,
@@ -558,9 +571,10 @@ async fn the_fleet_breaker_trips_at_the_ceiling_and_is_shared() {
         let g = group();
         let f = store.register_fleet(&g, Some(1.0), "").await.unwrap();
         assert!(!f.tripped, "{name}");
+        let err = store.register_fleet(&g, Some(2.0), "").await.unwrap_err();
         assert!(
-            store.register_fleet(&g, Some(2.0), "").await.is_err(),
-            "{name}: another ceiling"
+            format!("{err:#}").contains("has 1, this broker 2"),
+            "{name}: {err:#}"
         );
         store
             .register(&g, "a", &Limits::default(), "")
@@ -585,6 +599,10 @@ async fn the_fleet_breaker_trips_at_the_ceiling_and_is_shared() {
         assert_eq!(s.lease, Amounts::default(), "{name}: no limits, no lease");
         let s = store.report(&g, "a", &report(0.6)).await.unwrap().unwrap();
         assert!(s.fleet.tripped, "{name}: tripped in the committing update");
+        assert!(
+            s.fleet.generation > f.generation,
+            "{name}: a trip is a new generation"
+        );
         assert!((s.fleet.committed_cost - 1.2).abs() < 1e-9, "{name}");
         let reset = store.fleet(&g, Some(false)).await.unwrap();
         assert!(
@@ -599,7 +617,7 @@ async fn the_fleet_breaker_trips_at_the_ceiling_and_is_shared() {
         assert!(store.fleet(&g, None).await.unwrap().tripped, "{name}");
         let f = store.register_fleet(&g, None, "new-run").await.unwrap();
         assert!(
-            !f.tripped && f.committed_cost == 0.0,
+            !f.tripped && f.committed_cost == 0.0 && f.generation > s.fleet.generation,
             "{name}: a new run resets"
         );
     }

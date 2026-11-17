@@ -1,9 +1,31 @@
 use super::*;
+use rstest::rstest;
+use std::time::Duration;
+
+const TTL_MS: u64 = 100;
 
 fn store() -> (UsageStore, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let s = UsageStore::with_path(dir.path().join("u.json")).unwrap();
     (s, dir)
+}
+
+#[rstest]
+#[case::just_made(1000, 1000, true)]
+#[case::one_ms_before_expiry(1000, 1000 + TTL_MS - 1, true)]
+#[case::at_expiry(1000, 1000 + TTL_MS, false)]
+#[case::made_after_now(2000, 1000, true)]
+fn a_reservation_counts_until_its_ttl_has_passed(
+    #[case] created_ms: u64,
+    #[case] now_ms: u64,
+    #[case] live: bool,
+) {
+    assert_eq!(is_live(created_ms, now_ms, TTL_MS), live);
+}
+
+#[test]
+fn an_unrefreshed_reservation_counts_for_ten_minutes_by_default() {
+    assert_eq!(store().0.reservation_ttl(), Duration::from_secs(10 * 60));
 }
 
 #[test]
@@ -81,6 +103,11 @@ fn a_request_whose_estimate_alone_exceeds_the_budget_is_denied() {
         s.try_reserve_egress("b", None, Some(1.0), 1, 1.5)
             .unwrap()
             .is_none()
+    );
+    assert!(
+        s.try_reserve_egress("c", None, Some(1.0), 1, 1.0)
+            .unwrap()
+            .is_some()
     );
 }
 
@@ -208,4 +235,133 @@ fn a_failed_write_keeps_the_changes_for_the_next_one() {
     let on_disk: UsageFile = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(on_disk.agents["a"].prompt_tokens, 11);
     assert_eq!(on_disk.agents["a"].requests, 2);
+}
+
+#[rstest]
+#[case::negative(-0.5)]
+#[case::not_a_number(f64::NAN)]
+fn a_reported_cost_never_lowers_the_spend(#[case] cost: f64) {
+    let (s, _d) = store();
+    s.record("a", 0, 0, 1.0, 0, 0).unwrap();
+    s.record("a", 0, 0, cost, 0, 0).unwrap();
+    assert_eq!(s.current("a").cost_usd, 1.0);
+}
+
+fn tokens(prompt_tokens: u64) -> AgentUsage {
+    AgentUsage {
+        prompt_tokens,
+        ..AgentUsage::default()
+    }
+}
+
+#[rstest]
+#[case::additions_add_up(false, false, 13)]
+#[case::a_later_reset_drops_the_earlier_additions(false, true, 2)]
+#[case::an_earlier_reset_is_kept(true, false, 3)]
+fn changes_after_a_failed_write_follow_the_ones_it_kept(
+    #[case] earlier_reset: bool,
+    #[case] later_reset: bool,
+    #[case] expected: u64,
+) {
+    let earlier = Delta {
+        reset: earlier_reset,
+        add: tokens(1),
+    };
+    let later = Delta {
+        reset: later_reset,
+        add: tokens(2),
+    };
+    let mut usage = tokens(10);
+    earlier.then(later).apply(&mut usage);
+    assert_eq!(usage.prompt_tokens, expected);
+}
+
+#[test]
+fn dropping_a_store_writes_what_a_failed_write_left_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("u.json");
+    std::fs::create_dir(&path).unwrap();
+    let s = UsageStore::with_path(path.clone()).unwrap();
+    s.record("a", 5, 0, 0.0, 0, 0).unwrap();
+    std::fs::remove_dir(&path).unwrap();
+    drop(s);
+    let on_disk: UsageFile = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(on_disk.agents["a"].prompt_tokens, 5);
+}
+
+fn ceiling_store(limit: f64) -> (UsageStore, tempfile::TempDir) {
+    let (s, dir) = store();
+    (s.with_cost_ceiling(["a"], limit), dir)
+}
+
+fn admitted(reserve: Reserve) -> ReservationId {
+    match reserve {
+        Reserve::Admitted(id) => id,
+        other => panic!("refused: {other:?}"),
+    }
+}
+
+#[test]
+fn releasing_one_reservation_keeps_the_others_counted_against_the_ceiling() {
+    let (s, _d) = ceiling_store(1.0);
+    let reserve = |cost| s.reserve_egress("a", None, 1, cost).unwrap();
+    let first = admitted(reserve(0.4));
+    admitted(reserve(0.4));
+    s.release_egress("a", first);
+    admitted(reserve(0.4));
+    assert_eq!(reserve(0.4), Reserve::CeilingReached);
+}
+
+#[test]
+fn a_budgeted_agents_live_reservations_keep_counting_against_the_ceiling() {
+    let (s, _d) = ceiling_store(1.0);
+    let budget = Some(EgressLimits {
+        period: None,
+        max_tokens: None,
+        max_cost: Some(100.0),
+    });
+    admitted(s.reserve_egress("a", budget, 1, 0.6).unwrap());
+    assert_eq!(
+        s.reserve_egress("a", budget, 1, 0.6).unwrap(),
+        Reserve::CeilingReached
+    );
+}
+
+#[test]
+fn spend_another_process_wrote_counts_against_the_ceiling_once_read() {
+    let (s, dir) = ceiling_store(1.0);
+    let probe = admitted(s.reserve_egress("a", None, 1, 0.2).unwrap());
+    s.release_egress("a", probe);
+    let elsewhere = UsageFile {
+        agents: HashMap::from([(
+            "a".to_string(),
+            AgentUsage {
+                cost_usd: 0.9,
+                requests: 1,
+                ..AgentUsage::default()
+            },
+        )]),
+        periods: HashMap::new(),
+    };
+    std::fs::write(
+        dir.path().join("u.json"),
+        serde_json::to_vec(&elsewhere).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(s.get("a").unwrap().cost_usd, 0.9);
+    assert_eq!(
+        s.reserve_egress("a", None, 1, 0.2).unwrap(),
+        Reserve::CeilingReached
+    );
+}
+
+#[test]
+fn dropping_a_store_removes_its_ceiling_from_the_shared_ledger() {
+    let (observer, dir) = store();
+    drop(
+        UsageStore::with_path(dir.path().join("u.json"))
+            .unwrap()
+            .with_cost_ceiling(["a"], 1.0),
+    );
+    assert!(observer.ledger.state().ceilings.is_empty());
 }

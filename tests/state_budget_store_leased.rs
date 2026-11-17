@@ -5,11 +5,16 @@
 //! the lease TTL. Runs on the in-process store always, and on Redis with
 //! `--features budget-redis` and QONTAIN_TEST_REDIS_URL set.
 
+mod common {
+    pub mod logs;
+}
+
 use proptest::prelude::*;
 use qontain::network::broker::{AgentPolicy, EgressBroker};
 use qontain::spec::{Budget, BudgetAction};
 use qontain::state::budget_store::{
-    Amounts, FLEET_BUDGET, LeaseBackend, LeaseOptions, LeasedBudgets, MemoryBackend, Report,
+    Amounts, BudgetStore, FLEET_BUDGET, LeaseBackend, LeaseOptions, LeasedBudgets, MemoryBackend,
+    Report, Reserve,
 };
 use qontain::state::usage::UsageStore;
 use std::net::SocketAddr;
@@ -567,6 +572,82 @@ fn ceiling_case() -> impl Strategy<Value = CeilingCase> {
             seed,
         },
     )
+}
+
+/// A broker on an in-process store that reports every tenth of its
+/// lease TTL, so an outage spans several failed reports.
+async fn logging_broker(
+    memory: &Arc<MemoryBackend>,
+    group: &str,
+) -> (LeasedBudgets, Arc<AtomicBool>) {
+    let dir = tempfile::tempdir().unwrap();
+    let breaker = Arc::new(AtomicBool::new(false));
+    let ttl = Duration::from_millis(600);
+    let leased = LeasedBudgets::connect(
+        memory.clone(),
+        UsageStore::with_path(dir.path().join("broker.json")).unwrap(),
+        group,
+        "broker",
+        "",
+        LeaseOptions {
+            ttl,
+            report_every: ttl / 10,
+            ..options()
+        },
+        None,
+        breaker.clone(),
+    )
+    .await
+    .unwrap();
+    let budget = Budget {
+        max_tokens: Some(10_000),
+        ..Budget::default()
+    };
+    leased.register(AGENT, Some(&budget)).await.unwrap();
+    leased.start();
+    (leased, breaker)
+}
+
+#[tokio::test]
+async fn an_outage_of_the_store_and_its_end_are_each_logged_once() {
+    let (logs, _capturing) = common::logs::capture();
+    let memory = Arc::new(MemoryBackend::default());
+    let group = format!("logs-{}", uuid::Uuid::new_v4().simple());
+    let (leased, _) = logging_broker(&memory, &group).await;
+    let admits = |admitted: bool| {
+        let leased = &leased;
+        async move || {
+            let reserved = leased.try_reserve_egress(AGENT, None, 1, 0.0).unwrap();
+            matches!(reserved, Reserve::Admitted(_)) == admitted
+        }
+    };
+    memory.set_unreachable(true);
+    wait_for("the lease expired", Duration::from_secs(5), admits(false)).await;
+    memory.set_unreachable(false);
+    wait_for("the lease renewed", Duration::from_secs(5), admits(true)).await;
+    assert_eq!(logs.lines_with("Budget store unreachable").len(), 1);
+    assert_eq!(logs.lines_with("Budget store reachable again").len(), 1);
+    leased.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_trip_and_a_reset_from_the_group_are_logged_when_the_broker_takes_them() {
+    let (logs, _capturing) = common::logs::capture();
+    let memory = Arc::new(MemoryBackend::default());
+    let group = format!("logs-{}", uuid::Uuid::new_v4().simple());
+    let (leased, breaker) = logging_broker(&memory, &group).await;
+    for (tripped, line) in [
+        (true, "Fleet circuit breaker TRIPPED"),
+        (false, "Fleet circuit breaker reset"),
+    ] {
+        memory.fleet(&group, Some(tripped)).await.unwrap();
+        wait_for(line, Duration::from_secs(5), async || {
+            breaker.load(Ordering::SeqCst) == tripped
+        })
+        .await;
+        assert_eq!(logs.lines_with(line).len(), 1, "{}", logs.text());
+    }
+    leased.shutdown().await;
 }
 
 fn case() -> impl Strategy<Value = Case> {
