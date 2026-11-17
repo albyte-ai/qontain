@@ -8,6 +8,18 @@ use std::os::unix::fs::PermissionsExt;
 
 const TMPFS_MAGIC: i64 = 0x0102_1994;
 const DEVPTS_SUPER_MAGIC: i64 = 0x1cd1;
+/// The bits of a file mode that are its permissions.
+const PERMISSION_BITS: u32 = 0o777;
+
+/// This process's umask, read without changing it.
+fn umask() -> u32 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let value = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Umask:"))
+        .expect("no Umask in /proc/self/status");
+    u32::from_str_radix(value.trim(), 8).unwrap()
+}
 
 fn open_root(dir: &Path) -> OwnedFd {
     open_dir(libc::AT_FDCWD, &c_path(dir), Stage::OpenRoot).unwrap()
@@ -112,7 +124,12 @@ fn mount_points_are_created_inside_the_root() {
     open_in_root(&root, &[c"a", c"b"], true).unwrap();
     open_in_root(&root, &[c"a", c"file"], false).unwrap();
     assert!(scratch.path("a/b").is_dir());
-    assert!(scratch.path("a/file").is_file());
+    let file = std::fs::metadata(scratch.path("a/file")).unwrap();
+    assert!(file.is_file());
+    assert_eq!(
+        file.permissions().mode() & PERMISSION_BITS,
+        MOUNT_POINT_FILE_MODE & !umask()
+    );
     // Existing ones are opened as they are.
     open_in_root(&root, &[c"a", c"b"], true).unwrap();
     open_in_root(&root, &[c"a", c"file"], false).unwrap();
@@ -459,6 +476,8 @@ fn stat_of(path: &CStr) -> libc::stat {
 /// filesystem too.
 const ROOT_ST_FLAGS: libc::c_ulong = libc::ST_NOSUID | libc::ST_NODEV;
 const PSEUDO_FS_ST_FLAGS: libc::c_ulong = libc::ST_NOSUID | libc::ST_NODEV | libc::ST_NOEXEC;
+/// statvfs flags /dev and /dev/pts have: device nodes, so not nodev.
+const DEV_ST_FLAGS: libc::c_ulong = libc::ST_NOSUID | libc::ST_NOEXEC;
 
 fn has_flags(path: &CStr, flags: libc::c_ulong) -> bool {
     // SAFETY: an all-zero statvfs is a valid buffer for statvfs to fill.
@@ -472,9 +491,20 @@ fn kernel_has_overlayfs() -> bool {
     std::fs::read_to_string("/proc/filesystems").is_ok_and(|list| list.contains("\toverlay\n"))
 }
 
-#[test]
-fn overlayfs_support_is_read_from_the_kernels_list() {
-    assert_eq!(overlay_supported(), kernel_has_overlayfs());
+#[rstest]
+#[case::listed(Some("nodev\tsysfs\n\text4\nnodev\toverlay\n"), true)]
+#[case::not_listed(Some("nodev\tsysfs\n\text4\n"), false)]
+#[case::unreadable(None, false)]
+fn overlayfs_support_is_read_from_the_kernels_list(
+    #[case] list: Option<&str>,
+    #[case] supported: bool,
+) {
+    let scratch = Scratch::new("fs-filesystems");
+    let path = scratch.path("filesystems");
+    if let Some(list) = list {
+        std::fs::write(&path, list).unwrap();
+    }
+    assert_eq!(overlay_supported(&path), supported);
 }
 
 fn create(path: &CStr) -> i32 {
@@ -516,6 +546,7 @@ fn the_host_side_mounts_give_a_read_only_root_dev_tmp_and_volumes_as_asked() {
         "root/data/ro",
         "root",
         "root/data/rw",
+        "root/dev",
     ]
     .map(|p| tree.c(p));
     let code = in_user_namespace(libc::CLONE_NEWNS, || {
@@ -536,6 +567,7 @@ fn the_host_side_mounts_give_a_read_only_root_dev_tmp_and_volumes_as_asked() {
             ro,
             top_root,
             rw_dir,
+            dev,
         ] = &paths;
         if !tree.build_in_namespace(top, nested, evil) {
             return 1;
@@ -564,6 +596,8 @@ fn the_host_side_mounts_give_a_read_only_root_dev_tmp_and_volumes_as_asked() {
             stat_of(ro_nested).st_dev == stat_of(ro).st_dev,
             create(ro_nested_probe) == libc::EROFS,
             create(rw_probe) == 0,
+            has_flags(dev, DEV_ST_FLAGS) && !has_flags(dev, libc::ST_RELATIME),
+            has_flags(pts, DEV_ST_FLAGS),
         ];
         match checks.iter().position(|held| !held) {
             Some(i) => 10 + i as i32,

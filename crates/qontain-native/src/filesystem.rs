@@ -61,7 +61,7 @@ const PSEUDO_FS_FLAGS: libc::c_ulong = libc::MS_NOSUID | libc::MS_NODEV | libc::
 const LAYER_DIR_MODE: u32 = 0o700;
 /// Modes of the mount points created in a root that lacks them.
 const MOUNT_POINT_DIR_MODE: libc::mode_t = 0o755;
-const MOUNT_POINT_FILE_MODE: libc::c_uint = 0o644;
+const MOUNT_POINT_FILE_MODE: libc::mode_t = 0o644;
 /// Bytes that separate overlayfs options and their paths.
 const OVERLAY_SEPARATORS: &[u8] = b",:\\";
 /// Where the kernel lists the filesystem types it supports.
@@ -150,7 +150,7 @@ impl Layer {
             RootfsMode::ManagedOverlay => (managed_root.join(name), true),
             RootfsMode::Overlay { layer_dir } => (layer_dir.clone(), false),
         };
-        if !overlay_supported() {
+        if !overlay_supported(Path::new(PROC_FILESYSTEMS)) {
             tracing::warn!(
                 name,
                 "overlayfs is not available; the sandbox root is read-only, writable only in \
@@ -203,8 +203,10 @@ impl Drop for Layer {
     }
 }
 
-fn overlay_supported() -> bool {
-    std::fs::read_to_string(PROC_FILESYSTEMS)
+/// Whether the kernel's filesystem list at `proc_filesystems` (a
+/// /proc/filesystems) has overlayfs; false if it cannot be read.
+fn overlay_supported(proc_filesystems: &Path) -> bool {
+    std::fs::read_to_string(proc_filesystems)
         .map(|list| {
             list.lines()
                 .any(|l| l.split_whitespace().last() == Some("overlay"))
@@ -694,21 +696,18 @@ fn open_or_make_file(parent: RawFd, name: &CStr) -> Result<OwnedFd, Fail> {
     // SAFETY: `name` is NUL-terminated.
     let mut fd = unsafe { libc::openat(parent, name.as_ptr(), flags) };
     if fd < 0 && child::errno() == libc::ENOENT {
-        // SAFETY: as above.
+        // SAFETY: as above. mknodat never follows a symlink at `name`.
         let created = unsafe {
-            libc::openat(
+            libc::mknodat(
                 parent,
                 name.as_ptr(),
-                libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                MOUNT_POINT_FILE_MODE,
+                libc::S_IFREG | MOUNT_POINT_FILE_MODE,
+                0,
             )
         };
         check(created, stage)?;
-        // SAFETY: closes the descriptor just created; as above.
-        unsafe {
-            libc::close(created);
-            fd = libc::openat(parent, name.as_ptr(), flags);
-        }
+        // SAFETY: as above.
+        fd = unsafe { libc::openat(parent, name.as_ptr(), flags) };
     }
     // SAFETY: a checked openat result is a descriptor nothing else owns.
     let fd = unsafe { OwnedFd::from_raw_fd(check(fd, stage)?) };

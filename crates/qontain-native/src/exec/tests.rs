@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::in_child;
 use rstest::rstest;
 use std::ffi::CStr;
 
@@ -106,6 +107,19 @@ fn inherited_descriptors_do_not_reach_the_program() {
         unsafe { libc::dup2(2, LEAKED_FD) };
     });
     assert_eq!(code, 0, "descriptor {LEAKED_FD} reached the program");
+}
+
+#[test]
+fn a_failed_exec_leaves_the_descriptors_open_for_its_report() {
+    let plan = ExecPlan::new("/nonexistent/program", &[], &[]).unwrap();
+    let code = in_child(|| {
+        // SAFETY: dup2 without O_CLOEXEC, as a report pipe's end would be.
+        unsafe { libc::dup2(2, LEAKED_FD) };
+        plan.exec();
+        // SAFETY: F_GETFD only reads the descriptor's flags.
+        i32::from(unsafe { libc::fcntl(LEAKED_FD, libc::F_GETFD) } < 0)
+    });
+    assert_eq!(code, 0, "descriptor {LEAKED_FD} was closed");
 }
 
 #[test]

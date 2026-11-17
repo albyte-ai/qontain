@@ -1389,6 +1389,7 @@ dependencies = [
  "rstest",
  "seccompiler",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

@@ -56,7 +56,7 @@ fn write_coverage() {
     // ignores a pattern equal to the one it has: set the same file with
     // one more '/' before its name, or this process would write its
     // parent's file, which the parent's own write at exit then replaces.
-    static mut PATTERN: [u8; 4096] = [0; 4096];
+    static mut PATTERN: [u8; PROFILE_PATTERN_CAPACITY] = [0; PROFILE_PATTERN_CAPACITY];
     // SAFETY: every -C instrument-coverage build links the profiler runtime
     // that defines both; getenv returns a NUL-terminated string or null.
     // Only this single-threaded forked process touches PATTERN. None of it
@@ -67,18 +67,34 @@ fn write_coverage() {
         if !pattern.is_null() {
             let original = std::ffi::CStr::from_ptr(pattern).to_bytes();
             let buffer = &mut *std::ptr::addr_of_mut!(PATTERN);
-            if let Some(slash) = original.iter().rposition(|&b| b == b'/')
-                && original.len() + 2 <= buffer.len()
-            {
-                buffer[..=slash].copy_from_slice(&original[..=slash]);
-                buffer[slash + 1] = b'/';
-                buffer[slash + 2..original.len() + 1].copy_from_slice(&original[slash + 1..]);
-                buffer[original.len() + 1] = 0;
+            if write_child_profile_pattern(original, buffer) {
                 __llvm_profile_set_filename(buffer.as_ptr().cast());
             }
         }
         __llvm_profile_write_file();
     }
+}
+
+/// Room for the coverage profile pattern of a forked child.
+#[cfg(coverage)]
+const PROFILE_PATTERN_CAPACITY: usize = libc::PATH_MAX as usize;
+
+/// Write `original` into `buffer` with one more '/' before its file name,
+/// NUL-terminated. False, leaving `buffer` alone, if `original` has no '/'
+/// or the result does not fit.
+#[cfg(any(coverage, test))]
+fn write_child_profile_pattern(original: &[u8], buffer: &mut [u8]) -> bool {
+    let Some(slash) = original.iter().rposition(|&b| b == b'/') else {
+        return false;
+    };
+    if original.len() + 2 > buffer.len() {
+        return false;
+    }
+    buffer[..=slash].copy_from_slice(&original[..=slash]);
+    buffer[slash + 1] = b'/';
+    buffer[slash + 2..original.len() + 1].copy_from_slice(&original[slash + 1..]);
+    buffer[original.len() + 1] = 0;
+    true
 }
 
 /// A pipe whose ends are close-on-exec and closed on drop.
