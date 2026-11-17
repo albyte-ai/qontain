@@ -1,4 +1,5 @@
 use super::*;
+use rstest::rstest;
 
 #[test]
 fn port_args_are_parsed_and_validated_as_a_set() {
@@ -217,4 +218,48 @@ fn env_names_and_values_the_environment_cannot_hold_are_refused() {
         .to_string();
         assert!(err.contains(message), "{env}: {err}");
     }
+}
+
+#[rstest]
+#[case::read_only("/h:/c:ro", "/h:/c:ro")]
+#[case::explicit_read_write("/h:/c:rw", "/h:/c:rw")]
+#[case::default_mode("/h:/c", "/h:/c:rw")]
+#[case::same_path("/data", "/data:/data:rw")]
+fn a_volume_mount_prints_as_host_container_and_mode(#[case] volume: &str, #[case] shown: &str) {
+    let mount = VolumeMount::parse(volume).unwrap();
+    assert_eq!(mount.to_string(), shown);
+    assert_eq!(VolumeMount::parse(shown).unwrap(), mount);
+}
+
+fn spec_with(tail: &str) -> AgentSpec {
+    AgentSpec::parse(&format!(
+        "name: a\nversion: \"1\"\nruntime:\n  base: alpine:3.22\nmodel: none\nentrypoint: run.sh\n{tail}"
+    ))
+    .unwrap()
+}
+
+#[rstest]
+#[case::nothing("", None)]
+#[case::a_budget_alone("budget: {max_tokens: 10}\n", None)]
+#[case::hosts_only(
+    "permissions:\n  network:\n    outbound: [api.anthropic.com]\n",
+    Some("outbound hosts [api.anthropic.com], tools [], budget none")
+)]
+#[case::tools_only(
+    "tools: [search]\nbudget: {max_tokens: 10}\n",
+    Some("outbound hosts [], tools [search], budget {max_tokens=10, on_exceed=stop}")
+)]
+#[case::restricted_host(
+    "permissions:\n  network:\n    outbound: [{host: api.github.com, methods: [GET]}]\n",
+    Some("outbound hosts [api.github.com (restricted)], tools [], budget none")
+)]
+#[case::tools_from_both_lists(
+    "tools: [search, fetch]\npermissions:\n  tools_allowed: [fetch, calc]\n",
+    Some("outbound hosts [], tools [search, fetch, calc], budget none")
+)]
+fn requested_grants_name_the_hosts_tools_and_budget_an_operator_would_grant(
+    #[case] tail: &str,
+    #[case] grants: Option<&str>,
+) {
+    assert_eq!(spec_with(tail).requested_grants().as_deref(), grants);
 }
