@@ -50,10 +50,5 @@ impl RuntimePaths {
     }
 }
 
-/// The OCI image cache under `$HOME`.
-pub fn dirs_for_store() -> anyhow::Result<PathBuf> {
-    Ok(RuntimePaths::from_home()?.images())
-}
-
 #[cfg(test)]
 mod tests;

@@ -135,10 +135,19 @@ fn two_host_ports_for_one_guest_port_get_their_own_sockets() {
             &run.join("vsock/port-8081.sock")
         ]
     );
-    assert_eq!(plan.vsock.len(), 2);
-    assert!(
-        plan.helper_args
-            .ends_with(&["--exec".to_string(), "a".to_string()])
+    let vsock_ports: Vec<u32> = plan.vsock.iter().map(|v| v.port).collect();
+    let (first, second) = (PUBLISH_VSOCK_BASE, PUBLISH_VSOCK_BASE + 1);
+    assert_eq!(vsock_ports, [first, second]);
+    assert_eq!(
+        plan.helper_args,
+        [
+            "--publish".to_string(),
+            format!("{first}:80"),
+            "--publish".to_string(),
+            format!("{second}:80"),
+            "--exec".to_string(),
+            "a".to_string()
+        ]
     );
 }
 

@@ -67,6 +67,33 @@ async fn teardown_removes_the_container_before_the_firewall_and_the_network_last
     assert_eq!(log.events(), TEARDOWN_ORDER);
 }
 
+#[rstest]
+#[case::only_the_guard(true, false, "firewall guard")]
+#[case::only_the_rules(false, true, "firewall")]
+#[tokio::test]
+async fn a_lone_firewall_part_is_released_before_the_network_goes(
+    #[case] guard: bool,
+    #[case] rules: bool,
+    #[case] released: &'static str,
+) {
+    let log = Arc::new(Log::default());
+    let firewall_part =
+        || -> Option<Box<dyn Send>> { Some(Box::new(Released(log.clone(), released))) };
+    DockerParts {
+        container: Some("c1".into()),
+        network: Some("qontain-w".into()),
+        firewall_guard: guard.then(firewall_part).flatten(),
+        firewall: rules.then(firewall_part).flatten(),
+        ..Default::default()
+    }
+    .teardown(&FakeDocker(log.clone()))
+    .await;
+    assert_eq!(
+        log.events(),
+        ["container c1", released, "network qontain-w"]
+    );
+}
+
 #[tokio::test]
 async fn a_defused_guard_leaves_the_agent_running() {
     let log = Arc::new(Log::default());
