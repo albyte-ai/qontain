@@ -2,6 +2,7 @@ mod common;
 
 use common::state_fixture;
 use qontain::state::events::{Event, EventKind, EventLog, Outcome};
+use rstest::rstest;
 
 #[test]
 fn append_and_read_roundtrip() {
@@ -414,6 +415,95 @@ fn past_the_byte_cap_bodies_are_dropped_and_metadata_kept() {
         1
     );
     assert!(events.last().unwrap().detail.get("request_body").is_none());
+}
+
+fn truncation_notices(path: &std::path::PathBuf) -> Vec<Event> {
+    EventLog::read_at(path)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == EventKind::RecorderTruncated)
+        .collect()
+}
+
+fn append_body(log: &EventLog, body: &str) {
+    log.append(
+        EventKind::Egress,
+        Outcome::Ok,
+        "a",
+        serde_json::json!({ "request_body": body }),
+    );
+}
+
+#[rstest]
+#[case::exactly_at_the_cap(0, true)]
+#[case::one_byte_over_the_cap(1, false)]
+fn a_body_is_kept_up_to_the_byte_cap(#[case] over: u64, #[case] kept: bool) {
+    let body = "x".repeat(100);
+    let size = serde_json::to_vec(&serde_json::json!({ "outcome": "ok", "request_body": body }))
+        .unwrap()
+        .len() as u64;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("run-edge.jsonl");
+    let log = EventLog::create_at("run-edge", path.clone())
+        .unwrap()
+        .with_max_bytes(size - over);
+    append_body(&log, &body);
+    let last = EventLog::read_at(&path).unwrap().pop().unwrap();
+    assert_eq!(last.detail.get("request_body").is_some(), kept);
+    assert_eq!(truncation_notices(&path).is_empty(), kept);
+}
+
+#[test]
+fn events_without_bodies_never_reach_the_byte_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("run-meta.jsonl");
+    let log = EventLog::create_at("run-meta", path.clone())
+        .unwrap()
+        .with_max_bytes(1);
+    for i in 0..3 {
+        log.append(
+            EventKind::Egress,
+            Outcome::Ok,
+            "a",
+            serde_json::json!({ "n": i }),
+        );
+    }
+    assert!(truncation_notices(&path).is_empty());
+    assert_eq!(EventLog::read_at(&path).unwrap().len(), 3);
+}
+
+#[test]
+fn bodies_are_recorded_under_the_default_cap_also_after_reopening() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("run-default.jsonl");
+    append_body(
+        &EventLog::create_at("run-default", path.clone()).unwrap(),
+        "first",
+    );
+    append_body(
+        &EventLog::create_at("run-default", path.clone()).unwrap(),
+        "second",
+    );
+    let bodies: Vec<_> = EventLog::read_at(&path)
+        .unwrap()
+        .iter()
+        .map(|e| e.detail["request_body"].clone())
+        .collect();
+    assert_eq!(bodies, ["first", "second"]);
+}
+
+#[test]
+fn the_newline_ending_a_cut_off_line_counts_toward_the_byte_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("run-torn.jsonl");
+    let fragment = "{\"seq\": 0, \"cut";
+    std::fs::write(&path, fragment).unwrap();
+    let log = EventLog::create_at("run-torn", path.clone())
+        .unwrap()
+        .with_max_bytes(1);
+    append_body(&log, "x");
+    let notices = truncation_notices(&path);
+    assert_eq!(notices[0].detail["bytes"], fragment.len() as u64 + 1);
 }
 
 #[cfg(target_os = "linux")]

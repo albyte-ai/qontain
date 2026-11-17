@@ -61,9 +61,7 @@ pub trait BudgetStore: Send + Sync {
 
     /// Whether egress is admitted against an aggregate cost ceiling, so
     /// every agent's requests are reserved, budgeted or not.
-    fn has_ceiling(&self) -> bool {
-        false
-    }
+    fn has_ceiling(&self) -> bool;
 
     fn refresh_egress(&self, agent: &str, id: ReservationId) -> bool;
 
@@ -235,11 +233,6 @@ impl Limits {
             cost: fields[1].parse().ok(),
             tool_calls: fields[2].parse().ok(),
         }
-    }
-
-    /// Whether no limit is set.
-    pub fn is_empty(&self) -> bool {
-        *self == Limits::default()
     }
 }
 

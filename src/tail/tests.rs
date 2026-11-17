@@ -1,4 +1,4 @@
-use super::{last_lines, last_lines_and_end};
+use super::{CHUNK_BYTES, last_lines, last_lines_and_end};
 use rstest::rstest;
 
 fn file_with(content: &str) -> (tempfile::TempDir, std::path::PathBuf) {
@@ -36,6 +36,13 @@ fn a_long_file_is_read_back_from_its_end() {
         ["line 9998", "line 9999"]
     );
     assert_eq!(last_lines(&path, 20_000, u64::MAX).unwrap().len(), 10_000);
+}
+
+#[test]
+fn a_last_line_longer_than_one_read_is_returned_whole() {
+    let long = "x".repeat(CHUNK_BYTES as usize + 1);
+    let (_dir, path) = file_with(&format!("first\n{long}\n"));
+    assert_eq!(last_lines(&path, 1, u64::MAX).unwrap(), [long]);
 }
 
 #[rstest]

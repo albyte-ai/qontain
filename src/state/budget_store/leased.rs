@@ -17,7 +17,9 @@ use super::{
 };
 use crate::spec::Budget;
 use crate::state::clock::now_ms;
-use crate::state::usage::{RESERVATION_TTL_MS, ReservationId, UsageStore, next_reservation_id};
+use crate::state::usage::{
+    RESERVATION_TTL_MS, ReservationId, UsageStore, is_live, next_reservation_id,
+};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -130,9 +132,9 @@ struct AgentLease {
 impl AgentLease {
     fn reserved(&mut self, now_ms: u64) -> Amounts {
         self.egress
-            .retain(|_, (_, created)| now_ms.saturating_sub(*created) < RESERVATION_TTL_MS);
+            .retain(|_, (_, created)| is_live(*created, now_ms, RESERVATION_TTL_MS));
         self.tools
-            .retain(|_, created| now_ms.saturating_sub(*created) < RESERVATION_TTL_MS);
+            .retain(|_, created| is_live(*created, now_ms, RESERVATION_TTL_MS));
         let mut held = Amounts {
             tool_calls: self.tools.len() as u64,
             ..Amounts::default()
@@ -608,7 +610,7 @@ impl BudgetStore for LeasedBudgets {
         let mut held = false;
         self.shared.each_lease(agent, |_, lease, fleet| {
             if let Some((_, created)) = lease.egress.get_mut(&id.0)
-                && now.saturating_sub(*created) < RESERVATION_TTL_MS
+                && is_live(*created, now, RESERVATION_TTL_MS)
             {
                 *created = now;
                 held |= !fleet;
@@ -702,3 +704,6 @@ impl BudgetStore for LeasedBudgets {
         self.shared.wake.notify_one();
     }
 }
+
+#[cfg(test)]
+mod tests;

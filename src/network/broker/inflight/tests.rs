@@ -56,6 +56,10 @@ impl BudgetStore for RefreshCounter {
         unreachable!("the refresher never reserves")
     }
 
+    fn has_ceiling(&self) -> bool {
+        false
+    }
+
     fn refresh_egress(&self, agent: &str, id: ReservationId) -> bool {
         assert_eq!((agent, id), (AGENT, ID));
         self.refreshes.fetch_add(1, Ordering::SeqCst) < self.known

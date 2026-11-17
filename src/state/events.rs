@@ -89,21 +89,9 @@ impl std::ops::Deref for EventKind {
     }
 }
 
-impl PartialEq<str> for EventKind {
-    fn eq(&self, other: &str) -> bool {
-        self.as_str() == other
-    }
-}
-
 impl PartialEq<&str> for EventKind {
     fn eq(&self, other: &&str) -> bool {
         self.as_str() == *other
-    }
-}
-
-impl PartialEq<String> for EventKind {
-    fn eq(&self, other: &String) -> bool {
-        self.as_str() == other
     }
 }
 

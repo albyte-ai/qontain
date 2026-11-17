@@ -136,6 +136,12 @@ struct Reservation {
 /// relaying, so a long stream keeps its reservation.
 pub(crate) const RESERVATION_TTL_MS: u64 = 10 * 60 * 1000;
 
+/// Whether a reservation made or last refreshed at `created_ms` still
+/// counts at `now_ms`.
+pub(crate) fn is_live(created_ms: u64, now_ms: u64, ttl_ms: u64) -> bool {
+    now_ms.saturating_sub(created_ms) < ttl_ms
+}
+
 /// Handle for one reservation; release or commit exactly that one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReservationId(pub(crate) u64);
@@ -242,7 +248,7 @@ impl LedgerState {
         };
         let mut expired = 0.0;
         bucket.retain(|_, r| {
-            let live = now.saturating_sub(r.created_ms) < ttl_ms;
+            let live = is_live(r.created_ms, now, ttl_ms);
             if !live {
                 expired = finite_sum(expired, r.cost);
             }
@@ -322,7 +328,7 @@ impl LedgerState {
 
     fn live_tool_reservations(&mut self, agent: &str, now: u64, ttl_ms: u64) -> u64 {
         let bucket = self.tools.entry(agent.to_string()).or_default();
-        bucket.retain(|_, created| now.saturating_sub(*created) < ttl_ms);
+        bucket.retain(|_, created| is_live(*created, now, ttl_ms));
         bucket.len() as u64
     }
 }
@@ -779,7 +785,7 @@ impl UsageStore {
         let ttl = self.reservation_ttl_ms;
         let mut state = self.ledger.state();
         match state.egress.get_mut(agent).and_then(|b| b.get_mut(&id.0)) {
-            Some(r) if now.saturating_sub(r.created_ms) < ttl => {
+            Some(r) if is_live(r.created_ms, now, ttl) => {
                 r.created_ms = now;
                 true
             }

@@ -304,6 +304,24 @@ fn current_and_v0_usage_load() {
 }
 
 #[test]
+fn a_preloaded_store_answers_from_the_file_without_reading_it_again() {
+    let (_dir, path) = copy_state_fixture("current/usage.json");
+    let usage = UsageStore::with_path(path).unwrap();
+    usage.preload().unwrap();
+    assert_eq!(usage.current("researcher").total_tokens(), 15900);
+}
+
+#[test]
+fn each_metered_response_in_a_period_counts_as_a_request() {
+    let (store, _dir) = store();
+    let day = qontain::spec::BudgetPeriod::Day;
+    store.record_period("agent", day, 10, 5, 0.01);
+    store.record_period("agent", day, 10, 5, 0.01);
+    let usage = store.current_period("agent", day);
+    assert_eq!((usage.requests, usage.total_tokens()), (2, 30));
+}
+
+#[test]
 fn usage_written_today_is_read_back_by_a_fresh_store() {
     let (_dir, path) = copy_state_fixture("v0/usage.json");
     let usage = UsageStore::with_path(path.clone()).unwrap();
