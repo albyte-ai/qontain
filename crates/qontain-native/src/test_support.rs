@@ -10,14 +10,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Exit status of a child whose user namespace could not be set up.
 pub const NO_USER_NAMESPACE: i32 = 99;
+/// Exit status of a child that panicked, as a Rust program's.
+pub const PANICKED: i32 = 101;
 
 /// Fork, run `child` (async-signal-safe calls only, no allocation) and
-/// return its exit status, shell style.
+/// return its exit status, shell style. A panic would otherwise unwind
+/// into the forked copy of the test harness, which then exits 0.
 pub fn in_child(child: impl FnOnce() -> i32) -> i32 {
     // SAFETY: the child only runs `child`, which makes async-signal-safe
     // calls, and then exits.
     match unsafe { libc::fork() } {
-        0 => child::exit_now(child()),
+        0 => child::exit_now(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(child)).unwrap_or(PANICKED),
+        ),
         pid if pid > 0 => wait(pid),
         _ => panic!("fork failed: {}", std::io::Error::last_os_error()),
     }
