@@ -24,6 +24,19 @@ fn the_body_ceiling_is_a_positive_number_of_bytes_or_the_default(
     assert_eq!(max_body_bytes_from(value), ceiling);
 }
 
+#[rstest]
+#[case::unset(None, false)]
+#[case::enabled(Some("1"), true)]
+#[case::disabled(Some("0"), false)]
+#[case::empty(Some(""), false)]
+#[case::anything_else(Some("yes"), false)]
+fn only_enabling_the_recorder_requirement_requires_a_recorder(
+    #[case] value: Option<&str>,
+    #[case] required: bool,
+) {
+    assert_eq!(recorder_required_from(value), required);
+}
+
 #[tokio::test]
 async fn a_denial_is_a_json_error_of_the_broker_whatever_its_message() {
     const MESSAGE: &str = "quote \" and \\ backslash";

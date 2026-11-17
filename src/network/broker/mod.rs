@@ -151,6 +151,12 @@ pub fn max_body_bytes_from(value: Option<&str>) -> usize {
         .unwrap_or(DEFAULT_MAX_BODY_BYTES)
 }
 
+/// Whether `QONTAIN_RECORDER_REQUIRED` makes the recorder required: only
+/// when it is [`ENABLED`].
+fn recorder_required_from(value: Option<&str>) -> bool {
+    value == Some(ENABLED)
+}
+
 /// Everything the request handlers share.
 struct BrokerState {
     attribution: attribution::Attribution,
@@ -343,7 +349,9 @@ impl EgressBroker {
                 tunnels: Arc::default(),
                 tunnel_idle: proxy::DEFAULT_TUNNEL_IDLE,
                 tunnel_max: proxy::DEFAULT_TUNNEL_MAX,
-                recorder_required: std::env::var(RECORDER_REQUIRED_ENV).is_ok_and(|v| v == ENABLED),
+                recorder_required: recorder_required_from(
+                    std::env::var(RECORDER_REQUIRED_ENV).ok().as_deref(),
+                ),
                 rates: rate::RateLimits::default(),
                 prices: Arc::default(),
                 resolve_overrides: Vec::new(),
