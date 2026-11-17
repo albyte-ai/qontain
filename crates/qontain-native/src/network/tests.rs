@@ -366,6 +366,56 @@ fn forwarding_already_on_is_left_as_it_is() {
     );
 }
 
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// What `f` logs, as text. Only reliable in a test that runs alone: a
+/// thread that reaches a log call site first, while no subscriber exists,
+/// can leave it cached as disabled.
+fn logs_of(f: impl FnOnce()) -> String {
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, f);
+    String::from_utf8(captured.0.lock().unwrap().clone()).unwrap()
+}
+
+#[test]
+fn a_host_interface_turned_on_for_forwarding_is_warned_about_and_the_veth_is_not() {
+    if !is_alone() {
+        return passes_alone(
+            "a_host_interface_turned_on_for_forwarding_is_warned_about_and_the_veth_is_not",
+            &[],
+        );
+    }
+    let host = FakeHost::new();
+    host.set(&format!("{IPV4_CONF}/{}/forwarding", veth()), "0");
+    host.set(&format!("{IPV4_CONF}/{EGRESS}/forwarding"), "0");
+    let logs = logs_of(|| {
+        enable_forwarding(&host, &veth(), &[Ipv4Cidr::parse("1.2.3.0/24").unwrap()]).unwrap();
+    });
+    let warnings: Vec<&str> = logs.lines().filter(|l| l.contains("WARN")).collect();
+    assert_eq!(warnings.len(), 1, "{logs}");
+    assert!(
+        warnings[0].contains(&format!("interface={EGRESS}")),
+        "{logs}"
+    );
+}
+
 #[test]
 fn a_forwarding_switch_that_cannot_be_read_is_an_error() {
     let host = FakeHost::new();
@@ -633,4 +683,96 @@ fn a_missing_ip6tables_is_told_apart_from_a_failing_one() {
     assert!(!tool_missing(&host, Family::V6));
     host.state().ip6tables_missing = true;
     assert!(tool_missing(&host, Family::V6));
+}
+
+/// Set in the copy of this binary [`passes_alone`] starts.
+const ALONE_ENV: &str = "QONTAIN_NETWORK_TEST_ALONE";
+/// `unshare` and its arguments for a new user namespace, where this user is
+/// root, with a network namespace of its own.
+const OWN_NETWORK: [&str; 4] = ["unshare", "--user", "--map-root-user", "--net"];
+/// The other end of the veth a test makes.
+const PEER: &str = "qtest-peer";
+/// A dummy interface a test routes over.
+const DUMMY: &str = "qtest0";
+/// A /24 a test routes over [`DUMMY`], and the range that contains it.
+const ROUTED: &str = "10.77.5.0/24";
+const RANGE_WITH_ROUTED: &str = "10.77.0.0/16";
+
+/// Whether this process is the copy [`passes_alone`] started.
+fn is_alone() -> bool {
+    std::env::var_os(ALONE_ENV).is_some()
+}
+
+/// Run the test `name` of this module alone in a copy of this binary,
+/// started through `launcher` (a program and its arguments, or nothing),
+/// and fail unless it passes there.
+fn passes_alone(name: &str, launcher: &[&str]) {
+    let binary = std::env::current_exe().unwrap();
+    let mut command = match launcher {
+        [] => Command::new(&binary),
+        [program, args @ ..] => {
+            let mut command = Command::new(program);
+            command.args(args).arg(&binary);
+            command
+        }
+    };
+    let output = command
+        .args(["--exact", &format!("network::tests::{name}")])
+        .env(ALONE_ENV, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}{stderr}"
+    );
+}
+
+/// [`passes_alone`] in a network namespace of the test's own, or skip if
+/// `unshare` cannot make one here.
+fn passes_in_a_network_of_its_own(name: &str) {
+    let probe = Command::new(OWN_NETWORK[0])
+        .args(&OWN_NETWORK[1..])
+        .arg("true")
+        .status();
+    if !probe.is_ok_and(|status| status.success()) {
+        eprintln!("SKIP: unshare cannot make an unprivileged network namespace here");
+        return;
+    }
+    passes_alone(name, &OWN_NETWORK);
+}
+
+#[test]
+fn an_orphaned_veth_on_the_host_is_found_and_removed() {
+    if !is_alone() {
+        return passes_in_a_network_of_its_own("an_orphaned_veth_on_the_host_is_found_and_removed");
+    }
+    let veth = veth_host_name(NAME);
+    let made = ["link", "add", &veth, "type", "veth", "peer", "name", PEER];
+    run(&System, "ip", &made).unwrap();
+    assert!(cleanup_orphaned_veth(NAME));
+    assert!(run(&System, "ip", &["link", "show", &veth]).is_err());
+}
+
+#[test]
+fn a_range_the_host_routes_elsewhere_is_refused() {
+    if !is_alone() {
+        return passes_in_a_network_of_its_own("a_range_the_host_routes_elsewhere_is_refused");
+    }
+    let commands: [&[&str]; 3] = [
+        &["link", "add", DUMMY, "type", "dummy"],
+        &["link", "set", DUMMY, "up"],
+        &["route", "add", ROUTED, "dev", DUMMY],
+    ];
+    for args in commands {
+        run(&System, "ip", args).unwrap();
+    }
+    let error = AgentRange::parse(RANGE_WITH_ROUTED)
+        .unwrap()
+        .check_host_routes()
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("overlaps the host route"), "{error}");
+    AgentRange::default().check_host_routes().unwrap();
 }
