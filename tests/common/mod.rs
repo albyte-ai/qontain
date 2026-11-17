@@ -93,11 +93,24 @@ impl Sandbox {
 
     /// Record one running agent in `~/.qontain/state.json`.
     pub fn register_agent(&self, name: &str, pid: u32, started_at: &str) -> PathBuf {
-        let state = serde_json::json!({"agents": {format!("id-{name}"): {
-            "id": format!("id-{name}"), "name": name, "image": "i", "pid": pid,
-            "ports": [], "started_at": started_at, "isolation": "native",
-            "cgroup_path": null, "container_ip": null,
-        }}});
+        self.register_agents(&[(name, pid)], started_at)
+    }
+
+    /// Record running agents, by name and pid, in `~/.qontain/state.json`.
+    pub fn register_agents(&self, agents: &[(&str, u32)], started_at: &str) -> PathBuf {
+        let agents: serde_json::Map<String, serde_json::Value> = agents
+            .iter()
+            .map(|&(name, pid)| {
+                let id = format!("id-{name}");
+                let agent = serde_json::json!({
+                    "id": id, "name": name, "image": "i", "pid": pid,
+                    "ports": [], "started_at": started_at, "isolation": "native",
+                    "cgroup_path": null, "container_ip": null,
+                });
+                (id, agent)
+            })
+            .collect();
+        let state = serde_json::json!({ "agents": agents });
         self.write_state("state.json", &state.to_string())
     }
 

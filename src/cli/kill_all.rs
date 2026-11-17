@@ -2,6 +2,9 @@ use super::supervisors::{self, Stopped};
 use clap::Args;
 use std::time::Duration;
 
+/// What the user types to confirm.
+const CONSENT: &str = "yes";
+
 #[derive(Args)]
 pub struct KillAllArgs {
     /// Skip the confirmation prompt (required when stdin is not a terminal)
@@ -101,11 +104,16 @@ fn confirm() -> anyhow::Result<()> {
     if !std::io::stdin().is_terminal() {
         anyhow::bail!("stdin is not a terminal, so kill-all cannot ask for confirmation; pass -y");
     }
-    print!("Type 'yes' to proceed: ");
+    print!("Type '{CONSENT}' to proceed: ");
     std::io::stdout().flush().ok();
+    read_consent(&mut std::io::stdin().lock())
+}
+
+/// Succeed only if the next line of `input` is [`CONSENT`].
+fn read_consent(input: &mut impl std::io::BufRead) -> anyhow::Result<()> {
     let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    if line.trim() != "yes" {
+    input.read_line(&mut line)?;
+    if line.trim() != CONSENT {
         anyhow::bail!("aborted; nothing was stopped");
     }
     Ok(())
