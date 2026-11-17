@@ -1,4 +1,5 @@
 use super::*;
+use rstest::rstest;
 
 fn credential(yaml: &str) -> CredentialSpec {
     serde_yaml::from_str(yaml).unwrap()
@@ -8,39 +9,64 @@ fn map(yaml: &str) -> CredentialMap {
     serde_yaml::from_str(yaml).unwrap()
 }
 
+const BEDROCK_HOST: &str = "bedrock-runtime.us-east-1.amazonaws.com";
+
+#[rstest]
+#[case::the_host_names_a_region("{sigv4: {service: bedrock}}", BEDROCK_HOST)]
+#[case::an_explicit_region("{sigv4: {service: bedrock, region: eu-west-1}}", "proxy.example")]
+fn sigv4_credentials_with_a_signing_name_and_region_are_accepted(
+    #[case] yaml: &str,
+    #[case] host: &str,
+) {
+    credential(yaml).validate(host).unwrap();
+}
+
+#[rstest]
+#[case::no_region("{sigv4: {service: bedrock}}", "proxy.example", "needs a region")]
+#[case::uppercase_service("{sigv4: {service: Bedrock}}", BEDROCK_HOST, "signing name")]
+#[case::spaced_region(
+    "{sigv4: {service: bedrock, region: \"us east\"}}",
+    BEDROCK_HOST,
+    "not a region"
+)]
+#[case::with_a_header(
+    "{header: x, sigv4: {service: bedrock}}",
+    BEDROCK_HOST,
+    "takes no header"
+)]
+#[case::with_a_scheme(
+    "{scheme: Bearer, sigv4: {service: bedrock}}",
+    BEDROCK_HOST,
+    "takes no header"
+)]
+#[case::with_from_env(
+    "{from_env: K, sigv4: {service: bedrock}}",
+    BEDROCK_HOST,
+    "takes no header"
+)]
+#[case::with_from_file(
+    "{from_file: /f, sigv4: {service: bedrock}}",
+    BEDROCK_HOST,
+    "takes no header"
+)]
+#[case::empty_variable_name(
+    "{sigv4: {service: bedrock, from_env: {access_key_id: \"\"}}}",
+    BEDROCK_HOST,
+    "not a variable name"
+)]
+#[case::neither_header_nor_sigv4("{from_env: K}", BEDROCK_HOST, "set header")]
+fn sigv4_credentials_that_cannot_sign_are_refused(
+    #[case] yaml: &str,
+    #[case] host: &str,
+    #[case] message: &str,
+) {
+    let err = credential(yaml).validate(host).unwrap_err().to_string();
+    assert!(err.contains(message), "{yaml}: {err}");
+}
+
 #[test]
-fn sigv4_credentials_are_validated_and_resolved_from_the_environment() {
-    let host = "bedrock-runtime.us-east-1.amazonaws.com";
-    credential("{sigv4: {service: bedrock}}")
-        .validate(host)
-        .unwrap();
-    for (yaml, on, needle) in [
-        (
-            "{sigv4: {service: bedrock}}",
-            "proxy.example",
-            "needs a region",
-        ),
-        ("{sigv4: {service: Bedrock}}", host, "signing name"),
-        (
-            "{sigv4: {service: bedrock, region: \"us east\"}}",
-            host,
-            "not a region",
-        ),
-        (
-            "{header: x, sigv4: {service: bedrock}}",
-            host,
-            "takes no header",
-        ),
-        (
-            "{sigv4: {service: bedrock, from_env: {access_key_id: \"\"}}}",
-            host,
-            "not a variable name",
-        ),
-        ("{from_env: K}", host, "set header"),
-    ] {
-        let err = credential(yaml).validate(on).unwrap_err().to_string();
-        assert!(err.contains(needle), "{yaml}: {err}");
-    }
+fn sigv4_credentials_are_resolved_from_the_environment() {
+    let host = BEDROCK_HOST;
     let typo = serde_yaml::from_str::<CredentialSpec>("{sigv4: {service: s, regin: x}}");
     assert!(typo.unwrap_err().to_string().contains("regin"));
 
@@ -68,8 +94,16 @@ fn sigv4_credentials_are_validated_and_resolved_from_the_environment() {
         ("us-east-1", "bedrock")
     );
     assert_eq!(aws.session_token.as_deref(), Some("token-value-1"));
-    let shown = format!("{resolved:?}{aws:?}");
-    assert!(!shown.contains("secret-value-1") && !shown.contains("token-value-1"));
+    assert_eq!(
+        format!("{aws:?}"),
+        "ResolvedSigV4 { region: \"us-east-1\", service: \"bedrock\", keys: \"<redacted>\" }"
+    );
+    assert!(!format!("{resolved:?}").contains("secret-value-1"));
+    let err = credential("{sigv4: {service: bedrock}}")
+        .resolve(host)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("has no header value"), "{err}");
     assert_eq!(
         credential_env_conflicts(&map(&spec), [secret, "MODE"]),
         [secret]
@@ -177,8 +211,23 @@ fn secrets_resolve_from_the_environment_or_a_file_and_never_appear_in_errors() {
         .resolve("h")
         .unwrap_err()
         .to_string();
-    assert!(err.contains("cannot carry"), "{err}");
+    assert!(
+        err.contains("environment variable QONTAIN_TEST_CREDENTIAL_BAD holds characters a header cannot carry"),
+        "{err}"
+    );
     assert!(!err.contains("sk-secret-line"), "{err}");
+
+    let blank = "QONTAIN_TEST_CREDENTIAL_BLANK";
+    // SAFETY: as above.
+    unsafe { std::env::set_var(blank, " \n") };
+    let err = credential(&format!("{{header: x, from_env: {blank}}}"))
+        .resolve("h")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("environment variable QONTAIN_TEST_CREDENTIAL_BLANK is empty"),
+        "{err}"
+    );
 
     let empty = dir.path().join("empty");
     std::fs::write(&empty, "\n").unwrap();
@@ -186,7 +235,10 @@ fn secrets_resolve_from_the_environment_or_a_file_and_never_appear_in_errors() {
         .resolve("h")
         .unwrap_err()
         .to_string();
-    assert!(err.contains("is empty"), "{err}");
+    assert!(
+        err.contains(&format!("file {} is empty", empty.display())),
+        "{err}"
+    );
     let err = credential("{header: x, from_file: /nonexistent/qontain-key}")
         .resolve("h")
         .unwrap_err()
@@ -199,7 +251,44 @@ fn secrets_resolve_from_the_environment_or_a_file_and_never_appear_in_errors() {
     .unwrap();
     assert_eq!(resolved[0].host, "api.example.com");
     assert_eq!(resolved[0].header, "x-key");
-    assert!(!format!("{resolved:?}").contains("sk-from-env"));
+    assert_eq!(
+        format!("{resolved:?}"),
+        "[ResolvedCredential { host: \"api.example.com\", header: \"x-key\", value: \"<redacted>\" }]"
+    );
+}
+
+#[test]
+fn a_blank_aws_key_is_refused_rather_than_signed_with() {
+    let (id, secret) = (
+        "QONTAIN_TEST_SIGV4_BLANK_ID",
+        "QONTAIN_TEST_SIGV4_BLANK_SECRET",
+    );
+    // SAFETY: the variable names are unique to this test.
+    unsafe {
+        std::env::set_var(id, "  ");
+        std::env::set_var(secret, "secret-value-2");
+    }
+    let spec = format!(
+        "{BEDROCK_HOST}: {{sigv4: {{service: bedrock, from_env: {{access_key_id: {id}, secret_access_key: {secret}}}}}}}"
+    );
+    let err = resolve_credentials(&map(&spec)).unwrap_err().to_string();
+    assert!(err.contains(&format!("{id} is not set")), "{err}");
+}
+
+#[rstest]
+#[case::no_source("h: {header: x}", "credential for h: set from_env or from_file")]
+#[case::invalid_host("\"a b\": {header: x, from_env: K}", "not a valid host name")]
+#[case::host_with_a_port("\"h:443\": {header: x, from_env: K}", "must not have a port")]
+fn credential_shapes_are_checked_without_an_allowlist(#[case] yaml: &str, #[case] message: &str) {
+    let err = validate_credential_shapes(&map(yaml))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(message), "{yaml}: {err}");
+}
+
+#[test]
+fn a_well_formed_credential_passes_the_shape_check() {
+    validate_credential_shapes(&map("api.example.com: {header: x, from_env: K}")).unwrap();
 }
 
 #[test]

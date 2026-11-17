@@ -140,17 +140,19 @@ impl SigV4Spec {
     pub fn resolve(&self, host: &str) -> anyhow::Result<ResolvedSigV4> {
         let (id, secret, token, token_required) = self.vars();
         let read = |var: &str| -> anyhow::Result<Option<String>> {
-            match std::env::var_os(var) {
-                Some(v) if !v.is_empty() => v.into_string().map(Some).map_err(|_| {
-                    anyhow::anyhow!(
-                        "credential for {host}: environment variable {var} is not valid UTF-8"
-                    )
-                }),
-                _ => Ok(None),
-            }
+            let Some(value) = std::env::var_os(var) else {
+                return Ok(None);
+            };
+            let value = value.into_string().map_err(|_| {
+                anyhow::anyhow!(
+                    "credential for {host}: environment variable {var} is not valid UTF-8"
+                )
+            })?;
+            let value = value.trim();
+            Ok((!value.is_empty()).then(|| value.to_string()))
         };
         let required = |var: &str| -> anyhow::Result<String> {
-            read(var)?.map(|v| v.trim().to_string()).ok_or_else(|| {
+            read(var)?.ok_or_else(|| {
                 anyhow::anyhow!(
                     "credential for {host}: environment variable {var} is not set in qontain's \
                      environment (export it before starting the agent)"
@@ -160,7 +162,7 @@ impl SigV4Spec {
         let session_token = if token_required {
             Some(required(token)?)
         } else {
-            read(token)?.map(|v| v.trim().to_string())
+            read(token)?
         };
         Ok(ResolvedSigV4 {
             region: self
@@ -275,54 +277,43 @@ impl CredentialSpec {
     /// Errors name the source, never the secret.
     pub fn resolve(&self, host: &str) -> anyhow::Result<String> {
         self.validate(host)?;
-        let secret = match (&self.from_env, &self.from_file) {
-            (Some(var), _) => match std::env::var_os(var) {
-                Some(v) if !v.is_empty() => v.into_string().map_err(|_| {
+        let (secret, source) = match (&self.from_env, &self.from_file) {
+            (Some(var), _) => {
+                let value = std::env::var_os(var).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "credential for {host}: environment variable {var} is not set in qontain's \
+                         environment (export it before starting the agent)"
+                    )
+                })?;
+                let value = value.into_string().map_err(|_| {
                     anyhow::anyhow!(
                         "credential for {host}: environment variable {var} is not valid UTF-8"
                     )
-                })?,
-                _ => anyhow::bail!(
-                    "credential for {host}: environment variable {var} is not set in qontain's \
-                     environment (export it before starting the agent)"
-                ),
-            },
+                })?;
+                (value, format!("environment variable {var}"))
+            }
             (None, Some(path)) => {
                 let text = std::fs::read_to_string(path).map_err(|e| {
                     anyhow::anyhow!("credential for {host}: cannot read from_file {path}: {e}")
                 })?;
-                text.trim().to_string()
+                (text, format!("file {path}"))
             }
-            (None, None) => unreachable!("validated"),
+            (None, None) => anyhow::bail!(
+                "credential for {host}: a sigv4 credential signs requests and has no header value"
+            ),
         };
         let secret = secret.trim();
         if secret.is_empty() {
-            anyhow::bail!("credential for {host}: {} is empty", self.source());
+            anyhow::bail!("credential for {host}: {source} is empty");
         }
         let value = match &self.scheme {
             Some(scheme) => format!("{scheme} {secret}"),
             None => secret.to_string(),
         };
         if axum::http::HeaderValue::from_str(&value).is_err() {
-            anyhow::bail!(
-                "credential for {host}: {} holds characters a header cannot carry",
-                self.source()
-            );
+            anyhow::bail!("credential for {host}: {source} holds characters a header cannot carry");
         }
         Ok(value)
-    }
-
-    /// Where the secret comes from, for messages.
-    pub fn source(&self) -> String {
-        if let Some(sigv4) = &self.sigv4 {
-            let (id, secret, token, _) = sigv4.vars();
-            return format!("environment variables {id}, {secret} and {token}");
-        }
-        match (&self.from_env, &self.from_file) {
-            (Some(var), _) => format!("environment variable {var}"),
-            (None, Some(path)) => format!("file {path}"),
-            (None, None) => "no source".into(),
-        }
     }
 }
 

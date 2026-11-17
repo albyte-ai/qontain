@@ -81,7 +81,10 @@ fn nested_paths_in_errors() {
 #[test]
 fn true_schema_accepts_and_false_schema_rejects() {
     assert!(validate(&json!(true), &json!({"x": 1})).is_empty());
-    assert!(!validate(&json!(false), &json!({"x": 1})).is_empty());
+    assert_eq!(
+        validate(&json!(false), &json!({"x": 1})),
+        ["$: no value is allowed here"]
+    );
     let schema = json!({"type": "object", "properties": {"secret": false}});
     assert!(validate(&schema, &json!({"other": 1})).is_empty());
     assert!(!validate(&schema, &json!({"secret": 1})).is_empty());
@@ -112,26 +115,53 @@ fn additional_properties_false_and_schema() {
     assert!(!validate(&typed, &json!({"x": "one"})).is_empty());
 }
 
-#[test]
-fn length_range_and_count_bounds() {
-    let s = json!({"type": "string", "minLength": 2, "maxLength": 3});
-    assert!(!validate(&s, &json!("a")).is_empty());
-    assert!(validate(&s, &json!("ab")).is_empty());
-    assert!(
-        validate(&s, &json!("héé")).is_empty(),
-        "lengths count characters"
+#[rstest]
+#[case::shorter_than_min_length(json!({"minLength": 2}), json!("a"), false)]
+#[case::at_min_length(json!({"minLength": 2}), json!("ab"), true)]
+#[case::lengths_count_characters(json!({"maxLength": 3}), json!("héé"), true)]
+#[case::longer_than_max_length(json!({"maxLength": 3}), json!("abcd"), false)]
+#[case::below_minimum(json!({"minimum": 0}), json!(-0.1), false)]
+#[case::at_minimum(json!({"minimum": 0}), json!(0), true)]
+#[case::at_maximum(json!({"maximum": 1}), json!(1), true)]
+#[case::above_maximum(json!({"maximum": 1}), json!(2), false)]
+#[case::below_exclusive_minimum(json!({"exclusiveMinimum": 0}), json!(-1), false)]
+#[case::at_exclusive_minimum(json!({"exclusiveMinimum": 0}), json!(0), false)]
+#[case::above_exclusive_minimum(json!({"exclusiveMinimum": 0}), json!(0.5), true)]
+#[case::below_exclusive_maximum(json!({"exclusiveMaximum": 1}), json!(0.5), true)]
+#[case::at_exclusive_maximum(json!({"exclusiveMaximum": 1}), json!(1), false)]
+#[case::fewer_than_min_items(json!({"minItems": 1}), json!([]), false)]
+#[case::at_min_items(json!({"minItems": 1}), json!([1]), true)]
+#[case::at_max_items(json!({"maxItems": 2}), json!([1, 2]), true)]
+#[case::more_than_max_items(json!({"maxItems": 2}), json!([1, 2, 3]), false)]
+fn bounds_admit_their_limit_and_refuse_values_past_it(
+    #[case] schema: Value,
+    #[case] payload: Value,
+    #[case] is_valid: bool,
+) {
+    check(&schema).unwrap();
+    let errors = validate(&schema, &payload);
+    assert_eq!(
+        errors.is_empty(),
+        is_valid,
+        "{schema} {payload}: {errors:?}"
     );
-    assert!(!validate(&s, &json!("abcd")).is_empty());
+}
 
-    let n = json!({"minimum": 0, "maximum": 1, "exclusiveMaximum": 1});
-    assert!(validate(&n, &json!(0)).is_empty());
-    assert!(!validate(&n, &json!(-0.1)).is_empty());
-    assert!(!validate(&n, &json!(1)).is_empty());
-
-    let a = json!({"type": "array", "minItems": 1, "maxItems": 2});
-    assert!(!validate(&a, &json!([])).is_empty());
-    assert!(validate(&a, &json!([1, 2])).is_empty());
-    assert!(!validate(&a, &json!([1, 2, 3])).is_empty());
+#[rstest]
+#[case::boolean(json!(true), "boolean")]
+#[case::integer(json!(3), "integer")]
+#[case::negative_integer(json!(-3), "integer")]
+#[case::integer_above_i64(json!(u64::MAX), "integer")]
+#[case::fraction(json!(1.5), "number")]
+#[case::string(json!("x"), "string")]
+#[case::array(json!([]), "array")]
+#[case::object(json!({}), "object")]
+fn a_type_mismatch_names_the_type_received(#[case] payload: Value, #[case] received: &str) {
+    let errors = validate(&json!({"type": "null"}), &payload);
+    assert_eq!(
+        errors,
+        [format!("$: expected type 'null', got '{received}'")]
+    );
 }
 
 #[test]

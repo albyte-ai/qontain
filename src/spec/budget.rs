@@ -29,7 +29,7 @@ pub struct Budget {
     /// across runs, instead of per run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub period: Option<BudgetPeriod>,
-    #[serde(default = "default_action")]
+    #[serde(default)]
     pub on_exceed: BudgetAction,
 }
 
@@ -71,10 +71,6 @@ pub enum BudgetAction {
 /// In-flight egress requests allowed per budgeted agent when the budget
 /// does not set `max_concurrent_requests`.
 pub const DEFAULT_MAX_CONCURRENT_REQUESTS: u32 = 16;
-
-fn default_action() -> BudgetAction {
-    BudgetAction::Stop
-}
 
 impl Budget {
     /// The limits that are set, for showing to an operator:

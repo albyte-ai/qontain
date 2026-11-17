@@ -1,5 +1,10 @@
-use qontain::spec::AgentSpec;
+mod common {
+    pub mod logs;
+}
+
 use qontain::spec::agent::IsolationType;
+use qontain::spec::{AgentSpec, RecordMode};
+use rstest::rstest;
 
 /// A minimal valid Qontainfile with `tail` appended.
 fn spec(tail: &str) -> anyhow::Result<AgentSpec> {
@@ -404,6 +409,32 @@ fn image_specs_cannot_mount_host_paths_or_open_the_firewall() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("qontain pull"), "{err}");
+}
+
+#[rstest]
+#[case::metadata(Some("metadata"), true)]
+#[case::full(Some("full"), false)]
+#[case::unset(None, false)]
+fn an_image_cannot_choose_what_the_recorder_keeps_and_lowering_it_is_reported(
+    #[case] record: Option<&str>,
+    #[case] is_reported: bool,
+) {
+    let mut config = serde_json::json!({
+        "name": "imaged", "version": "1", "model": "none", "entrypoint": "agent.py",
+        "runtime": {"base": "alpine:3.22"},
+    });
+    if let Some(record) = record {
+        config["record"] = record.into();
+    }
+    let (logs, _logging) = common::logs::capture();
+    let spec = AgentSpec::from_image_config("imaged:1", config.to_string().as_bytes()).unwrap();
+    assert_eq!(spec.record, RecordMode::Full);
+    assert_eq!(
+        logs.lines_with("ignoring record: metadata").len(),
+        usize::from(is_reported),
+        "{}",
+        logs.text()
+    );
 }
 
 #[test]

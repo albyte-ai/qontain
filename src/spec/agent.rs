@@ -58,7 +58,7 @@ pub struct AgentSpec {
 #[serde(deny_unknown_fields)]
 pub struct RuntimeConfig {
     pub base: String,
-    #[serde(default = "default_isolation")]
+    #[serde(default)]
     pub isolation: IsolationType,
     #[serde(default)]
     pub resources: ResourceLimits,
@@ -83,10 +83,6 @@ impl IsolationType {
         }
         Ok(())
     }
-}
-
-fn default_isolation() -> IsolationType {
-    IsolationType::MicroVM
 }
 
 /// Memory, CPU and GPU given to an agent.

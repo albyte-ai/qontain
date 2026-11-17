@@ -1,4 +1,10 @@
+#[path = "common/runtime.rs"]
+mod runtime_fixtures;
+
 use qontain::spec::ComposeSpec;
+use qontain::spec::agent::IsolationType;
+use rstest::rstest;
+use runtime_fixtures::isolated_home;
 
 fn rejected(yaml: &str) -> String {
     match ComposeSpec::parse(yaml) {
@@ -305,10 +311,15 @@ agents:
     );
 }
 
-#[test]
-fn reject_agent_without_image() {
-    let err = rejected("agents:\n  broken:\n    ports: [\"8080:8080\"]\n");
-    assert!(err.contains("must specify 'image'"), "{err}");
+#[rstest]
+#[case::absent("    ports: [\"8080:8080\"]\n", "agent 'broken' must specify 'image'")]
+#[case::blank("    image: \"  \"\n", "agent 'broken' has an empty 'image'")]
+fn an_agent_without_an_image_is_refused_when_the_file_is_parsed(
+    #[case] service: &str,
+    #[case] message: &str,
+) {
+    let err = rejected(&format!("agents:\n  broken:\n{service}"));
+    assert_eq!(err, message);
 }
 
 #[test]
@@ -602,21 +613,25 @@ fn relative_volumes_resolve_against_the_compose_file() {
     );
 }
 
-#[test]
-fn a_relative_path_without_a_container_path_is_refused_not_made_absolute() {
+#[rstest]
+#[case::no_container_path("data", "must be absolute")]
+#[case::empty_container_path("data:", "must be absolute")]
+#[case::empty_host_path(":/data", "host path is empty")]
+fn a_volume_resolution_cannot_make_an_invalid_mount_valid(
+    #[case] volume: &str,
+    #[case] message: &str,
+) {
     let dir = tempfile::tempdir().unwrap();
-    for volume in ["data", "data:"] {
-        let file = dir.path().join("qontain-compose.yaml");
-        std::fs::write(
-            &file,
-            format!("agents:\n  a:\n    image: alpine:3.22\n    volumes: [\"{volume}\"]\n"),
-        )
-        .unwrap();
-        let err = ComposeSpec::from_file(file.to_str().unwrap())
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("must be absolute"), "{volume}: {err}");
-    }
+    let file = dir.path().join("qontain-compose.yaml");
+    std::fs::write(
+        &file,
+        format!("agents:\n  a:\n    image: alpine:3.22\n    volumes: [\"{volume}\"]\n"),
+    )
+    .unwrap();
+    let err = ComposeSpec::from_file(file.to_str().unwrap())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(message), "{volume}: {err}");
 }
 
 #[test]
@@ -737,4 +752,100 @@ fn every_compose_mistake_has_the_reviewed_message() {
         ));
     }
     insta::assert_snapshot!("parse_errors", report);
+}
+
+/// Compose resolves `image:` in the local agent image store first: a built
+/// image starts from its own spec with the compose fields on top, and its
+/// own grants are refused unless accepted.
+#[test]
+fn compose_starts_from_a_local_agent_image_and_applies_its_own_fields() {
+    let home = isolated_home();
+    let context = tempfile::tempdir().unwrap();
+    let file = context.path().join("Qontainfile.yaml");
+    std::fs::write(
+        &file,
+        "name: imaged\nversion: \"2.0\"\nruntime:\n  base: python:3.12-slim\n  isolation: microvm\n\
+         model: none\ntools: [search]\npermissions:\n  network:\n    outbound: [api.anthropic.com]\n\
+         budget:\n  max_tool_calls: 5\nentrypoint: agent.py\n",
+    )
+    .unwrap();
+    std::fs::write(context.path().join("agent.py"), "#!/usr/bin/env python3\n").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_qontain"))
+        .env("HOME", home)
+        .env("QONTAIN_MOCK_RUNTIME", "1")
+        .arg("build")
+        .arg("--file")
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let compose = ComposeSpec::parse(
+        "agents:\n  from-image:\n    image: imaged:2.0\n    budget: {max_tool_calls: 1}\n\
+         \x20   accept_image_policy: true\n\
+         \x20 overridden:\n    image: imaged:2.0\n    isolation: container\n    tools: [calc]\n\
+         \x20   outbound: [api.openai.com]\n  plain:\n    image: python:3.12-slim\n\
+         \x20 unaccepted:\n    image: imaged:2.0\n\
+         \x20 tools-inherited:\n    image: imaged:2.0\n    outbound: []\n\
+         \x20 narrowed:\n    image: imaged:2.0\n    outbound: []\n    tools: []\n",
+    )
+    .unwrap();
+
+    let err = compose.agents["unaccepted"]
+        .to_agent_spec("unaccepted")
+        .unwrap_err()
+        .to_string();
+    for needle in [
+        "imaged:2.0",
+        "[api.anthropic.com]",
+        "tools [search]",
+        "max_tool_calls=5",
+        "Set `outbound:` and `tools:`",
+        "accept_image_policy: true",
+    ] {
+        assert!(err.contains(needle), "{needle}: {err}");
+    }
+    let err = compose.agents["tools-inherited"]
+        .to_agent_spec("tools-inherited")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Set `tools:` on the service"), "{err}");
+    assert!(err.contains("outbound hosts []"), "{err}");
+    let spec = compose.agents["narrowed"]
+        .to_agent_spec("narrowed")
+        .unwrap();
+    assert!(spec.permissions.network.outbound.is_empty());
+    assert!(spec.broker_tools().is_empty());
+
+    let spec = compose.agents["from-image"]
+        .to_agent_spec("from-image")
+        .unwrap();
+    assert_eq!(spec.name, "from-image");
+    assert_eq!(spec.runtime.isolation, IsolationType::MicroVM);
+    assert_eq!(spec.entrypoint, "/app/agent.py");
+    assert!(
+        spec.volumes.iter().any(|v| v.ends_with(":/app:ro")),
+        "{:?}",
+        spec.volumes
+    );
+    assert_eq!(spec.broker_tools(), vec!["search"]);
+    assert_eq!(spec.permissions.network.outbound, vec!["api.anthropic.com"]);
+    assert_eq!(spec.budget.unwrap().max_tool_calls, Some(1));
+
+    let spec = compose.agents["overridden"]
+        .to_agent_spec("overridden")
+        .unwrap();
+    assert_eq!(spec.runtime.isolation, IsolationType::Container);
+    assert_eq!(spec.broker_tools(), vec!["calc"]);
+    assert_eq!(spec.permissions.network.outbound, vec!["api.openai.com"]);
+    assert_eq!(spec.budget.unwrap().max_tool_calls, Some(5));
+
+    let spec = compose.agents["plain"].to_agent_spec("plain").unwrap();
+    assert_eq!(spec.runtime.base, "python:3.12-slim");
+    assert_eq!(spec.runtime.isolation, IsolationType::Container);
+    assert!(spec.volumes.is_empty());
 }

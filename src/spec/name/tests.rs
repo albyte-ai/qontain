@@ -50,6 +50,16 @@ fn a_wire_source_splits_into_agent_and_channel() {
 }
 
 #[rstest]
+#[case::letters("findings")]
+#[case::digits("2026")]
+#[case::dash("draft-notes")]
+#[case::underscore("draft_notes")]
+#[case::longest(&"c".repeat(MAX_CHANNEL_NAME_LEN))]
+fn channel_names_of_the_safe_alphabet_are_accepted(#[case] channel: &str) {
+    validate_channel_name(channel).unwrap();
+}
+
+#[rstest]
 #[case::no_dot("nodot", "must be 'agent.channel'")]
 #[case::empty_channel("a.", "channel name is empty")]
 #[case::empty_agent(".c", "agent name is required")]
