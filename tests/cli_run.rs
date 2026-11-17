@@ -4,8 +4,11 @@
 mod common;
 
 use common::{AGENT, Sandbox, fails, ok, run, usage_error};
+use rstest::rstest;
 
 const SECRET: &str = "sk-ant-cli-secret-4be7a2";
+/// A pid no process has: above the kernel's pid limit.
+const DEAD_PID: u32 = 99_999_999;
 
 const CREDENTIAL_AGENT: &str = "name: cred-agent\nversion: \"1.0\"\nruntime:\n  base: python:3.12\nmodel: m\nentrypoint: agent.py\npermissions:\n  network:\n    outbound: [api.anthropic.com]\n    credentials:\n      api.anthropic.com: {header: x-api-key, from_env: QONTAIN_CLI_TEST_KEY}\n";
 
@@ -135,8 +138,10 @@ fn bad_names_ports_budgets_env_and_network_are_refused() {
     }
     let stderr = run(&["--budget-tokens", "0"]);
     assert!(stderr.contains("max_tokens"), "{stderr}");
-    let stderr = run(&["--env", "NOEQUALS"]);
-    assert!(stderr.contains("KEY=VALUE"), "{stderr}");
+    for env in ["NOEQUALS", "=value"] {
+        let stderr = run(&["--env", env]);
+        assert!(stderr.contains("KEY=VALUE"), "{env}: {stderr}");
+    }
     let stderr = run(&["--network", "net"]);
     assert!(stderr.contains("--network is not supported"), "{stderr}");
 }
@@ -314,10 +319,18 @@ fn a_detached_run_under_the_name_of_a_running_agent_leaves_its_log_alone() {
 }
 
 /// The background process re-runs the agent and fails starting it; `run -d`
-/// must report that failure from its log, not just exit.
-#[test]
-fn a_detached_agent_that_fails_during_startup_is_reported_with_its_cause() {
+/// must report that failure from its log, not just exit, and must not take
+/// the record of an earlier, dead agent of the same name for the new one.
+#[rstest]
+#[case::first_of_its_name(false)]
+#[case::after_a_dead_agent_of_its_name(true)]
+fn a_detached_agent_that_fails_during_startup_is_reported_with_its_cause(
+    #[case] dead_predecessor: bool,
+) {
     let s = Sandbox::new();
+    if dead_predecessor {
+        s.register_agent("bg-fail", DEAD_PID, "0");
+    }
     let file = s.write(
         "Qontainfile.yaml",
         "name: bg-fail\nversion: \"1\"\nruntime:\n  base: registry.invalid/none:1\n  isolation: container\nmodel: none\nentrypoint: agent.sh\n",

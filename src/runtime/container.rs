@@ -140,7 +140,7 @@ impl Runtime for ContainerRuntime {
             if is_docker(agent) {
                 self.stop_docker(agent, force, timeout).await?;
             } else {
-                stop_process(agent, force, grace).await;
+                stop_process(agent, force, grace).await?;
             }
         } else {
             return self.stop_unrecorded(id_or_name, force, timeout).await;
@@ -313,21 +313,35 @@ fn valid_cgroup(agent: &AgentState) -> Option<std::path::PathBuf> {
 
 /// Stop a recorded process this runtime holds no sandbox for (another
 /// qontain process does), signalling it only while it is still the agent.
-async fn stop_process(agent: &AgentState, force: bool, grace: Duration) {
+/// Fails while the process is still alive (it runs as another user, say),
+/// so its record is kept.
+async fn stop_process(agent: &AgentState, force: bool, grace: Duration) -> Result<()> {
     let process = ProcessIdentity::from_state(agent);
     if !force && process.signal(Signal::SIGTERM) {
-        let deadline = tokio::time::Instant::now() + grace;
-        while process.is_alive() && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(POLL).await;
-        }
+        wait_while_alive(&process, grace).await;
     }
     if process.is_alive() {
         let killed = valid_cgroup(agent)
             .and_then(|cg| cgroup::kill(&cg))
             .is_some();
-        if !killed {
-            process.signal(Signal::SIGKILL);
+        if killed || process.signal(Signal::SIGKILL) {
+            wait_while_alive(&process, KILL_WAIT).await;
         }
+    }
+    if process.is_alive() {
+        anyhow::bail!(
+            "agent {} (pid {}) is still running and could not be stopped",
+            agent.name,
+            agent.pid
+        );
+    }
+    Ok(())
+}
+
+async fn wait_while_alive(process: &ProcessIdentity, timeout: Duration) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while process.is_alive() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(POLL).await;
     }
 }
 

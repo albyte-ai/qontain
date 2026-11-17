@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 /// Well under `GRACE_SECS`: a stop that waited out the grace period took too long.
 const PROMPT: Duration = Duration::from_secs(10);
 const GRACE_SECS: u64 = 30;
+/// A process that runs as root, which an unprivileged test may not signal.
+const INIT_PID: u32 = 1;
 
 struct Fixture {
     runtime: ContainerRuntime,
@@ -146,6 +148,25 @@ async fn an_agent_that_ignores_sigterm_is_killed_after_the_grace_period() {
         .unwrap();
     f.runtime.stop_agent("stubborn", false, 0).await.unwrap();
     assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+}
+
+#[tokio::test]
+async fn an_agent_that_cannot_be_signalled_is_reported_and_kept_on_record() {
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let f = fixture();
+    f.store
+        .register_agent(native("init-id", "init", INIT_PID))
+        .unwrap();
+    let err = f
+        .runtime
+        .stop_agent("init", true, 0)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("could not be stopped"), "{err}");
+    assert!(f.runtime.agent_state("init").unwrap().is_some());
 }
 
 #[cfg(target_os = "linux")]

@@ -1,6 +1,9 @@
 use super::*;
 use rstest::rstest;
 
+/// How long an aborted task gets to be dropped.
+const ABORT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
 #[rstest]
 #[case::alive_resets_the_count(4, Ok(true), Some(0))]
 #[case::a_failed_check_is_counted(0, Err(()), Some(1))]
@@ -86,4 +89,22 @@ fn a_spec_may_not_set_the_wire_key_qontain_hands_out() {
     spec.env.insert(WIRE_KEY_ENV.into(), "forged".into());
     let err = refuse_own_wire_key("a", &spec).unwrap_err();
     assert!(err.to_string().contains("agent a"), "{err}");
+}
+
+#[tokio::test]
+async fn dropping_a_launched_run_stops_its_budget_monitor() {
+    let (alive, stopped) = tokio::sync::oneshot::channel::<()>();
+    let monitor = tokio::spawn(async move {
+        let _alive = alive;
+        std::future::pending::<()>().await;
+    });
+    drop(Launched {
+        session: None,
+        monitor: Some(monitor),
+    });
+    let outcome = tokio::time::timeout(ABORT_DEADLINE, stopped).await;
+    assert!(
+        matches!(outcome, Ok(Err(_))),
+        "the monitor is still running: {outcome:?}"
+    );
 }

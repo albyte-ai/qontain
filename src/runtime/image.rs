@@ -24,7 +24,8 @@ impl ImageBuilder {
             tracing::info!(tag, id = %image_id, "Mock build");
             return Ok(image_id);
         }
-        let store = qontain_oci::ImageStore::new(&crate::runtime::paths::dirs_for_store()?)?;
+        let store =
+            qontain_oci::ImageStore::new(&crate::runtime::RuntimePaths::from_home()?.images())?;
         let rootfs = pull_base(&store, &spec.runtime.base).await?.rootfs;
         tracing::info!(tag, id = %image_id, rootfs = %rootfs.display(), "Image built");
         Ok(image_id)
