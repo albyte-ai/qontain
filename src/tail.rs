@@ -14,9 +14,7 @@ const CHUNK_BYTES: u64 = 64 * 1024;
 pub fn last_lines(path: &Path, max: usize, max_bytes: u64) -> std::io::Result<Vec<String>> {
     let tail = read_tail(path, max, max_bytes)?;
     let mut lines = tail.lines;
-    if let Some(unterminated) = tail.unterminated
-        && max > 0
-    {
+    if let Some(unterminated) = tail.unterminated {
         if lines.len() == max {
             lines.remove(0);
         }

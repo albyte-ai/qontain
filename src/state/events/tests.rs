@@ -51,6 +51,16 @@ fn the_byte_cap_comes_from_the_environment_value_or_the_default() {
     assert_eq!(max_bytes_from(Some("big")), DEFAULT_MAX_BYTES);
 }
 
+#[test]
+fn a_file_sink_is_cut_back_to_the_given_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sink");
+    std::fs::write(&path, "abcdef").unwrap();
+    let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    Sink::truncate(&mut file, 3).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "abc");
+}
+
 /// A sink that takes `room` more bytes, then fails mid-write.
 struct ShortSink {
     written: std::sync::Arc<Mutex<Vec<u8>>>,
