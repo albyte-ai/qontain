@@ -216,6 +216,18 @@ fn the_breaker_trips_at_the_ceiling_on_the_runs_agents_spend(
 }
 
 #[test]
+fn a_trip_is_logged_once_however_often_the_spend_is_checked() {
+    let (store, _dir) = usage(&[("a", 2.0)]);
+    let breaker = AtomicBool::new(false);
+    let logs = crate::runtime::testing::logs_of(|| {
+        for _ in 0..3 {
+            assert!(check_and_trip_breaker(&store, &["a".into()], 1.0, &breaker));
+        }
+    });
+    assert_eq!(logs.matches("circuit breaker tripped").count(), 1, "{logs}");
+}
+
+#[test]
 fn a_reset_breaker_trips_again_while_spend_is_over() {
     let (store, _dir) = usage(&[("a", 2.0)]);
     let breaker = AtomicBool::new(true);

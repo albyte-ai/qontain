@@ -88,6 +88,17 @@ async fn a_port_nothing_listens_on_times_out() {
     assert!(started.elapsed() < PATIENT);
 }
 
+#[tokio::test]
+async fn a_wait_that_would_end_past_the_deadline_gives_up_without_sleeping() {
+    let port = runtime_fixtures::free_port();
+    let started = Instant::now();
+    let err = wait_for_port("127.0.0.1", port, IMPATIENT, PATIENT)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("timed out"), "{err}");
+    assert!(started.elapsed() < PATIENT);
+}
+
 #[rstest]
 #[case::at_once(|_| 200, 1)]
 #[case::after_two_failures(|n| if n < 2 { 500 } else { 204 }, 3)]

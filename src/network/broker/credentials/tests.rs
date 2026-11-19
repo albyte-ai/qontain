@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::testing::logs_of;
 use crate::spec::credentials::{CredentialSpec, ResolvedCredential, ResolvedSigV4};
 use rstest::rstest;
 use std::borrow::Cow;
@@ -54,32 +55,6 @@ fn replace(path: &std::path::Path, contents: &str) {
     let tmp = path.with_extension("new");
     std::fs::write(&tmp, contents).unwrap();
     std::fs::rename(&tmp, path).unwrap();
-}
-
-#[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Captured {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// What `f` logs, as text.
-fn logs_of(f: impl FnOnce()) -> String {
-    let captured = Captured::default();
-    let writer = captured.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    tracing::subscriber::with_default(subscriber, f);
-    String::from_utf8(captured.0.lock().unwrap().clone()).unwrap()
 }
 
 #[test]
