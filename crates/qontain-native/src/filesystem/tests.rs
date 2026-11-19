@@ -491,22 +491,6 @@ fn kernel_has_overlayfs() -> bool {
     std::fs::read_to_string("/proc/filesystems").is_ok_and(|list| list.contains("\toverlay\n"))
 }
 
-#[rstest]
-#[case::listed(Some("nodev\tsysfs\n\text4\nnodev\toverlay\n"), true)]
-#[case::not_listed(Some("nodev\tsysfs\n\text4\n"), false)]
-#[case::unreadable(None, false)]
-fn overlayfs_support_is_read_from_the_kernels_list(
-    #[case] list: Option<&str>,
-    #[case] supported: bool,
-) {
-    let scratch = Scratch::new("fs-filesystems");
-    let path = scratch.path("filesystems");
-    if let Some(list) = list {
-        std::fs::write(&path, list).unwrap();
-    }
-    assert_eq!(overlay_supported(&path), supported);
-}
-
 fn create(path: &CStr) -> i32 {
     // SAFETY: `path` is NUL-terminated.
     errno_of(unsafe {

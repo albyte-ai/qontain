@@ -365,8 +365,9 @@ async fn a_start_this_host_cannot_run_fails_and_leaves_no_claim_or_record() {
     );
 }
 
+#[cfg(not(krun_any))]
 #[tokio::test]
-async fn a_microvm_is_refused_rather_than_downgraded() {
+async fn a_build_without_microvms_refuses_one_rather_than_downgrading() {
     let (runtime, _dir) = runtime();
     let err = runtime
         .start_agent(&spec("microvm"), &config("vm"))

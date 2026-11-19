@@ -64,8 +64,6 @@ const MOUNT_POINT_DIR_MODE: libc::mode_t = 0o755;
 const MOUNT_POINT_FILE_MODE: libc::mode_t = 0o644;
 /// Bytes that separate overlayfs options and their paths.
 const OVERLAY_SEPARATORS: &[u8] = b",:\\";
-/// Where the kernel lists the filesystem types it supports.
-const PROC_FILESYSTEMS: &str = "/proc/filesystems";
 /// Most host paths the payload is given access to through [`Shadow`]s.
 const MAX_REACHABLE: usize = 4;
 
@@ -138,7 +136,8 @@ pub(crate) struct Layer {
 
 impl Layer {
     /// Create the layer directories for `mode`, or None for a read-only
-    /// root or a host without overlayfs.
+    /// root. Whether overlayfs works is found out by mounting it: the
+    /// kernel loads its module on the first overlay mount.
     pub fn prepare(name: &str, mode: &RootfsMode) -> Result<Option<Self>> {
         Self::prepare_in(Path::new(MANAGED_LAYER_ROOT), name, mode)
     }
@@ -150,14 +149,6 @@ impl Layer {
             RootfsMode::ManagedOverlay => (managed_root.join(name), true),
             RootfsMode::Overlay { layer_dir } => (layer_dir.clone(), false),
         };
-        if !overlay_supported(Path::new(PROC_FILESYSTEMS)) {
-            tracing::warn!(
-                name,
-                "overlayfs is not available; the sandbox root is read-only, writable only in \
-                 /tmp and writable volumes"
-            );
-            return Ok(None);
-        }
         if managed {
             use std::os::unix::fs::DirBuilderExt;
             std::fs::DirBuilder::new()
@@ -201,17 +192,6 @@ impl Drop for Layer {
             tracing::warn!(dir = %self.dir.display(), error = %e, "Failed to remove sandbox layer");
         }
     }
-}
-
-/// Whether the kernel's filesystem list at `proc_filesystems` (a
-/// /proc/filesystems) has overlayfs; false if it cannot be read.
-fn overlay_supported(proc_filesystems: &Path) -> bool {
-    std::fs::read_to_string(proc_filesystems)
-        .map(|list| {
-            list.lines()
-                .any(|l| l.split_whitespace().last() == Some("overlay"))
-        })
-        .unwrap_or(false)
 }
 
 /// The overlayfs options for `lower` beneath `layer`, built from the paths'
