@@ -16,6 +16,9 @@ const LOG_SEARCH_LINES: usize = 500;
 /// How far back from the end of a log its last lines are looked for.
 const LOG_TAIL_BYTES: u64 = 1 << 20;
 
+/// The line that starts a backtrace in an anyhow error or a panic.
+const BACKTRACE_HEADER: &str = "stack backtrace:";
+
 /// How often a starting process is checked for readiness.
 const READY_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
@@ -74,16 +77,22 @@ pub async fn wait_until_ready<T>(
     }
 }
 
+/// The last lines of `log` before any trailing backtrace: with
+/// `RUST_BACKTRACE` set, the error that ended the process is followed by
+/// more frames than the tail holds, and the log keeps them.
 fn log_tail(log: &Path) -> String {
-    qontain::tail::last_lines(log, LOG_TAIL_LINES, LOG_TAIL_BYTES)
-        .map(|lines| {
-            lines
-                .iter()
-                .map(|l| super::text::sanitize(l).into_owned())
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default()
+    let Ok(lines) = qontain::tail::last_lines(log, LOG_SEARCH_LINES, LOG_TAIL_BYTES) else {
+        return String::new();
+    };
+    let end = lines
+        .iter()
+        .rposition(|l| l.trim().eq_ignore_ascii_case(BACKTRACE_HEADER))
+        .unwrap_or(lines.len());
+    lines[end.saturating_sub(LOG_TAIL_LINES)..end]
+        .iter()
+        .map(|l| super::text::sanitize(l).into_owned())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Whether `log` contains `needle` near its end.
