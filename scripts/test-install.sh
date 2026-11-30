@@ -12,6 +12,10 @@
 # shellcheck disable=SC2016
 set -eu
 
+# Quarter seconds to wait for the test server: a cold python3 on a busy
+# CI runner takes several seconds to start.
+SERVER_START_TRIES=120
+
 shell=${1:-sh}
 command -v "$shell" > /dev/null || { echo "no such shell: $shell" >&2; exit 2; }
 command -v python3 > /dev/null || { echo "needs python3" >&2; exit 2; }
@@ -89,8 +93,9 @@ print(server.server_address[1], flush=True)
 server.serve_forever()
 ' "$work" > "$work/port" 2> "$work/server.log" &
 server=$!
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-  [ -s "$work/port" ] && break
+tries=0
+while [ ! -s "$work/port" ] && [ "$tries" -lt "$SERVER_START_TRIES" ] && kill -0 "$server" 2>/dev/null; do
+  tries=$((tries + 1))
   sleep 0.25
 done
 [ -s "$work/port" ] || { echo "the test server did not start: $(cat "$work/server.log")" >&2; exit 1; }

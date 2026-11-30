@@ -120,15 +120,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # Built as the runner user, so only the test binaries run as root.
+      # Built as the runner user, so only the test binaries run as root. sudo
+      # resets HOME, so root is pointed at the runner's toolchain.
       - run: cargo test -p qontain-native --no-run
       - name: Sandbox and VMM confinement (root)
         run: |
-          sudo -E env PATH="$PATH" QONTAIN_REQUIRE_PRIVILEGED_TESTS=1 \
+          sudo -E env PATH="$PATH" RUSTUP_HOME="$HOME/.rustup" CARGO_HOME="$HOME/.cargo" \
+            QONTAIN_REQUIRE_PRIVILEGED_TESTS=1 \
             cargo test -p qontain-native --test sandbox_root --test vmm_view_root -- --test-threads=1
       - name: Agent cgroups (root)
         run: |
-          sudo -E env PATH="$PATH" QONTAIN_REQUIRE_PRIVILEGED_TESTS=1 \
+          sudo -E env PATH="$PATH" RUSTUP_HOME="$HOME/.rustup" CARGO_HOME="$HOME/.cargo" \
+            QONTAIN_REQUIRE_PRIVILEGED_TESTS=1 \
             cargo test -p qontain-native --test cgroup -- --test-threads=1
       - name: Hand target/ back to the runner user for the cache
         if: always()
@@ -157,7 +160,8 @@ jobs:
       - run: cargo test --features docker --test runtime_backend_docker_host_firewall --no-run
       - name: Docker host firewall guard (root)
         run: |
-          sudo -E env PATH="$PATH" QONTAIN_REQUIRE_PRIVILEGED_TESTS=1 \
+          sudo -E env PATH="$PATH" RUSTUP_HOME="$HOME/.rustup" CARGO_HOME="$HOME/.cargo" \
+            QONTAIN_REQUIRE_PRIVILEGED_TESTS=1 \
             cargo test --features docker --test runtime_backend_docker_host_firewall
       - name: Hand target/ back to the runner user for the cache
         if: always()
