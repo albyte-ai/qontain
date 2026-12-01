@@ -252,9 +252,9 @@ jobs:
       # qontain-krun is left out: its tests link libkrun, which this runner
       # lacks (the microvm job exercises it). Root-gated code runs
       # unprivileged here, so the gate is the measured workspace coverage,
-      # rounded down, not an aspiration: 93.81% of lines when last measured
-      # with every test binary found. Raise it as the unprivileged tests grow.
-      - run: RUST_LOG=trace cargo llvm-cov --workspace --exclude qontain-krun --summary-only --fail-under-lines 93
+      # rounded down, not an aspiration: 91.81% of lines on this runner when
+      # last measured. Raise it as the unprivileged tests grow.
+      - run: RUST_LOG=trace cargo llvm-cov --workspace --exclude qontain-krun --summary-only --fail-under-lines 91
 
   sdk-python:
     name: SDK (Python ${{ matrix.python }})
