@@ -26,6 +26,10 @@ const AZURE_SUFFIXES: [&str; 3] = [
     ".services.ai.azure.com",
 ];
 
+/// Each MCP server's broker URL is in this prefix and the server's name,
+/// uppercased with `-` as `_`.
+const MCP_ENV_PREFIX: &str = "QONTAIN_MCP_";
+
 /// Docker's default, for an image and agent that set no PATH.
 const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
@@ -159,10 +163,27 @@ pub fn agent_env_for(
 ) -> Vec<String> {
     let mut run: Vec<String> = broker
         .as_ref()
-        .map(|b| provider_env(b.url, &spec.permissions.network))
+        .map(|b| {
+            let mut env = provider_env(b.url, &spec.permissions.network);
+            env.extend(mcp_env(b.url, &spec.permissions.mcp));
+            env
+        })
         .unwrap_or_default();
     run.extend_from_slice(run_env);
     agent_env(&run, &spec.env, broker)
+}
+
+/// `QONTAIN_MCP_<SERVER>=<broker>/mcp/<server>` for each MCP server the
+/// agent is granted: the URL its MCP client connects to instead of the
+/// server's.
+pub fn mcp_env(base_url: &str, servers: &crate::spec::mcp::McpMap) -> Vec<String> {
+    servers
+        .keys()
+        .map(|name| {
+            let var = name.to_ascii_uppercase().replace('-', "_");
+            format!("{MCP_ENV_PREFIX}{var}={base_url}/mcp/{name}")
+        })
+        .collect()
 }
 
 /// Base-URL variables for SDKs whose endpoint depends on the agent's

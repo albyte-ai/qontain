@@ -376,3 +376,38 @@ fn a_registration_guard_announces_a_start_until_it_is_dropped() {
     drop(second);
     assert_eq!(state.attribution.pending.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn an_agents_mcp_servers_are_found_by_name_and_named_once() {
+    let attribution = Attribution::default();
+    let server = |name: &str| {
+        super::super::McpServer::new(name, "https://mcp.example.com/mcp", false, &[]).unwrap()
+    };
+
+    let err = attribution
+        .register(AgentPolicy {
+            mcp: vec![server("issues"), server("issues")],
+            ..policy("a", &[IP])
+        })
+        .await
+        .unwrap_err();
+    attribution
+        .register(AgentPolicy {
+            mcp: vec![server("issues"), server("wiki")],
+            ..policy("b", &[OTHER_IP])
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        err.to_string(),
+        "agent 'a' has two MCP servers named issues"
+    );
+    assert_eq!(agent_at(&attribution, IP).await, None);
+    let registered = attribution.policy_for(OTHER_IP).await.unwrap();
+    assert_eq!(
+        registered.mcp_server("wiki").map(|s| s.name()),
+        Some("wiki")
+    );
+    assert!(registered.mcp_server("other").is_none());
+}

@@ -113,3 +113,21 @@ fn another_error_is_not_a_refused_destination() {
     let other = Wrapped(Box::new(std::io::Error::other("connection reset")));
     assert!(!is_private_destination(&other));
 }
+
+#[rstest]
+#[case::loopback("127.0.0.1", true)]
+#[case::private("10.1.2.3", true)]
+#[case::ipv6_loopback("::1", true)]
+#[case::public("1.1.1.1", true)]
+#[case::link_local("169.254.169.254", false)]
+#[case::ipv6_link_local("fe80::1", false)]
+#[case::mapped_link_local("::ffff:169.254.169.254", false)]
+fn a_private_mcp_server_may_resolve_to_anything_but_link_local(
+    #[case] addr: &str,
+    #[case] permitted: bool,
+) {
+    assert_eq!(
+        Destinations::any_but_link_local().permits(ip(addr)),
+        permitted
+    );
+}

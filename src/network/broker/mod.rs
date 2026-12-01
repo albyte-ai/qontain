@@ -19,6 +19,7 @@ mod egress;
 mod headers;
 mod host;
 mod inflight;
+mod mcp;
 mod meter_tap;
 mod proxy;
 mod rate;
@@ -31,6 +32,7 @@ pub use attribution::RegistrationGuard;
 pub use auth::TOKEN_HEADER;
 pub use credentials::{Credential, RELOAD_INTERVAL as CREDENTIAL_RELOAD_INTERVAL};
 pub use host::{AllowEntry, Allowlist, HostPattern, HostScope, Verdict, egress_host, host_allowed};
+pub use mcp::McpServer;
 pub use replay::{ReplayCache, ReplayMode};
 pub use wire_auth::WireKey;
 
@@ -89,6 +91,8 @@ pub struct AgentPolicy {
     pub unmetered: Vec<String>,
     /// What the flight recorder keeps of this agent's requests.
     pub record: RecordMode,
+    /// MCP servers this agent reaches at `/mcp/{server}`, each named once.
+    pub mcp: Vec<McpServer>,
 }
 
 impl AgentPolicy {
@@ -168,6 +172,10 @@ struct BrokerState {
     upstream_scheme: &'static str,
     /// Where egress and tunnels may connect (see `destination`).
     destinations: Arc<destination::Destinations>,
+    /// The client for MCP servers marked `private`, which may resolve to any
+    /// address but a link-local one; built on first use.
+    private_client: OnceLock<reqwest::Client>,
+    mcp: mcp::McpState,
     events: OnceLock<Arc<EventLog>>,
     replay: OnceLock<ReplayCache>,
     metrics: Arc<BrokerMetrics>,
@@ -297,6 +305,18 @@ impl BrokerState {
     fn budgets(&self) -> &dyn BudgetStore {
         self.budgets.as_deref().unwrap_or(&self.usage)
     }
+
+    /// The upstream client for a `private` MCP server.
+    fn private_client(&self) -> &reqwest::Client {
+        self.private_client.get_or_init(|| {
+            let destinations = Arc::new(destination::Destinations::any_but_link_local());
+            upstream_client(
+                &self.resolve_overrides,
+                env_extra_roots(),
+                Some(&destinations),
+            )
+        })
+    }
 }
 
 /// The broker. Configure it with the `with_*` methods before binding it.
@@ -336,6 +356,8 @@ impl EgressBroker {
                 client: upstream_client(&[], env_extra_roots(), guard),
                 upstream_scheme,
                 destinations: destinations.clone(),
+                private_client: OnceLock::new(),
+                mcp: mcp::McpState::default(),
                 events: OnceLock::new(),
                 replay: OnceLock::new(),
                 metrics: Arc::new(BrokerMetrics::new()),
@@ -597,6 +619,7 @@ impl EgressBroker {
             .route("/egress/{host}/", any(egress::handle_egress_root))
             .route("/channels/{channel}", post(channels::handle_channel))
             .route("/tools/{tool}", post(tools::handle_tool))
+            .route("/mcp/{server}", any(mcp::handle_mcp))
             .layer(axum::extract::DefaultBodyLimit::max(
                 self.state.max_body_bytes,
             ))
@@ -734,6 +757,17 @@ fn record_body(
     let Some(map) = detail.as_object_mut() else {
         return;
     };
+    record_body_fields(map, name, body, mode, credential);
+}
+
+/// [`record_body`] into the fields of an event's detail.
+fn record_body_fields(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    name: &str,
+    body: &[u8],
+    mode: RecordMode,
+    credential: Option<&Credential>,
+) {
     map.insert(
         format!("{name}_sha256"),
         crate::state::events::sha256_hex(body).into(),

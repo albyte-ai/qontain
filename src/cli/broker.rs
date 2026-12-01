@@ -1,5 +1,5 @@
 use clap::Args;
-use qontain::network::broker::{AgentPolicy, Credential, EgressBroker, Wire};
+use qontain::network::broker::{AgentPolicy, Credential, EgressBroker, McpServer, Wire};
 #[cfg(test)]
 use qontain::runtime::broker_session::check_and_trip_breaker;
 use qontain::spec::broker::{BrokerConfig, BudgetStoreConfig};
@@ -58,6 +58,12 @@ pub async fn apply_config(config: &BrokerConfig, broker: &EgressBroker) -> anyho
             .iter()
             .map(Credential::from_resolved)
             .collect::<anyhow::Result<Vec<_>>>()?;
+        let mcp = agent
+            .mcp
+            .iter()
+            .map(|(name, server)| McpServer::from_spec(name, server))
+            .collect::<anyhow::Result<Vec<_>>>()
+            .map_err(|e| anyhow::anyhow!("agent '{}': {e}", agent.name))?;
         let (allowed_hosts, outbound_rules) = qontain::spec::outbound::split(&agent.outbound);
         policies.push(AgentPolicy {
             agent_name: agent.name.clone(),
@@ -69,6 +75,7 @@ pub async fn apply_config(config: &BrokerConfig, broker: &EgressBroker) -> anyho
             credentials,
             unmetered: agent.unmetered.clone(),
             record: agent.record,
+            mcp,
         });
     }
     let mut wires = Vec::with_capacity(config.wires.len());

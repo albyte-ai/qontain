@@ -311,3 +311,33 @@ fn the_agents_variables_override_the_images_and_a_path_is_always_set(
     let own = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     assert_eq!(with_image_env(own(image), own(agent)), expected);
 }
+
+#[test]
+fn each_mcp_server_gets_its_broker_url_and_only_brokered_agents_get_them() {
+    let mut spec: crate::spec::AgentSpec = serde_yaml::from_str(
+        "name: a\nversion: \"1\"\nruntime: {base: busybox}\nmodel: m\nentrypoint: x\n\
+         permissions:\n  mcp:\n    issues: {url: \"https://mcp.example.com/mcp\"}\n    \
+         code-search: {url: \"https://code.example.com/mcp\"}\n",
+    )
+    .unwrap();
+
+    let env = agent_env_for(&[], &spec, Some(broker("http://b:9900")));
+
+    assert_eq!(
+        values(&env, "QONTAIN_MCP_ISSUES"),
+        ["http://b:9900/mcp/issues"]
+    );
+    assert_eq!(
+        values(&env, "QONTAIN_MCP_CODE_SEARCH"),
+        ["http://b:9900/mcp/code-search"]
+    );
+    assert!(agent_env_for(&[], &spec, None).is_empty());
+    spec.env
+        .insert("QONTAIN_MCP_ISSUES".into(), "http://elsewhere".into());
+    let overridden = agent_env_for(&[], &spec, Some(broker("http://b:9900")));
+    assert_eq!(
+        values(&overridden, "QONTAIN_MCP_ISSUES"),
+        ["http://elsewhere"],
+        "the agent's own spec may point its client elsewhere"
+    );
+}

@@ -25,6 +25,14 @@ fn tool_call(outcome: &str, body: Option<&str>) -> Event {
     )
 }
 
+fn mcp(outcome: &str, detail: serde_json::Value) -> Event {
+    let mut detail = detail;
+    detail["outcome"] = outcome.into();
+    detail["server"] = "issues".into();
+    detail["request_sha256"] = "s".into();
+    event(EventKind::Mcp, "a", detail)
+}
+
 fn request(sha256: &str) -> Request<'_> {
     Request {
         sha256,
@@ -47,6 +55,9 @@ fn recording(body: &str) -> Recorded {
         truncated: false,
         request_sha256: None,
         query: None,
+        notifications: Vec::new(),
+        session: false,
+        server_request: false,
     }
 }
 
@@ -378,4 +389,138 @@ async fn a_divergence_is_a_conflict_naming_what_the_recording_expected() {
         message.contains("(query)") && message.contains("--loose"),
         "{message}"
     );
+}
+
+#[test]
+fn mcp_answers_are_kept_per_agent_server_method_and_name() {
+    let events = [
+        mcp(
+            "ok",
+            json!({"method":"tools/call","name":"search","response_body":"first"}),
+        ),
+        mcp(
+            "ok",
+            json!({"method":"tools/call","name":"get","response_body":"other tool"}),
+        ),
+        mcp("ok", json!({"method":"tools/list","response_body":"list"})),
+        mcp(
+            "ok",
+            json!({"method":"tools/call","name":"search","response_body":"second"}),
+        ),
+        mcp(
+            "denied_not_allowed",
+            json!({"method":"tools/call","name":"search","response_body":"refused"}),
+        ),
+        mcp("ok", json!({"method":"tools/call","name":"search"})),
+    ];
+    let cache = ReplayCache::from_events(&events, ReplayMode::Strict);
+    let body = |method, name| {
+        cache
+            .mcp("a", "issues", method, name, &request("s"))
+            .map(|r| r.body)
+    };
+
+    assert_eq!(body("tools/call", "search"), Ok("first".into()));
+    assert_eq!(body("tools/list", ""), Ok("list".into()));
+    assert_eq!(body("tools/call", "search"), Ok("second".into()));
+    assert_eq!(body("tools/call", "get"), Ok("other tool".into()));
+    assert_eq!(
+        body("tools/call", "search").unwrap_err().differed,
+        "no_recording"
+    );
+    assert_eq!(
+        cache
+            .mcp("b", "issues", "tools/list", "", &request("s"))
+            .unwrap_err()
+            .differed,
+        "no_recording"
+    );
+}
+
+#[test]
+fn an_mcp_recording_keeps_its_notifications_and_whether_it_opened_a_session() {
+    let events = [
+        mcp(
+            "ok",
+            json!({"method":"initialize","session":"qms-1","session_opened":true,"response_body":"{}"}),
+        ),
+        mcp(
+            "ok",
+            json!({"method":"tools/call","name":"t","session":"qms-1","response_body":"{}",
+                   "content_type":"text/event-stream","notifications_body":[{"method":"p"}]}),
+        ),
+    ];
+    let cache = ReplayCache::from_events(&events, ReplayMode::Strict);
+
+    let opened = cache
+        .mcp("a", "issues", "initialize", "", &request("s"))
+        .unwrap();
+    let in_session = cache
+        .mcp("a", "issues", "tools/call", "t", &request("s"))
+        .unwrap();
+
+    assert!(opened.session);
+    assert!(opened.notifications.is_empty());
+    assert!(
+        !in_session.session,
+        "a request in a session did not open one"
+    );
+    assert_eq!(in_session.notifications, [json!({"method":"p"})]);
+    assert_eq!(
+        in_session.content_type.as_deref(),
+        Some("text/event-stream")
+    );
+}
+
+#[rstest]
+#[case::a_server_request(
+    "denied_not_allowed",
+    json!({"server_requests":["sampling/createMessage"]}),
+    "server_request"
+)]
+#[case::a_truncated_answer("ok", json!({"response_truncated":true}), "truncated")]
+fn an_mcp_recording_replay_cannot_play_back_diverges_by_name(
+    #[case] outcome: &str,
+    #[case] extra: serde_json::Value,
+    #[case] differed: &str,
+) {
+    let mut detail = json!({"method":"ping","response_body":"{}"});
+    super::super::merge(&mut detail, &extra);
+    let cache = ReplayCache::from_events(&[mcp(outcome, detail)], ReplayMode::Strict);
+
+    let divergence = cache
+        .mcp("a", "issues", "ping", "", &request("s"))
+        .unwrap_err();
+
+    assert_eq!(divergence.differed, differed);
+    assert_eq!(divergence.expected_sha256.as_deref(), Some("s"));
+}
+
+#[test]
+fn a_denied_mcp_call_without_server_requests_is_not_replayed() {
+    let refused = mcp(
+        "denied_not_allowed",
+        json!({"method":"ping","response_body":"{}","server_requests":[]}),
+    );
+    let cache = ReplayCache::from_events(&[refused], ReplayMode::Strict);
+    assert_eq!(
+        cache
+            .mcp("a", "issues", "ping", "", &request("s"))
+            .unwrap_err()
+            .differed,
+        "no_recording"
+    );
+}
+
+#[test]
+fn an_mcp_recording_whose_lock_was_poisoned_still_replays() {
+    let events = [mcp("ok", json!({"method":"ping","response_body":"{}"}))];
+    let cache = ReplayCache::from_events(&events, ReplayMode::Strict);
+    let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _held = cache.mcp.lock().unwrap();
+        panic!("a request handler panicked while replaying");
+    }));
+    assert!(poisoned.is_err());
+
+    assert!(cache.mcp("a", "issues", "ping", "", &request("s")).is_ok());
 }

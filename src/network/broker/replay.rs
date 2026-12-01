@@ -16,7 +16,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 /// Set on every replayed response.
-const REPLAY_HEADER: &str = "x-qontain-replay";
+pub(super) const REPLAY_HEADER: &str = "x-qontain-replay";
 /// Recordings made before the method was recorded were all POSTs.
 const RECORDED_METHOD_DEFAULT: &str = "POST";
 /// The status and content type of a recording that names none.
@@ -43,6 +43,13 @@ pub(super) struct Recorded {
     pub truncated: bool,
     pub request_sha256: Option<String>,
     pub query: Option<String>,
+    /// MCP: the notifications an event stream carried before its response.
+    pub notifications: Vec<serde_json::Value>,
+    /// MCP: the request opened a legacy session.
+    pub session: bool,
+    /// MCP: the server sent a request during the call, which replay cannot
+    /// play back.
+    pub server_request: bool,
 }
 
 /// What a replayed request is matched on besides its target.
@@ -66,6 +73,8 @@ pub(super) struct Divergence {
 type EgressKey = (String, String, String, String);
 /// (agent, tool)
 type ToolKey = (String, String);
+/// (agent, server, JSON-RPC method, tool name or URI)
+type McpKey = (String, String, String, String);
 
 /// Recorded egress and tool responses.
 #[derive(Debug, Default)]
@@ -73,6 +82,7 @@ pub struct ReplayCache {
     mode: ReplayMode,
     egress: Mutex<HashMap<EgressKey, VecDeque<Recorded>>>,
     tools: Mutex<HashMap<ToolKey, VecDeque<Recorded>>>,
+    mcp: Mutex<HashMap<McpKey, VecDeque<Recorded>>>,
 }
 
 fn egress_key(agent: &str, method: &str, host: &str, path: &str) -> EgressKey {
@@ -101,7 +111,27 @@ fn recorded(event: &Event, body: &str) -> Recorded {
             .unwrap_or(false),
         request_sha256: text("request_sha256"),
         query: text("query"),
+        notifications: d
+            .get("notifications_body")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default(),
+        session: d.get("session_opened").and_then(|v| v.as_bool()) == Some(true),
+        server_request: has_server_requests(d),
     }
+}
+
+/// Whether strict replay can answer with an `mcp` event: a relayed answer,
+/// or a call the server sent a request in, which replay refuses by name.
+fn is_replayable_mcp(event: &Event) -> bool {
+    event.outcome() == Some(Outcome::Ok) || has_server_requests(&event.detail)
+}
+
+fn has_server_requests(detail: &serde_json::Value) -> bool {
+    detail
+        .get("server_requests")
+        .and_then(|v| v.as_array())
+        .is_some_and(|r| !r.is_empty())
 }
 
 impl ReplayCache {
@@ -112,6 +142,7 @@ impl ReplayCache {
     pub fn from_events(events: &[Event], mode: ReplayMode) -> Self {
         let mut egress: HashMap<EgressKey, VecDeque<Recorded>> = HashMap::new();
         let mut tools: HashMap<ToolKey, VecDeque<Recorded>> = HashMap::new();
+        let mut mcp: HashMap<McpKey, VecDeque<Recorded>> = HashMap::new();
         for event in events {
             let d = &event.detail;
             let text = |k: &str| d.get(k).and_then(|v| v.as_str());
@@ -138,6 +169,15 @@ impl ReplayCache {
                         .or_default()
                         .push_back(recorded(event, body));
                 }
+                EventKind::Mcp if is_replayable_mcp(event) => {
+                    let key = (
+                        event.agent.clone(),
+                        text("server").unwrap_or_default().into(),
+                        text("method").unwrap_or_default().into(),
+                        text("name").unwrap_or_default().into(),
+                    );
+                    mcp.entry(key).or_default().push_back(recorded(event, body));
+                }
                 _ => {}
             }
         }
@@ -145,6 +185,7 @@ impl ReplayCache {
             mode,
             egress: Mutex::new(egress),
             tools: Mutex::new(tools),
+            mcp: Mutex::new(mcp),
         }
     }
 
@@ -183,6 +224,34 @@ impl ReplayCache {
             self.mode,
             request,
         )
+    }
+}
+
+impl ReplayCache {
+    /// The recorded answer to this MCP request. A recording made while the
+    /// server sent a request of its own diverges as `server_request`, and
+    /// one the recorder truncated as `truncated`.
+    pub(super) fn mcp(
+        &self,
+        agent: &str,
+        server: &str,
+        method: &str,
+        name: &str,
+        request: &Request,
+    ) -> Result<Recorded, Divergence> {
+        let key = (agent.into(), server.into(), method.into(), name.into());
+        let mut mcp = self.mcp.lock().unwrap_or_else(|p| p.into_inner());
+        let recorded = take(mcp.get_mut(&key), self.mode, request)?;
+        let differed = match (recorded.server_request, recorded.truncated) {
+            (true, _) => "server_request",
+            (false, true) => "truncated",
+            (false, false) => return Ok(recorded),
+        };
+        Err(Divergence {
+            differed,
+            expected_sha256: recorded.request_sha256,
+            expected_query: None,
+        })
     }
 }
 
