@@ -228,20 +228,12 @@ async fn shared_budgets(
 }
 
 pub async fn execute(args: BrokerArgs) -> anyhow::Result<()> {
-    let raw = std::fs::read_to_string(&args.config)
-        .map_err(|e| anyhow::anyhow!("cannot read broker config {}: {e}", args.config))?;
-    let config = BrokerConfig::parse(&raw).map_err(|e| anyhow::anyhow!("{}: {e}", args.config))?;
-
+    let config = read_config(&args.config)?;
     let addr: SocketAddr = args
         .bind
         .parse()
         .map_err(|e| anyhow::anyhow!("invalid --bind address {:?}: {e}", args.bind))?;
-
-    // The token comes from the environment, not the config file or the
-    // command line, so it does not show up in logs or `ps`.
-    let token = std::env::var("QONTAIN_BROKER_TOKEN")
-        .ok()
-        .filter(|t| !t.is_empty());
+    let token = broker_token();
     let auth_on = token.is_some();
     check_bind(addr, auth_on, args.insecure_public_bind)?;
     if !addr.ip().is_loopback() && !auth_on {
@@ -254,6 +246,38 @@ pub async fn execute(args: BrokerArgs) -> anyhow::Result<()> {
     // starts must still return its budget leases, not kill the process.
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let (local, bound, run_id, shared) = build_broker(&config, addr, token, metrics_auth).await?;
+    print_banner(&config, local, &run_id, auth_on, metrics_auth);
+    serve_until_stopped(bound, &mut sigterm).await?;
+    if let Some(leased) = shared {
+        return_leases(&leased).await;
+    }
+    Ok(())
+}
+
+/// The broker config at `path`, parsed and validated.
+fn read_config(path: &str) -> anyhow::Result<BrokerConfig> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| anyhow::anyhow!("cannot read broker config {path}: {e}"))?;
+    BrokerConfig::parse(&raw).map_err(|e| anyhow::anyhow!("{path}: {e}"))
+}
+
+/// `QONTAIN_BROKER_TOKEN`, if set and not empty. It comes from the
+/// environment, not the config file or the command line, so it does not
+/// show up in logs or `ps`.
+fn broker_token() -> Option<String> {
+    std::env::var("QONTAIN_BROKER_TOKEN")
+        .ok()
+        .filter(|t| !t.is_empty())
+}
+
+/// What the broker serves, where, and how it is guarded.
+fn print_banner(
+    config: &BrokerConfig,
+    local: SocketAddr,
+    run_id: &str,
+    auth_on: bool,
+    metrics_auth: bool,
+) {
     println!("qontain broker listening on {local}");
     println!("  flight recorder: {run_id}");
     if let Some(store) = &config.budget_store {
@@ -283,9 +307,15 @@ pub async fn execute(args: BrokerArgs) -> anyhow::Result<()> {
         "  breaker: POST http://{local}/control/breaker {{\"tripped\":true|false}} (needs QONTAIN_CONTROL_TOKEN)"
     );
     println!("Point your agent's ANTHROPIC_BASE_URL at http://{local}/egress/api.anthropic.com");
+}
 
-    // Serve until SIGTERM/SIGINT so it behaves as a well-mannered sidecar
-    // (ECS/k8s send SIGTERM on shutdown).
+/// Serve until SIGTERM or SIGINT, so the broker behaves as a well-mannered
+/// sidecar (ECS and Kubernetes send SIGTERM on shutdown), or until serving
+/// fails.
+async fn serve_until_stopped(
+    bound: qontain::network::broker::BoundBroker,
+    sigterm: &mut tokio::signal::unix::Signal,
+) -> anyhow::Result<()> {
     let serve = tokio::spawn(async move { bound.serve().await });
     tokio::select! {
         _ = tokio::signal::ctrl_c() => println!("\nInterrupted; broker shutting down"),
@@ -298,16 +328,19 @@ pub async fn execute(args: BrokerArgs) -> anyhow::Result<()> {
             }
         }
     }
-    if let Some(leased) = shared {
-        match tokio::time::timeout(LEASE_RETURN_TIMEOUT, leased.shutdown()).await {
-            Ok(()) => println!("  budget leases returned"),
-            Err(_) => eprintln!(
-                "warning: budget leases not returned; they expire in {}s",
-                LeaseOptions::default().ttl.as_secs()
-            ),
-        }
-    }
     Ok(())
+}
+
+/// Give the shared budget leases back, waiting at most
+/// [`LEASE_RETURN_TIMEOUT`]; unreturned leases expire on their own.
+async fn return_leases(leased: &LeasedBudgets) {
+    match tokio::time::timeout(LEASE_RETURN_TIMEOUT, leased.shutdown()).await {
+        Ok(()) => println!("  budget leases returned"),
+        Err(_) => eprintln!(
+            "warning: budget leases not returned; they expire in {}s",
+            LeaseOptions::default().ttl.as_secs()
+        ),
+    }
 }
 
 #[cfg(test)]

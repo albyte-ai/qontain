@@ -204,87 +204,115 @@ impl AgentService {
             .clone()
             .ok_or_else(|| anyhow::anyhow!("agent '{name}' must specify 'image'"))?;
         let mut spec = if Self::is_local_image(&name, &image)? {
-            let mut spec = AgentSpec::from_image(&image)?;
-            if let Some(isolation) = &self.isolation {
-                spec.runtime.isolation = isolation.clone();
-            }
-            if let Some(entrypoint) = &self.entrypoint {
-                spec.entrypoint = entrypoint.clone();
-            }
-            if let Some(tools) = &self.tools {
-                spec.tools = tools.clone();
-                spec.permissions.tools_allowed.clear();
-            }
-            if let Some(outbound) = &self.outbound {
-                spec.permissions.network.outbound = outbound.clone();
-            }
-            if self.budget.is_some() {
-                spec.budget = self.budget.clone();
-            }
-            fn inherited<T>(own: bool, image: Vec<T>) -> Vec<T> {
-                if own { Vec::new() } else { image }
-            }
-            let outbound = inherited(
-                self.outbound.is_some(),
-                spec.permissions.network.outbound.clone(),
-            );
-            let tools = inherited(self.tools.is_some(), spec.broker_tools());
-            if !self.accept_image_policy
-                && let Some(grants) = super::agent::requested_grants(
-                    &outbound,
-                    &tools,
-                    &McpMap::new(),
-                    spec.budget.as_ref(),
-                )
-            {
-                let unset: Vec<&str> = [
-                    ("`outbound:`", !outbound.is_empty()),
-                    ("`tools:`", !tools.is_empty()),
-                ]
-                .into_iter()
-                .filter_map(|(field, asked)| asked.then_some(field))
-                .collect();
-                anyhow::bail!(
-                    "agent '{name}': image {image} asks for {grants}, and qontain does not grant \
-                     an image's own policy. Set {} on the service ([] for none), or add \
-                     `accept_image_policy: true` to grant what the image asks for",
-                    unset.join(" and ")
-                );
-            }
-            if self.healthcheck.is_some() {
-                spec.healthcheck = self.healthcheck.clone();
-            }
-            spec
+            self.local_image_spec(&name, &image)?
         } else {
-            let mut spec = AgentSpec {
-                name: String::new(),
-                version: OCI_AGENT_VERSION.to_string(),
-                description: String::new(),
-                runtime: RuntimeConfig {
-                    base: image,
-                    isolation: self.isolation.clone().unwrap_or(IsolationType::Container),
-                    resources: ResourceLimits::default(),
-                },
-                model: OCI_AGENT_MODEL.to_string(),
-                tools: self.tools.clone().unwrap_or_default(),
-                ports: Vec::new(),
-                permissions: Default::default(),
-                budget: self.budget.clone(),
-                record: Default::default(),
-                env: Default::default(),
-                volumes: Vec::new(),
-                // Empty entrypoint = defer to the image's own CMD/ENTRYPOINT.
-                entrypoint: self.entrypoint.clone().unwrap_or_default(),
-                workdir: None,
-                healthcheck: self.healthcheck.clone(),
-            };
-            spec.permissions.network.outbound = self.outbound.clone().unwrap_or_default();
-            spec
+            self.oci_image_spec(image)
         };
         spec.name = name.to_string();
+        self.apply_host_access(&mut spec)?;
+        spec.validate_runnable()
+            .map_err(|e| anyhow::anyhow!("agent '{name}': {e}"))?;
+        Ok(spec)
+    }
+
+    /// A stored agent image's spec with this service's fields on top,
+    /// refused if the image asks for grants the service does not decide.
+    fn local_image_spec(&self, name: &AgentName, image: &str) -> anyhow::Result<AgentSpec> {
+        let mut spec = AgentSpec::from_image(image)?;
+        if let Some(isolation) = &self.isolation {
+            spec.runtime.isolation = isolation.clone();
+        }
+        if let Some(entrypoint) = &self.entrypoint {
+            spec.entrypoint = entrypoint.clone();
+        }
+        if let Some(tools) = &self.tools {
+            spec.tools = tools.clone();
+            spec.permissions.tools_allowed.clear();
+        }
+        if let Some(outbound) = &self.outbound {
+            spec.permissions.network.outbound = outbound.clone();
+        }
+        if self.budget.is_some() {
+            spec.budget = self.budget.clone();
+        }
+        if !self.accept_image_policy {
+            self.refuse_image_grants(name, image, &spec)?;
+        }
+        if self.healthcheck.is_some() {
+            spec.healthcheck = self.healthcheck.clone();
+        }
+        Ok(spec)
+    }
+
+    /// Refuse an image whose own spec asks for outbound hosts or tools this
+    /// service does not set itself: qontain does not grant an image's own
+    /// policy.
+    fn refuse_image_grants(
+        &self,
+        name: &AgentName,
+        image: &str,
+        spec: &AgentSpec,
+    ) -> anyhow::Result<()> {
+        fn inherited<T>(own: bool, image: Vec<T>) -> Vec<T> {
+            if own { Vec::new() } else { image }
+        }
+        let outbound = inherited(
+            self.outbound.is_some(),
+            spec.permissions.network.outbound.clone(),
+        );
+        let tools = inherited(self.tools.is_some(), spec.broker_tools());
+        let Some(grants) =
+            super::agent::requested_grants(&outbound, &tools, &McpMap::new(), spec.budget.as_ref())
+        else {
+            return Ok(());
+        };
+        let unset: Vec<&str> = [
+            ("`outbound:`", !outbound.is_empty()),
+            ("`tools:`", !tools.is_empty()),
+        ]
+        .into_iter()
+        .filter_map(|(field, asked)| asked.then_some(field))
+        .collect();
+        anyhow::bail!(
+            "agent '{name}': image {image} asks for {grants}, and qontain does not grant \
+             an image's own policy. Set {} on the service ([] for none), or add \
+             `accept_image_policy: true` to grant what the image asks for",
+            unset.join(" and ")
+        )
+    }
+
+    /// The spec for a plain OCI image, made of this service's fields alone.
+    fn oci_image_spec(&self, image: String) -> AgentSpec {
+        let mut spec = AgentSpec {
+            name: String::new(),
+            version: OCI_AGENT_VERSION.to_string(),
+            description: String::new(),
+            runtime: RuntimeConfig {
+                base: image,
+                isolation: self.isolation.clone().unwrap_or(IsolationType::Container),
+                resources: ResourceLimits::default(),
+            },
+            model: OCI_AGENT_MODEL.to_string(),
+            tools: self.tools.clone().unwrap_or_default(),
+            ports: Vec::new(),
+            permissions: Default::default(),
+            budget: self.budget.clone(),
+            record: Default::default(),
+            env: Default::default(),
+            volumes: Vec::new(),
+            // Empty entrypoint = defer to the image's own CMD/ENTRYPOINT.
+            entrypoint: self.entrypoint.clone().unwrap_or_default(),
+            workdir: None,
+            healthcheck: self.healthcheck.clone(),
+        };
+        spec.permissions.network.outbound = self.outbound.clone().unwrap_or_default();
+        spec
+    }
+
+    /// Set what only the compose file grants: images carry none of these
+    /// (see `AgentSpec::strip_host_access`).
+    fn apply_host_access(&self, spec: &mut AgentSpec) -> anyhow::Result<()> {
         spec.volumes.extend(self.volumes.iter().cloned());
-        // Images carry none of these (see `AgentSpec::strip_host_access`):
-        // only the compose file grants them.
         spec.permissions.network.credentials = self.credentials.clone();
         spec.permissions.network.unmetered = self.unmetered.clone();
         spec.permissions.mcp = self.mcp.clone();
@@ -294,9 +322,7 @@ impl AgentService {
             .iter()
             .map(|p| PortMapping::parse(p))
             .collect::<anyhow::Result<_>>()?;
-        spec.validate_runnable()
-            .map_err(|e| anyhow::anyhow!("agent '{name}': {e}"))?;
-        Ok(spec)
+        Ok(())
     }
 
     /// Whether `image` names a locally stored agent image. A name that is

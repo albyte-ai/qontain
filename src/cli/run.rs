@@ -1,11 +1,11 @@
 use clap::Args;
 use qontain::network::broker::AgentPolicy;
-use qontain::runtime::StartConfig;
 use qontain::runtime::broker_session::{self, BrokerSession};
 use qontain::runtime::budget_monitor::MonitoredAgent;
 use qontain::runtime::orchestrator::Orchestrator;
 use qontain::runtime::process::ProcessIdentity;
 use qontain::runtime::signals::StopSignals;
+use qontain::runtime::{Runtime, StartConfig};
 use qontain::spec::agent::{PortMapping, VolumeMount, parse_port_args};
 use qontain::spec::{AgentName, AgentSpec, Budget};
 use std::ffi::OsString;
@@ -62,39 +62,18 @@ pub struct RunArgs {
 
 pub async fn execute(args: RunArgs) -> anyhow::Result<()> {
     let prepared = prepare(&args)?;
-    let instance_name = prepared.name.as_str();
-
     if args.detach && !qontain::mode::mock_runtime() {
         return spawn_background_run(&args, &prepared.name).await;
     }
-    let spec = &prepared.spec;
-
-    println!("Starting agent: {instance_name}");
-    println!(
-        "  Image: {}",
-        args.image.as_deref().or(args.file.as_deref()).unwrap_or("")
-    );
-    println!("  Ports: {}", prepared.ports.join(", "));
-    if let Some(grants) = &prepared.image_grants {
-        println!("  Image policy (accepted): {grants}");
-    }
+    print_start(&args, &prepared);
 
     let runtime = super::runtime().await?;
     // Installed before anything starts: until then SIGINT/SIGTERM kill the
     // process on the spot and leave the sandbox and broker behind.
     let mut signals = StopSignals::register()?;
-    let (session, reset_usage) = if qontain::mode::mock_runtime() {
-        (None, None)
-    } else {
-        // Budgets are per run, as in compose: reset once the name is ours.
-        (
-            Some(BrokerSession::start_for_run().await?),
-            Some(qontain::state::usage::UsageStore::default_path()?),
-        )
-    };
-
+    let (session, reset_usage) = start_broker().await?;
     let config = StartConfig {
-        name: instance_name.to_string(),
+        name: prepared.name.to_string(),
         ports: prepared.ports.clone(),
         env: args.env.clone(),
         network: None,
@@ -105,72 +84,145 @@ pub async fn execute(args: RunArgs) -> anyhow::Result<()> {
     let mut policy = prepared.policy.clone();
     if let Some(session) = &session {
         session
-            .start_mcp_servers(instance_name, spec, &mut policy)
+            .start_mcp_servers(prepared.name.as_str(), &prepared.spec, &mut policy)
             .await?;
     }
     // Held until the policy is registered; a failed start drops it and ends
     // the broker's wait for this agent.
     let registration = session.as_ref().map(BrokerSession::expect_agent);
-    let started = tokio::select! {
-        started = runtime.start_agent(spec, &config) => started,
-        signal = signals.recv() => {
-            // The interrupted start may have created the agent already.
-            let _ = runtime.stop_agent(instance_name, true, 0).await;
-            Err(anyhow::anyhow!("{signal} received during startup"))
-        }
-    };
-    let container_id = started?;
-
+    let container_id = start_agent(runtime.as_ref(), &prepared, &config, &mut signals).await?;
     if let Some(session) = &session {
-        let registered = match runtime.agent_state(&container_id) {
-            Ok(state) => {
-                broker_session::register_agent_policy(session.broker(), state, policy).await
-            }
-            Err(e) => Err(e),
-        };
-        if let Err(e) = registered {
-            // An agent the broker cannot attribute must not run.
-            let _ = runtime.stop_agent(&container_id, true, 0).await;
-            return Err(e.context(format!(
-                "cannot register agent {instance_name} with the broker"
-            )));
-        }
+        register_with_broker(
+            runtime.as_ref(),
+            session,
+            &container_id,
+            &prepared.name,
+            policy,
+        )
+        .await?;
     }
     drop(registration);
-    if let (Some(_), Some(budget)) = (&session, spec.budget.clone()) {
-        Orchestrator::spawn_budget_monitor(vec![MonitoredAgent {
-            id: container_id.clone(),
-            name: instance_name.to_string(),
-            budget,
-            started_at: qontain::runtime::now_secs(),
-        }])
-        .await?;
+    if let (Some(_), Some(budget)) = (&session, prepared.spec.budget.clone()) {
+        monitor_budget(&container_id, &prepared.name, budget).await?;
     }
 
     let short_id = super::text::short_id(&container_id);
     if args.detach {
         println!("Agent started in background: {short_id}");
-    } else {
-        println!("Agent running: {short_id}");
-        let attached = tokio::select! {
-            attached = runtime.attach(&container_id) => attached,
-            signal = signals.recv() => {
-                println!("{signal} received; stopping {instance_name}");
-                Ok(())
-            }
-        };
-        // The broker lives in this process, so the agent stops with it, and
-        // then its MCP servers.
-        let _ = runtime
-            .stop_agent(&container_id, false, AGENT_STOP_TIMEOUT_SECS)
-            .await;
-        if let Some(session) = &session {
-            session.stop_mcp_servers(None).await;
-        }
-        attached?;
+        return Ok(());
     }
+    println!("Agent running: {short_id}");
+    attach_until_stopped(
+        runtime.as_ref(),
+        session.as_ref(),
+        &container_id,
+        &prepared.name,
+        &mut signals,
+    )
+    .await
+}
 
+/// What is about to start, before anything does.
+fn print_start(args: &RunArgs, prepared: &Prepared) {
+    println!("Starting agent: {}", prepared.name);
+    println!(
+        "  Image: {}",
+        args.image.as_deref().or(args.file.as_deref()).unwrap_or("")
+    );
+    println!("  Ports: {}", prepared.ports.join(", "));
+    if let Some(grants) = &prepared.image_grants {
+        println!("  Image policy (accepted): {grants}");
+    }
+}
+
+/// The broker for this run and the usage file to reset once the name is
+/// ours (budgets are per run, as in compose); neither with the mock runtime.
+async fn start_broker() -> anyhow::Result<(Option<BrokerSession>, Option<std::path::PathBuf>)> {
+    if qontain::mode::mock_runtime() {
+        return Ok((None, None));
+    }
+    Ok((
+        Some(BrokerSession::start_for_run().await?),
+        Some(qontain::state::usage::UsageStore::default_path()?),
+    ))
+}
+
+/// Start the agent, or stop whatever an interrupted start left behind.
+async fn start_agent(
+    runtime: &dyn Runtime,
+    prepared: &Prepared,
+    config: &StartConfig,
+    signals: &mut StopSignals,
+) -> anyhow::Result<String> {
+    tokio::select! {
+        started = runtime.start_agent(&prepared.spec, config) => started,
+        signal = signals.recv() => {
+            // The interrupted start may have created the agent already.
+            let _ = runtime.stop_agent(prepared.name.as_str(), true, 0).await;
+            Err(anyhow::anyhow!("{signal} received during startup"))
+        }
+    }
+}
+
+/// Register the started agent's policy, stopping the agent if the broker
+/// cannot take it: an agent the broker cannot attribute must not run.
+async fn register_with_broker(
+    runtime: &dyn Runtime,
+    session: &BrokerSession,
+    container_id: &str,
+    name: &AgentName,
+    policy: AgentPolicy,
+) -> anyhow::Result<()> {
+    let registered = match runtime.agent_state(container_id) {
+        Ok(state) => broker_session::register_agent_policy(session.broker(), state, policy).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = registered {
+        let _ = runtime.stop_agent(container_id, true, 0).await;
+        return Err(e.context(format!("cannot register agent {name} with the broker")));
+    }
     Ok(())
+}
+
+/// Watch the agent's budget for as long as this process runs.
+async fn monitor_budget(
+    container_id: &str,
+    name: &AgentName,
+    budget: Budget,
+) -> anyhow::Result<()> {
+    Orchestrator::spawn_budget_monitor(vec![MonitoredAgent {
+        id: container_id.to_string(),
+        name: name.to_string(),
+        budget,
+        started_at: qontain::runtime::now_secs(),
+    }])
+    .await
+}
+
+/// Follow the agent until it exits or a stop signal arrives, then stop it
+/// and then its MCP servers: the broker lives in this process, so the
+/// agent stops with it.
+async fn attach_until_stopped(
+    runtime: &dyn Runtime,
+    session: Option<&BrokerSession>,
+    container_id: &str,
+    name: &AgentName,
+    signals: &mut StopSignals,
+) -> anyhow::Result<()> {
+    let attached = tokio::select! {
+        attached = runtime.attach(container_id) => attached,
+        signal = signals.recv() => {
+            println!("{signal} received; stopping {name}");
+            Ok(())
+        }
+    };
+    let _ = runtime
+        .stop_agent(container_id, false, AGENT_STOP_TIMEOUT_SECS)
+        .await;
+    if let Some(session) = session {
+        session.stop_mcp_servers(None).await;
+    }
+    attached
 }
 
 /// The validated spec, name and ports a run starts with, and the broker
