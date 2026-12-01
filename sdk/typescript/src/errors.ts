@@ -54,10 +54,10 @@ export class BrokerTransportError extends BrokerError {
   }
 }
 
-/** QONTAIN_BROKER is not set. */
+/** QONTAIN_BROKER, or the QONTAIN_MCP_<SERVER> asked for, is not set. */
 export class BrokerNotConfigured extends BrokerError {
-  constructor() {
-    super(undefined, `${BROKER_ENV} is not set; is this agent running under qontain with a broker?`);
+  constructor(variable = BROKER_ENV, hint = "is this agent running under qontain with a broker?") {
+    super(undefined, `${variable} is not set; ${hint}`);
   }
 }
 
@@ -76,11 +76,22 @@ const BY_STATUS: Record<number, typeof BrokerDenied> = {
 export const DENIAL_TYPE = "qontain_egress_denied";
 
 /** The BrokerDenied a broker response represents, or undefined if it is not a broker denial. */
-export function errorFor(status: number, body: unknown): BrokerError | undefined {
+export function errorFor(status: number, body: unknown): BrokerDenied | undefined {
   const error = isRecord(body) ? body.error : undefined;
-  if (!isRecord(error) || error.type !== DENIAL_TYPE) return undefined;
+  if (!isRecord(error)) return undefined;
+  return denialFor(status, error, String(error.message ?? ""), error.detail);
+}
+
+/** The BrokerDenied for `status`, or undefined if `denial` is not of the broker's denial type. */
+export function denialFor(
+  status: number,
+  denial: Record<string, unknown>,
+  message: string,
+  detail: unknown,
+): BrokerDenied | undefined {
+  if (denial.type !== DENIAL_TYPE) return undefined;
   const ErrorType = BY_STATUS[status] ?? BrokerDenied;
-  return new ErrorType(status, String(error.message ?? ""), error.detail);
+  return new ErrorType(status, message, detail);
 }
 
 export function isRecord(value: unknown): value is Record<string, unknown> {

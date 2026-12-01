@@ -15,3 +15,4 @@ export {
   ToolUnavailable,
   UpstreamError,
 } from "./errors.ts";
+export { mcpErrorFor, mcpUrl } from "./mcp.ts";

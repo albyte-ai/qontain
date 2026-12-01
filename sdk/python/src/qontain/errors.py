@@ -1,4 +1,4 @@
-from typing import Any, Optional
+from typing import Any, Dict, Optional
 
 BROKER_ENV = "QONTAIN_BROKER"
 
@@ -68,12 +68,12 @@ class BrokerTransportError(BrokerError):
 
 
 class BrokerNotConfigured(BrokerError, RuntimeError):
-    """QONTAIN_BROKER is not set."""
+    """QONTAIN_BROKER, or the QONTAIN_MCP_<SERVER> asked for, is not set."""
 
-    def __init__(self) -> None:
-        super().__init__(
-            None, f"{BROKER_ENV} is not set; is this agent running under qontain with a broker?"
-        )
+    def __init__(
+        self, variable: str = BROKER_ENV, hint: str = "is this agent running under qontain with a broker?"
+    ) -> None:
+        super().__init__(None, f"{variable} is not set; {hint}")
 
 
 _BY_STATUS = {
@@ -91,10 +91,17 @@ _BY_STATUS = {
 DENIAL_TYPE = "qontain_egress_denied"
 
 
-def error_for(status: int, body: Any) -> Optional[BrokerError]:
+def error_for(status: int, body: Any) -> Optional[BrokerDenied]:
     """The BrokerDenied a broker response represents, or None if it is not a broker denial."""
     error = body.get("error") if isinstance(body, dict) else None
-    if not isinstance(error, dict) or error.get("type") != DENIAL_TYPE:
+    if not isinstance(error, dict):
+        return None
+    return denial_for(status, error, str(error.get("message", "")), error.get("detail"))
+
+
+def denial_for(status: int, denial: Dict[str, Any], message: str, detail: Optional[Any]) -> Optional[BrokerDenied]:
+    """The BrokerDenied for `status`, or None if `denial` is not of the broker's denial type."""
+    if denial.get("type") != DENIAL_TYPE:
         return None
     cls = _BY_STATUS.get(status, BrokerDenied)
-    return cls(status, str(error.get("message", "")), error.get("detail"))
+    return cls(status, message, detail)

@@ -58,6 +58,24 @@ reached or did not answer within `timeout`; `Broker.from_env()` raises
 The broker token is sent as `X-Qontain-Token`, so `Authorization` stays free for
 the agent's own API keys. `call_tool(name)` with no arguments sends JSON `null`.
 
+MCP servers in the agent's `permissions.mcp` are reached through the broker:
+`mcp_url("issues")` returns `QONTAIN_MCP_ISSUES` (raising `BrokerNotConfigured`
+when the agent was not granted the server) for your MCP client to connect to.
+The broker answers a refused request with a JSON-RPC error carrying the denial
+in `error.data.qontain`; `mcp_error_for(response)` returns the error above that
+its `status` maps to (`BrokerDenied` for a refused transport, `400`), with the
+denial as `detail`, or None for a result or the server's own error.
+
+```python
+from qontain import mcp_error_for, mcp_url
+
+url = mcp_url("issues")
+response = client.call(url, "tools/call", {"name": "get_issue", "arguments": {"id": 7}})
+denial = mcp_error_for(response)
+if denial:
+    raise denial
+```
+
 A channel receiver runs only for deliveries the broker signed with this
 agent's `QONTAIN_WIRE_KEY` (set by qontain; `Agent(..., wire_key=...)`
 overrides it) within the last 300 seconds and not seen before; anything else

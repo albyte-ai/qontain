@@ -17,6 +17,7 @@ from .errors import (
     ToolUnavailable,
     UpstreamError,
 )
+from .mcp import mcp_error_for, mcp_url
 
 __all__ = [
     "Agent",
@@ -35,4 +36,6 @@ __all__ = [
     "SchemaViolation",
     "ToolUnavailable",
     "UpstreamError",
+    "mcp_error_for",
+    "mcp_url",
 ]
