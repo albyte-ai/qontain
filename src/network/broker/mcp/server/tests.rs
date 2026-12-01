@@ -7,8 +7,12 @@ fn a_server_keeps_its_url_host_and_tools() {
     let server =
         McpServer::new("issues", "https://mcp.example.com/mcp", false, &["search"]).unwrap();
     assert_eq!(server.name(), "issues");
-    assert_eq!(server.url().as_str(), "https://mcp.example.com/mcp");
+    let Target::Http(url) = server.target() else {
+        panic!("a server at a url");
+    };
+    assert_eq!(url.as_str(), "https://mcp.example.com/mcp");
     assert_eq!(server.host(), "mcp.example.com");
+    assert!(!server.is_stdio());
     assert!(!server.is_private());
     assert_eq!(server.tools(), ["search"]);
     assert!(server.credential().is_none());
@@ -117,4 +121,53 @@ fn a_spec_server_the_spec_would_refuse_is_refused_before_its_credential_is_read(
         .unwrap_err()
         .to_string();
     assert!(err.contains("private: true"), "{err}");
+}
+
+fn pipes() -> StdioConnection {
+    let (stdin, _) = tokio::io::duplex(64);
+    let (_, stdout) = tokio::io::duplex(64);
+    StdioConnection::new("researcher.mcp.files", stdin, stdout)
+}
+
+#[tokio::test]
+async fn a_stdio_server_is_reached_over_its_pipes_and_has_no_host() {
+    let server = McpServer::stdio("files", &["read"], pipes()).unwrap();
+    assert!(server.is_stdio());
+    assert!(matches!(server.target(), Target::Stdio(Some(_))));
+    assert_eq!(server.host(), "");
+    assert!(!server.is_private());
+    assert_eq!(server.tools(), ["read"]);
+}
+
+#[tokio::test]
+async fn a_stdio_server_name_follows_the_server_name_rules() {
+    let err = McpServer::stdio("Files", &[], pipes())
+        .unwrap_err()
+        .to_string();
+    assert!(err.starts_with("MCP server name"), "{err}");
+}
+
+#[tokio::test]
+async fn a_spec_stdio_server_runs_only_once_it_is_given_its_pipes() {
+    let spec = McpServerSpec {
+        command: "/usr/bin/files-mcp".into(),
+        tools: vec!["read".into()],
+        ..Default::default()
+    };
+    let server = McpServer::from_spec("files", &spec).unwrap();
+    assert!(matches!(server.target(), Target::Stdio(None)));
+    assert!(server.credential().is_none());
+
+    let running = server.with_connection(pipes());
+
+    assert!(matches!(running.target(), Target::Stdio(Some(_))));
+    assert_eq!(running.tools(), ["read"]);
+}
+
+#[tokio::test]
+async fn a_server_at_a_url_keeps_it_when_given_pipes() {
+    let server = McpServer::new("issues", "https://mcp.example.com/mcp", false, &[])
+        .unwrap()
+        .with_connection(pipes());
+    assert!(matches!(server.target(), Target::Http(_)));
 }

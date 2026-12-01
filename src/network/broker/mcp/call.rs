@@ -81,7 +81,11 @@ impl Exchange<'_> {
         call.fields.insert("req_id".into(), next_req_id().into());
         call.fields.insert("server".into(), self.server.into());
         let server = call.grant()?;
-        call.fields.insert("url_host".into(), server.host().into());
+        if server.is_stdio() {
+            call.fields.insert("transport".into(), "stdio".into());
+        } else {
+            call.fields.insert("url_host".into(), server.host().into());
+        }
         if headers.contains_key(header::ORIGIN) {
             return Err(call.deny_http(
                 StatusCode::FORBIDDEN,

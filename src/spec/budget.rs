@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Limits on an agent's spend, calls, time and request rate.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {
     #[serde(default)]

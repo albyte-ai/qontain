@@ -51,11 +51,13 @@ pub enum EventKind {
     /// A request on the broker's `/mcp/{server}` route, written when it
     /// ends.
     Mcp,
+    /// A stdio MCP server qontain launched exited while its run was live.
+    McpServerExited,
 }
 
 impl EventKind {
     /// Every kind.
-    pub const ALL: [EventKind; 8] = [
+    pub const ALL: [EventKind; 9] = [
         EventKind::Egress,
         EventKind::EgressDenied,
         EventKind::ToolCall,
@@ -64,6 +66,7 @@ impl EventKind {
         EventKind::RecorderTruncated,
         EventKind::ReplayDivergence,
         EventKind::Mcp,
+        EventKind::McpServerExited,
     ];
 
     /// The kind as written in the log.
@@ -77,6 +80,7 @@ impl EventKind {
             EventKind::RecorderTruncated => "recorder_truncated",
             EventKind::ReplayDivergence => "replay_divergence",
             EventKind::Mcp => "mcp",
+            EventKind::McpServerExited => "mcp_server_exited",
         }
     }
 }

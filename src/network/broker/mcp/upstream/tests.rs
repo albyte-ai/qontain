@@ -479,3 +479,47 @@ async fn a_sigv4_credential_signs_the_request_instead_of_setting_a_header() {
     );
     assert!(server.seen()[0].headers.contains_key("x-amz-date"));
 }
+
+#[tokio::test]
+async fn a_stdio_servers_tool_list_is_read_over_its_pipes_and_reaches_no_url() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let (broker_stdin, server_stdin) = tokio::io::duplex(1 << 16);
+    let (mut server_stdout, broker_stdout) = tokio::io::duplex(1 << 16);
+    let connection = super::super::StdioConnection::new("a.mcp.files", broker_stdin, broker_stdout);
+    let server = McpServer::stdio("files", &["tool0"], connection).unwrap();
+    let broker = broker(true);
+    let answering = tokio::spawn(async move {
+        let mut lines = tokio::io::BufReader::new(server_stdin).lines();
+        let line = lines.next_line().await.unwrap().unwrap();
+        let request: Value = serde_json::from_str(&line).unwrap();
+        let reply = answer(&request, json!({"tools": [{"name": "tool0"}]}));
+        server_stdout
+            .write_all(format!("{reply}\n").as_bytes())
+            .await
+            .unwrap();
+        request
+    });
+
+    let pages = upstream(&broker, server, modern())
+        .fetch_tools()
+        .await
+        .unwrap();
+
+    assert_eq!(pages[0]["tools"][0]["name"], "tool0");
+    assert_eq!(answering.await.unwrap()["method"], "tools/list");
+}
+
+#[tokio::test]
+async fn a_stdio_server_that_is_not_running_cannot_be_sent_anything() {
+    let spec = crate::spec::mcp::McpServerSpec {
+        command: "/usr/bin/files-mcp".into(),
+        ..Default::default()
+    };
+    let server = McpServer::from_spec("files", &spec).unwrap();
+    let broker = broker(true);
+    let err = upstream(&broker, server, modern())
+        .fetch_tools()
+        .await
+        .unwrap_err();
+    assert_eq!(err, FetchError::Failed(NOT_RUNNING.into()));
+}

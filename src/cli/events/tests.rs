@@ -45,3 +45,16 @@ fn an_mcp_event_reads_as_server_method_name_and_outcome() {
         "mcp issues tools/call get_issue differs from the recording (request_body)"
     );
 }
+
+#[test]
+fn an_mcp_server_exit_reads_as_its_principal_and_status() {
+    use qontain::state::events::EventKind as Recorded;
+    let exited = serde_json::json!({
+        "server": "files", "principal": "researcher.mcp.files", "exit_code": 3,
+        "outcome": "backend_failed",
+    });
+    assert_eq!(
+        super::summarize(Recorded::McpServerExited, &exited),
+        "researcher.mcp.files exited (status 3); not restarted"
+    );
+}

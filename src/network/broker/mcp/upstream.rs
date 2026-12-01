@@ -2,13 +2,15 @@
 //! `tools/list` it fetches itself, its refusals of the server's requests
 //! and the cancellation of a request the agent gave up on. Every request
 //! goes to the server's configured URL only, through the broker's guarded
-//! client, which follows no redirects, with the broker-held credential.
+//! client, which follows no redirects, with the broker-held credential;
+//! or, for a stdio server qontain launched, over its pipes and nowhere
+//! else.
 
 use super::super::destination::{Destinations, is_private_destination};
 use super::super::{BrokerState, TLS_SCHEME, read_capped};
 use super::jsonrpc::{self, Kind, Message};
 use super::protocol::{self, Era, Negotiated};
-use super::server::McpServer;
+use super::server::{McpServer, Target};
 use super::sse;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use serde_json::Value;
@@ -18,6 +20,9 @@ use std::sync::Arc;
 /// `tools/list` pages the broker reads before giving up on a server that
 /// keeps returning a cursor.
 const MAX_FETCHED_PAGES: usize = 32;
+/// Why a request cannot reach a stdio server: it was not started (under
+/// replay, say), so there are no pipes to it.
+const NOT_RUNNING: &str = "the MCP server is not running";
 /// The JSON-RPC ids of requests the broker makes itself start with it.
 const OWN_ID_PREFIX: &str = "qontain-";
 
@@ -89,8 +94,12 @@ impl Upstream {
         mut headers: HeaderMap,
         body: Vec<u8>,
     ) -> Result<reqwest::Response, SendError> {
+        let url = match self.server.target() {
+            Target::Http(url) => url.clone(),
+            Target::Stdio(Some(connection)) => return connection.exchange(&method, &body).await,
+            Target::Stdio(None) => return Err(SendError::Failed(NOT_RUNNING.into())),
+        };
         let state = &self.state;
-        let url = self.server.url().clone();
         let guarded = state.upstream_scheme == TLS_SCHEME;
         if guarded && !self.permits_literal() {
             return Err(SendError::PrivateAddress);

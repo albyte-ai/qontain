@@ -41,6 +41,7 @@ pub enum EventKind {
     RecorderTruncated,
     ReplayDivergence,
     Mcp,
+    McpServerExited,
 }
 
 impl From<EventKind> for events::EventKind {
@@ -54,6 +55,7 @@ impl From<EventKind> for events::EventKind {
             EventKind::RecorderTruncated => events::EventKind::RecorderTruncated,
             EventKind::ReplayDivergence => events::EventKind::ReplayDivergence,
             EventKind::Mcp => events::EventKind::Mcp,
+            EventKind::McpServerExited => events::EventKind::McpServerExited,
         }
     }
 }
@@ -203,6 +205,11 @@ fn summarize_kind(kind: events::EventKind, detail: &serde_json::Value) -> String
             get("differed"),
         ),
         events::EventKind::Mcp => format!("{} {}", mcp_call(&get, "method"), get("outcome")),
+        events::EventKind::McpServerExited => format!(
+            "{} exited (status {}); not restarted",
+            get("principal"),
+            get("exit_code")
+        ),
         events::EventKind::ChannelMessage => match get("outcome").as_str() {
             "rejected_schema" => format!(
                 "{} -> {} REJECTED by schema: {}",

@@ -10,6 +10,9 @@
 //! translating: the stateless 2026-07-28 revision, and 2025-06-18 and
 //! 2025-11-25 with `initialize` and broker-owned sessions. Resources,
 //! prompts and every server-initiated request are refused.
+//!
+//! A server is reached at its URL, or is a stdio server qontain launched,
+//! spoken to over its stdin and stdout behind the same checks.
 
 mod call;
 mod catalog;
@@ -21,10 +24,12 @@ mod relay;
 mod server;
 mod sessions;
 mod sse;
+mod stdio;
 mod upstream;
 
 pub(super) use call::handle_mcp;
 pub use server::McpServer;
+pub use stdio::StdioConnection;
 
 /// The content type of a JSON body.
 const JSON_CONTENT_TYPE: &str = "application/json";

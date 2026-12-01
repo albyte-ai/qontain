@@ -53,13 +53,26 @@ fn a_server_serializes_back_to_what_was_written() {
 )]
 #[case::with_tools("url: https://mcp.example.com/mcp\ntools: [a, b]\n")]
 fn a_well_formed_server_validates(#[case] yaml: &str) {
-    let url = server(yaml).validate().unwrap();
+    let url = server(yaml).validate().unwrap().expect("a server at a url");
     assert!(url.host_str().is_some());
 }
 
 #[rstest]
 #[case::not_a_url("url: mcp.example.com\n", "is not a URL")]
-#[case::empty_url("tools: [a]\n", "is not a URL")]
+#[case::neither_url_nor_command("tools: [a]\n", "set url (a Streamable HTTP server) or command")]
+#[case::both_url_and_command(
+    "url: https://mcp.example.com/mcp\ncommand: /bin/server\n",
+    "set url or command, not both"
+)]
+#[case::stdio_args_at_a_url(
+    "url: https://mcp.example.com/mcp\nargs: [-v]\n",
+    "args is for a stdio server"
+)]
+#[case::stdio_budget_at_a_url(
+    "url: https://mcp.example.com/mcp\nbudget: {max_tool_calls: 1}\n",
+    "budget is for a stdio server"
+)]
+#[case::stdio_tool_twice("command: /bin/server\ntools: [a, a]\n", "listed twice")]
 #[case::plain_http("url: http://mcp.example.com/mcp\n", "http needs private: true")]
 #[case::other_scheme("url: ftp://mcp.example.com/mcp\n", "ftp:// is not supported")]
 #[case::other_scheme_even_private(
@@ -94,10 +107,6 @@ fn a_well_formed_server_validates(#[case] yaml: &str) {
 #[case::server_requests(
     "url: https://mcp.example.com/mcp\nserver_requests: [sampling]\n",
     "server_requests is not supported yet"
-)]
-#[case::stdio(
-    "command: [npx, server]\n",
-    "command (a stdio server qontain launches) is not supported yet"
 )]
 #[case::ipv6_with_credential(
     "url: http://[::1]:8080/mcp\nprivate: true\ncredential: {header: authorization, from_env: TOKEN}\n",
@@ -190,13 +199,42 @@ fn ipv6_hosts_lose_their_brackets() {
 }
 
 #[test]
-fn the_grants_list_each_server_with_its_host_and_tools() {
+fn the_grants_list_each_server_with_its_host_or_command_and_tools() {
     let servers = map(
         "issues: {url: \"https://mcp.example.com/mcp\", tools: [search, get]}\n\
-         broken: {url: \"not a url\"}\n",
+         broken: {url: \"not a url\"}\n\
+         files: {command: /usr/bin/files-mcp, tools: [read]}\n",
     );
     assert_eq!(
         describe(&servers),
-        ["broken (: )", "issues (mcp.example.com: search, get)"]
+        [
+            "broken (: )",
+            "files (stdio /usr/bin/files-mcp: read)",
+            "issues (mcp.example.com: search, get)"
+        ]
     );
+}
+
+#[test]
+fn a_stdio_server_validates_without_a_url_and_never_overlaps_outbound() {
+    let servers =
+        map("files: {command: /usr/bin/files-mcp, outbound: [api.example.com], tools: [read]}\n");
+    let outbound: Vec<OutboundEntry> = serde_yaml::from_str("[api.example.com]").unwrap();
+    validate_mcp(&servers, Some(&outbound), &["10.0.0.0/8".into()]).unwrap();
+    assert!(servers["files"].is_stdio());
+    assert_eq!(servers["files"].validate().unwrap(), None);
+}
+
+#[test]
+fn a_stdio_server_serializes_back_to_what_was_written() {
+    let spec = server(
+        "command: /usr/bin/files-mcp\nargs: [--root, /data]\n\
+         env: {MODE: ro, TOKEN: {from_env: FILES_TOKEN}}\nimage: node:22-slim\n\
+         outbound: [api.example.com]\n\
+         credentials: {api.example.com: {header: x-api-key, from_env: KEY}}\n\
+         budget: {max_tokens: 10}\ntools: [read]\n",
+    );
+    let text = serde_yaml::to_string(&spec).unwrap();
+    assert_eq!(serde_yaml::from_str::<McpServerSpec>(&text).unwrap(), spec);
+    assert!(!text.contains("url"), "{text}");
 }

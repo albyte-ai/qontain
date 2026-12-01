@@ -265,6 +265,13 @@ impl BrokerConfig {
             validate_unmetered(&agent.unmetered, Some(&agent.outbound)).map_err(context)?;
             validate_mcp(&agent.mcp, Some(&agent.outbound), &[])
                 .map_err(|e| context(anyhow::anyhow!("mcp: {e}")))?;
+            if let Some((server, _)) = agent.mcp.iter().find(|(_, s)| s.is_stdio()) {
+                return Err(context(anyhow::anyhow!(
+                    "mcp: server {server}: the standalone broker does not launch stdio servers; \
+                     `qontain run` and `qontain compose up` do. Run the server behind Streamable \
+                     HTTP and set url"
+                )));
+            }
         }
         let wires: Vec<WireSpec> = self.wires.iter().map(WireConfig::wire_spec).collect();
         validate_wires(&wires, |agent| names.contains(agent))?;

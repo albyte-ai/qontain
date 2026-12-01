@@ -3,16 +3,23 @@
 //! an agent of the broker config), keyed by a server name that follows the
 //! agent name rules, since it appears in a URL path and a variable name.
 //!
-//! A server's `url`, `credential` and `private` come only from the local
-//! invocation: an image naming them could point the operator's secret at a
-//! host of its choosing (see `AgentSpec::strip_host_access`).
+//! A server is either reached over Streamable HTTP at its `url`, or is a
+//! stdio server qontain launches from `command` in a sandbox of its own
+//! (see [`stdio`]). A server's `url`, `credential`, `private` and
+//! `command` come only from the local invocation: an image naming them
+//! could point the operator's secret at a host of its choosing, or run a
+//! program of its choosing on the host (see `AgentSpec::strip_host_access`).
 
-use super::credentials::CredentialSpec;
+pub mod stdio;
+
+use super::budget::Budget;
+use super::credentials::{CredentialMap, CredentialSpec};
 use super::name::AgentName;
 use super::outbound::OutboundEntry;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
+pub use stdio::{EnvSource, McpEnvValue};
 
 /// Server name -> the server and what the agent may use of it.
 pub type McpMap = BTreeMap<String, McpServerSpec>;
@@ -25,14 +32,42 @@ const PLAIN_SCHEME: &str = "http";
 /// The server-initiated interactions `server_requests` may name.
 pub const SERVER_REQUEST_KINDS: [&str; 3] = ["sampling", "elicitation", "roots"];
 
-/// One MCP server an agent may reach, and which of its tools.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+/// One MCP server an agent may reach, and which of its tools: `url` or
+/// `command`, exactly one of them.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct McpServerSpec {
     /// The server's Streamable HTTP endpoint: `https`, or `http` with
     /// `private`; no user name, password or fragment.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub url: String,
+    /// A stdio server: the absolute path, inside its sandbox, of the
+    /// program qontain starts with the run and speaks MCP to over its
+    /// stdin and stdout.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub command: String,
+    /// The stdio server's arguments.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// The stdio server's own variables: values, or secrets read from
+    /// qontain's environment or a file. The agent never sees them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, McpEnvValue>,
+    /// The base image the stdio server's sandbox runs (as `runtime.base`);
+    /// the agent's when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// Hosts the stdio server may reach through the broker, under its own
+    /// name; none when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outbound: Vec<OutboundEntry>,
+    /// Credentials the broker injects on the stdio server's egress, as
+    /// `permissions.network.credentials` does for an agent.
+    #[serde(default, skip_serializing_if = "CredentialMap::is_empty")]
+    pub credentials: CredentialMap,
+    /// The stdio server's own budget for its egress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<Budget>,
     /// The credential the broker sets on every request to `url`; the agent
     /// never holds it, and any credential the agent sends is dropped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -54,10 +89,6 @@ pub struct McpServerSpec {
     /// request, so a non-empty list is refused by validation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub server_requests: Vec<String>,
-    /// A stdio server qontain would launch. Not supported yet; refused by
-    /// validation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command: Option<serde_json::Value>,
 }
 
 /// An allowlisted tool: its name, and a definition digest to pin it to
@@ -139,14 +170,32 @@ impl McpServerSpec {
         self.tools.iter().map(|t| t.name.clone()).collect()
     }
 
-    /// Checks that need only this server: a usable URL and credential, and
-    /// nothing a later qontain version will support. Returns the URL.
-    pub fn validate(&self) -> anyhow::Result<reqwest::Url> {
-        if self.command.is_some() {
-            anyhow::bail!(
-                "command (a stdio server qontain launches) is not supported yet; run the server \
-                 behind Streamable HTTP and set url"
-            );
+    /// Whether qontain launches this server and speaks stdio to it.
+    pub fn is_stdio(&self) -> bool {
+        !self.command.is_empty()
+    }
+
+    /// Checks that need only this server: a usable URL and credential, or
+    /// a usable command and what it runs with, and nothing a later qontain
+    /// version will support. Returns the URL of a Streamable HTTP server.
+    pub fn validate(&self) -> anyhow::Result<Option<reqwest::Url>> {
+        let url = match (self.url.is_empty(), self.is_stdio()) {
+            (false, true) => anyhow::bail!("set url or command, not both"),
+            (true, true) => {
+                stdio::validate(self)?;
+                None
+            }
+            _ => Some(self.checked_http()?),
+        };
+        self.validate_allowlists()?;
+        Ok(url)
+    }
+
+    /// The URL and credential of a Streamable HTTP server, and none of the
+    /// fields of a stdio one.
+    fn checked_http(&self) -> anyhow::Result<reqwest::Url> {
+        if let Some(field) = stdio::stdio_field_set(self) {
+            anyhow::bail!("{field} is for a stdio server (command), not one at a url");
         }
         let url = self.checked_url()?;
         if let Some(credential) = &self.credential {
@@ -159,6 +208,12 @@ impl McpServerSpec {
             }
             credential.validate(&host)?;
         }
+        Ok(url)
+    }
+
+    /// The tools, resources, prompts and server requests, which both kinds
+    /// of server take.
+    fn validate_allowlists(&self) -> anyhow::Result<()> {
         let mut seen = HashSet::new();
         for tool in &self.tools {
             if tool.name.trim().is_empty() {
@@ -194,11 +249,16 @@ impl McpServerSpec {
                  elicitation and roots request a server sends"
             );
         }
-        Ok(url)
+        Ok(())
     }
 
     /// `url`, once it passes the URL rules.
     fn checked_url(&self) -> anyhow::Result<reqwest::Url> {
+        if self.url.is_empty() {
+            anyhow::bail!(
+                "set url (a Streamable HTTP server) or command (a stdio server qontain launches)"
+            );
+        }
         let url = reqwest::Url::parse(&self.url)
             .map_err(|_| anyhow::anyhow!("url {:?} is not a URL", self.url))?;
         match url.scheme() {
@@ -256,7 +316,10 @@ pub fn validate_mcp(
     for (name, server) in servers {
         validate_server_name(name)?;
         let context = |e: anyhow::Error| anyhow::anyhow!("server {name}: {e}");
-        let host = url_host(&server.validate().map_err(context)?);
+        let Some(url) = server.validate().map_err(context)? else {
+            continue;
+        };
+        let host = url_host(&url);
         if let Some(entry) = outbound.and_then(|o| covering_outbound(o, &host)) {
             anyhow::bail!(
                 "server {name}: {host} is also covered by outbound entry {}, so the agent could \
@@ -296,16 +359,21 @@ fn covering_direct<'a>(direct: &'a [String], host: &str) -> Option<&'a str> {
         })
 }
 
-/// `name (host: tool, tool)` for each server, for the grants an operator
+/// `name (host: tool, tool)` for each server, or `name (stdio command:
+/// tool, tool)` for one qontain launches, for the grants an operator
 /// reviews.
 pub fn describe(servers: &McpMap) -> Vec<String> {
     servers
         .iter()
         .map(|(name, server)| {
-            let host = reqwest::Url::parse(&server.url)
-                .map(|u| url_host(&u))
-                .unwrap_or_default();
-            format!("{name} ({host}: {})", server.tool_names().join(", "))
+            let place = if server.is_stdio() {
+                format!("stdio {}", server.command)
+            } else {
+                reqwest::Url::parse(&server.url)
+                    .map(|u| url_host(&u))
+                    .unwrap_or_default()
+            };
+            format!("{name} ({place}: {})", server.tool_names().join(", "))
         })
         .collect()
 }

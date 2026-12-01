@@ -69,3 +69,12 @@ fn a_broker_agents_mcp_servers_are_read_and_validated() {
     )));
     assert!(insecure.contains("http needs private: true"), "{insecure}");
 }
+
+#[test]
+fn the_standalone_broker_refuses_a_stdio_server_it_cannot_launch() {
+    let err = error_of(BrokerConfig::parse(
+        "agents:\n  - name: a\n    source_ips: [10.0.0.5]\n    mcp:\n      files: {command: /usr/bin/files-mcp}\n",
+    ));
+    assert!(err.starts_with("agent 'a': mcp: server files: "), "{err}");
+    assert!(err.contains("does not launch stdio servers"), "{err}");
+}

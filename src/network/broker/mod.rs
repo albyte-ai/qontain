@@ -32,7 +32,7 @@ pub use attribution::RegistrationGuard;
 pub use auth::TOKEN_HEADER;
 pub use credentials::{Credential, RELOAD_INTERVAL as CREDENTIAL_RELOAD_INTERVAL};
 pub use host::{AllowEntry, Allowlist, HostPattern, HostScope, Verdict, egress_host, host_allowed};
-pub use mcp::McpServer;
+pub use mcp::{McpServer, StdioConnection};
 pub use replay::{ReplayCache, ReplayMode};
 pub use wire_auth::WireKey;
 
