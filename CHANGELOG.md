@@ -61,6 +61,9 @@ are marked **Breaking**.
 - A truncated Anthropic stream sent with a content type other than
   `text/event-stream` is charged its `message_start` input tokens too, not
   only the output of its last usage.
+- iptables calls wait at most 10 seconds for the xtables lock where the
+  installed iptables (1.6 or later) can bound the wait, instead of
+  waiting for good behind a process that never releases it.
 
 ## [0.1.0] - 2026-12-01
 
