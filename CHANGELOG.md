@@ -8,10 +8,35 @@ are marked **Breaking**.
 
 ## [Unreleased]
 
-There is no tagged release yet. This section covers everything since the
-first commit.
+## [0.1.0] - 2026-12-01
+
+The first release. This section covers everything since the first commit.
 
 ### Security
+
+- The broker reads an IP-literal host the way its URL parser does, so
+  `127.1`, `0x7f.0.0.1`, `2130706433` and octal forms are refused as
+  private addresses instead of reaching loopback or instance metadata.
+- A broker-held credential cannot be swapped out with a percent-encoded
+  parameter name (`?k%65y=`), and a credential that is not ASCII is now
+  redacted from the flight recorder.
+- `%2e%2e` and `\` in a path no longer escape an unmetered endpoint or an
+  `unmetered:` prefix, and CONNECT tunnels honour
+  `QONTAIN_RECORDER_REQUIRED` like every other route.
+- Read-only volumes are bound without their submounts, so a filesystem
+  mounted under a `:ro` volume's host directory is no longer writable in
+  the sandbox. A sandbox process that cannot drop its capabilities stops
+  the sandbox.
+- The firewall guard tells an agent's chains from same-named chains in
+  another table or family, and every iptables call waits for the xtables
+  lock.
+- Image layers are bounded in size and metadata, a registry token is never
+  sent to another host over plain HTTP, and a local image whose manifest
+  cannot be read is reported instead of being pulled from a registry of the
+  same name without the image-policy check.
+- A whitespace-only AWS key is refused instead of signing with an empty
+  key, and a compose volume with an empty host path (`:/data`) is refused
+  instead of mounting the compose directory.
 
 - **Breaking:** the broker connects only to public unicast addresses for
   `/egress` as well as CONNECT tunnels. An allowlisted name that resolves
@@ -286,6 +311,17 @@ first commit.
 
 ### Fixed
 
+- Budgets stay enforced when `usage.json` cannot be read: budgeted
+  requests are refused until it can, instead of counting from zero.
+- An unreachable or slow Docker daemon no longer makes a running agent look
+  exited, which dropped its record and, as root, its host firewall rules.
+- `stop` and `kill-all` keep an agent on record, and report it, when they
+  cannot kill it; an agent started with sudo is no longer forgotten by a
+  non-root `compose down`.
+- On a freshly booted host the sandbox mounts overlayfs instead of falling
+  back to a read-only root because the kernel module was not loaded yet.
+- With `RUST_BACKTRACE` set, a failed background start shows its error
+  instead of only backtrace frames.
 - Native and microVM agents' firewall is checked every 2 seconds by the
   process holding the agent. Rules removed outside qontain (a firewalld
   reload, `iptables -F`) are logged at error and restored; if they cannot
@@ -336,3 +372,6 @@ first commit.
 - Reporting: `run -d`, `compose up -d` and `kill-all` report background
   failures; `inspect`, `top`, `ps` and `events` show only recorded facts and
   escape terminal control characters; `logs --follow` no longer drops lines.
+
+[Unreleased]: https://github.com/albyte-ai/qontain/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/albyte-ai/qontain/releases/tag/v0.1.0
