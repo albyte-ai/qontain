@@ -123,7 +123,10 @@ for tool in sudo dnf apt-get cargo; do
   printf '#!/bin/sh\necho "%s ran: $*" >> "%s/ran.log"\nexit 99\n' "$tool" "$work" > "$work/fake/nokrun/$tool"
 done
 printf '#!/bin/sh\necho "gh $*" >> "%s/gh.log"\n' "$work" > "$work/fake/gh-ok/gh"
-printf '#!/bin/sh\necho "verification failed" >&2\nexit 1\n' > "$work/fake/gh-bad/gh"
+printf '#!/bin/sh\n[ "$1 $2" = "auth status" ] && exit 0\necho "verification failed" >&2\nexit 1\n' > "$work/fake/gh-bad/gh"
+mkdir -p "$work/fake/gh-out"
+printf '#!/bin/sh\necho "gh $*" >> "%s/gh-out.log"\n[ "$1 $2" = "auth status" ] && exit 1\nexit 0\n' "$work" > "$work/fake/gh-out/gh"
+chmod 755 "$work/fake/gh-out/gh"
 chmod 755 "$work"/fake/*/*
 
 base_path=$PATH
@@ -241,6 +244,11 @@ check "--verify-provenance runs gh attestation verify" '[ "$status" = 0 ] && gre
 d=$work/prov-bad
 with_args QONTAIN_INSTALL_DIR="$d" PATH="$work/fake/gh-bad:$base_path" -- --verify-provenance
 check "a failed attestation is refused and installs nothing" '[ "$status" != 0 ] && has "gh attestation verify failed" && nothing_in "$d"'
+d=$work/prov-out
+with_args QONTAIN_INSTALL_DIR="$d" PATH="$work/fake/gh-out:$base_path" -- --verify-provenance
+check "a gh that is not logged in is refused before the download" '[ "$status" != 0 ] && has "gh auth login" && nothing_in "$d" && ! grep -q "attestation" "$work/gh-out.log"'
+with_args QONTAIN_INSTALL_DIR="$d" GH_TOKEN=t PATH="$work/fake/gh-out:$base_path" -- --verify-provenance
+check "... but GH_TOKEN counts as logged in" '[ "$status" = 0 ] && grep -q "gh attestation verify" "$work/gh-out.log"'
 
 echo "--- platforms"
 d=$work/unsupported

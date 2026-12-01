@@ -397,6 +397,11 @@ got_version=v${stem#"$prefix"}
 got_version=${got_version%"-$target"}
 
 say "downloading $name"
+if [ "$provenance" = 1 ]; then
+  have gh || die "--verify-provenance needs the GitHub CLI (gh): https://cli.github.com"
+  [ -n "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ] || gh auth status > /dev/null 2>&1 \
+    || die "--verify-provenance needs gh to be logged in: run gh auth login (or set GH_TOKEN), then rerun"
+fi
 fetch "$release_url/$name" "$tmp/$name" || die "could not download $release_url/$name"
 got_sum=$(sha256_of "$tmp/$name") \
   || die "needs sha256sum or shasum to verify the download; nothing was installed"
@@ -405,7 +410,6 @@ got_sum=$(sha256_of "$tmp/$name") \
 say "checksum ok ($want_sum)"
 
 if [ "$provenance" = 1 ]; then
-  have gh || die "--verify-provenance needs the GitHub CLI (gh): https://cli.github.com"
   gh attestation verify "$tmp/$name" --repo "$REPO" > /dev/null \
     || die "gh attestation verify failed for $name; nothing was installed"
   say "build provenance ok (built by $REPO's release workflow)"

@@ -110,7 +110,7 @@ backend; build it from source with `--features docker`.
 | `--version vX.Y.Z` | Install this release instead of the latest |
 | `--microvm` | Install microVM support: libkrun, and on Linux the microVM build. The default on macOS |
 | `--no-microvm` | Linux: only the namespace sandbox (the default). Refused on macOS, whose release needs libkrun |
-| `--verify-provenance` | Also verify the archive's build attestation with `gh` |
+| `--verify-provenance` | Also verify the archive's build attestation with `gh`, which must be logged in (`gh auth login`, or `GH_TOKEN` set) |
 | `--dry-run` | Print what would be done; download and change nothing |
 | `--uninstall` | Remove `qontain` and `qontain-guest` from the install directory |
 | `--from-source` | Build from the clone the script is in (`scripts/build-from-source.sh`) |
