@@ -27,6 +27,23 @@ are marked **Breaking**.
   request is recorded as an `mcp` event, strict replay matches it without
   its JSON-RPC id, and `/metrics` counts MCP requests and filtered tools.
   A server's URL, credential and other grants never come from an image.
+- Stdio MCP servers: `command:` (with `args`, `env`, `image`, and the
+  server's own `outbound`, `credentials` and `budget`) instead of `url:`
+  under `permissions.mcp` or a compose service's `mcp:`. qontain starts
+  the server with `qontain run` or `compose up`, before its agent, in a
+  native sandbox of its own as the principal `<agent>.mcp.<server>`,
+  whose egress the broker allowlists, credentials, budgets and records
+  under that name. The broker speaks newline-delimited JSON-RPC to the
+  server's stdin and stdout behind the same `/mcp/{server}` checks as a
+  Streamable HTTP server. `env` values may be read from qontain's
+  environment or a file and never reach the agent. The server's stderr
+  goes to the run's log; it is stopped with the run (stdin closed, then
+  SIGTERM, then SIGKILL), and one that exits is recorded as an
+  `mcp_server_exited` event and not restarted, its calls answered with
+  `mcp_upstream_failed`. A microVM agent needs
+  `QONTAIN_ALLOW_ISOLATION_DOWNGRADE=1` for one, and the standalone
+  broker config refuses `command`. An image's MCP servers, `command`
+  included, are never used.
 
 ## [0.1.0] - 2026-12-01
 

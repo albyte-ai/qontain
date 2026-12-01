@@ -304,9 +304,10 @@ agent of the standalone broker config (`qontain broker --config`).
 
 ## MCP servers
 
-An agent can reach Model Context Protocol servers over Streamable HTTP
-through the broker's `/mcp/{server}` route, which parses every JSON-RPC
-message in both directions. The agent sees and calls only the tools you
+An agent can reach Model Context Protocol servers over Streamable HTTP,
+and stdio servers qontain launches for it, through the broker's
+`/mcp/{server}` route, which parses every JSON-RPC message in both
+directions. The agent sees and calls only the tools you
 list, with arguments the tool's schema accepts, within `max_tool_calls`,
 and never holds the server's credential. Declare each server under
 `permissions.mcp`:
@@ -354,9 +355,74 @@ the standalone broker config.
   Qontainfile you run with `--file`, the compose file or the broker
   config.
 - Not supported yet, and refused by validation: `resources`, `prompts`,
-  tool definition pins (`{name, sha256}`), `server_requests` and `command`
-  (a stdio server qontain would launch). OAuth flows are not run; use a
-  token you already hold.
+  tool definition pins (`{name, sha256}`) and `server_requests`. OAuth
+  flows are not run; use a token you already hold.
+
+**Stdio servers.** Set `command` instead of `url` (exactly one of the two)
+and qontain starts the server with the run, in a sandbox of its own, and
+speaks MCP to it over its stdin and stdout (one JSON-RPC message per line,
+as the MCP stdio transport defines it). The agent reaches it at
+`/mcp/{server}` with the same checks as a server at a URL: filtered
+`tools/list`, checked `tools/call`, `max_tool_calls`, refusals, events and
+replay.
+
+```yaml
+permissions:
+  mcp:
+    files:
+      command: /usr/local/bin/files-mcp     # absolute, inside its sandbox
+      args: [--root, /data]
+      image: node:22-slim                    # default: the agent's runtime.base
+      env:
+        MODE: read-only
+        FILES_TOKEN: {from_env: FILES_TOKEN} # or {from_file: /run/secrets/files}
+      outbound: [api.files.example]          # the server's own egress
+      credentials:
+        api.files.example: {header: authorization, scheme: Bearer, from_env: FILES_API_KEY}
+      budget: {max_cost_usd: 1.00}
+      tools: [read_file, list_dir]
+```
+
+- The server runs as its own principal, `<agent>.mcp.<server>`, in the
+  native sandbox (Linux, root): its own namespaces, seccomp policy, cgroup
+  (512 MiB, one CPU, 256 tasks), no volumes, no published ports and no
+  `direct` openings. Its network reaches only the broker, under its own
+  name: `outbound`, `credentials` (as under
+  `permissions.network.credentials`, checked against its `outbound`) and
+  `budget` apply to its egress and are recorded under the principal. It
+  calls no `/tools` and no MCP server.
+- `env` values are literal, or read from qontain's environment or a file
+  when the server starts. They are the server's alone: the agent's
+  environment never has them, and qontain warns if `-e` or the spec's
+  `env` gives the agent a variable a server's secret is read from. The
+  broker's variables (`HTTPS_PROXY`, `QONTAIN_BROKER`, ...) are set after
+  `env` and win.
+- A server whose secret cannot be read fails the run before anything
+  starts. Each server starts before its agent; if it cannot start, the
+  agent is not started either.
+- An agent with `isolation: microvm` is refused a stdio server unless
+  `QONTAIN_ALLOW_ISOLATION_DOWNGRADE=1`: the server's native sandbox
+  isolates less than a microVM. Other hosts (macOS, builds without the
+  native sandbox) refuse stdio servers; run the server behind Streamable
+  HTTP there.
+- The server's stderr goes to the run's log (qontain's stderr, or the log
+  file of a detached run), each line prefixed `[<agent>.mcp.<server>]`.
+  Lines on stdout that are not JSON-RPC are logged and dropped, and one
+  over `QONTAIN_MAX_REQUEST_BYTES`'s default (32 MiB) ends the connection.
+  Requests the server sends (sampling, elicitation, roots) are answered
+  `-32601`, its notifications are not relayed, and a stdio server has no
+  session: a legacy `initialize` opens none.
+- When the run ends, each server's stdin is closed, then after 3 seconds
+  it is sent SIGTERM, then after 3 more it is killed. A server that exits
+  during the run is recorded as an `mcp_server_exited` event (with its
+  principal and exit status) and logged as an error; it is not restarted.
+  The call in flight gets `mcp_upstream_failed` (`-32004`) and is counted,
+  and every later call gets the same error without being counted.
+- `command` and its arguments come only from your own configuration: an
+  image's `permissions.mcp` is dropped whole. Compose services take the
+  same block; the standalone broker config refuses `command`, since only
+  `qontain run` and `qontain compose up` launch servers. Replay launches
+  no server and reads none of its secrets.
 
 **Protocol versions.** The broker relays revision 2026-07-28 (stateless)
 and the legacy revisions 2025-06-18 and 2025-11-25 (with `initialize`) in
@@ -435,7 +501,7 @@ reach the agent unchanged; its `401` or `403` becomes
 followed.
 
 **Recording and replay.** Each request is one `mcp` event, written when it
-ends, with the server, its host, the method, the tool name, the agent's
+ends, with the server, its host (or `transport: stdio`), the method, the tool name, the agent's
 protocol version and JSON-RPC id, the session, the request's
 `request_sha256`, the answer, for a stream the forwarded notifications
 (their bodies under `notifications_body` with `record: full`), and for a
