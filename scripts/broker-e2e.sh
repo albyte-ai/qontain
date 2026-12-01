@@ -4,6 +4,9 @@
 # scripts/microvm-e2e.sh, plus outbound HTTPS to api.anthropic.com.
 # Usage: sudo scripts/broker-e2e.sh [path/to/qontain]
 set -euo pipefail
+# A microVM boots slowly on a nested-virtualization CI runner, and the
+# agent's last checks hold connections open for several seconds each.
+AGENT_DONE_WAIT_SECS=300
 
 die() { printf 'error: %s\n' "$*" >&2; exit 2; }
 
@@ -95,7 +98,7 @@ export QONTAIN_TOOL_LOOKUP="http://127.0.0.1:$tool_port"
 "$qontain" compose up -f "$work/compose.yaml" > "$work/compose.out" 2>&1 &
 compose_pid=$!
 pids+=("$compose_pid")
-for _ in $(seq 120); do
+for _ in $(seq "$AGENT_DONE_WAIT_SECS"); do
   grep -q agent-done "$work/compose.out" && break
   sleep 1
 done
