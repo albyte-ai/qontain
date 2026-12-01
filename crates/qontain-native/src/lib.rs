@@ -16,7 +16,7 @@ pub use network::{
     AgentRange, BROKER_VIRTUAL_IP, cleanup_orphaned_veth, parse_direct_destinations,
 };
 pub use sandbox::{
-    NativeContainer, NativeContainerConfig, SandboxNetwork, SandboxOptions, VmmLaunch,
+    NativeContainer, NativeContainerConfig, SandboxNetwork, SandboxOptions, SandboxStdio, VmmLaunch,
 };
 pub use view::{ViewBind, VmmView};
 

@@ -108,6 +108,19 @@ pub struct SandboxOptions {
     /// (symlinks are not followed), e.g. the directory it creates its vsock
     /// sockets in. qontain still owns their parent directories.
     pub vmm_owned: Vec<PathBuf>,
+    /// Descriptors that become the workload's stdin, stdout and stderr
+    /// instead of qontain's own, e.g. the pipes of a server spoken to over
+    /// stdio. The caller keeps them open until `start_with` returns and
+    /// then closes its copies, so the workload's exit is seen as EOF.
+    pub stdio: Option<SandboxStdio>,
+}
+
+/// The workload's standard descriptors, see [`SandboxOptions::stdio`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SandboxStdio {
+    pub stdin: RawFd,
+    pub stdout: RawFd,
+    pub stderr: RawFd,
 }
 
 impl Default for SandboxOptions {
@@ -120,6 +133,7 @@ impl Default for SandboxOptions {
             network: SandboxNetwork::default(),
             vmm_view: VmmView::default(),
             vmm_owned: Vec::new(),
+            stdio: None,
         }
     }
 }
@@ -272,6 +286,7 @@ impl NativeContainer {
             payload,
             uid: options.uid,
             gid: options.gid,
+            stdio: options.stdio,
         };
 
         let (process, report) = spawn(&plan, |pid| {
@@ -624,6 +639,7 @@ struct ChildPlan {
     payload: Payload,
     uid: u32,
     gid: u32,
+    stdio: Option<SandboxStdio>,
 }
 
 /// Exit at once if the parent that forked this process is gone: the
@@ -642,6 +658,9 @@ fn exit_unless_parent_is(parent: libc::pid_t) {
 fn child1(plan: &ChildPlan, ready: RawFd, go: RawFd, reporter: Reporter) -> ! {
     let r = &reporter;
     exit_unless_parent_is(plan.parent);
+    if let Some(stdio) = plan.stdio {
+        connect_stdio(stdio).unwrap_or_else(|f| r.fail(f));
+    }
     child::close_fds_except([ready, go, reporter.fd()]);
     // SAFETY: unshare takes flags only.
     check(
@@ -693,6 +712,22 @@ fn child1(plan: &ChildPlan, ready: RawFd, go: RawFd, reporter: Reporter) -> ! {
     )
     .unwrap_or_else(|f| r.fail(f));
     process::supervise(reporter, || init(plan, reporter, lifeline))
+}
+
+/// Make `stdio` this process's standard descriptors, which init and the
+/// workload inherit. Before `close_fds_except`, which closes the originals.
+/// Async-signal-safe.
+fn connect_stdio(stdio: SandboxStdio) -> Result<(), Fail> {
+    for (fd, target) in [
+        (stdio.stdin, libc::STDIN_FILENO),
+        (stdio.stdout, libc::STDOUT_FILENO),
+        (stdio.stderr, libc::STDERR_FILENO),
+    ] {
+        // SAFETY: dup2 takes integers; replacing this process's standard
+        // descriptors is what the caller asked for.
+        check(unsafe { libc::dup2(fd, target) }, Stage::Stdio)?;
+    }
+    Ok(())
 }
 
 /// PID 1 of the sandbox.

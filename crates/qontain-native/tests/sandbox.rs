@@ -17,7 +17,9 @@
 mod common;
 
 use common::status_field;
-use qontain_native::{NativeContainer, NativeContainerConfig, RootfsMode, SandboxOptions};
+use qontain_native::{
+    NativeContainer, NativeContainerConfig, RootfsMode, SandboxOptions, SandboxStdio,
+};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -336,6 +338,44 @@ fn stop_signals_reach_the_workload_and_its_status_comes_back() {
     assert_eq!(code, 42);
     // Reaped: signalling again must not reach a recycled pid.
     sandbox.kill().unwrap();
+}
+
+#[test]
+fn a_workload_given_pipes_reads_and_writes_them_and_its_exit_closes_them() {
+    use std::io::{BufRead, Read, Write};
+    use std::os::fd::AsRawFd;
+    if !privileged() {
+        return;
+    }
+    let fixture = Fixture::new("stdio");
+    let (stdin_read, mut stdin_write) = std::io::pipe().unwrap();
+    let (mut stdout_read, stdout_write) = std::io::pipe().unwrap();
+    let (mut stderr_read, stderr_write) = std::io::pipe().unwrap();
+    let options = SandboxOptions {
+        stdio: Some(SandboxStdio {
+            stdin: stdin_read.as_raw_fd(),
+            stdout: stdout_write.as_raw_fd(),
+            stderr: stderr_write.as_raw_fd(),
+        }),
+        ..Default::default()
+    };
+    let script = "read line; echo \"got $line\"; echo oops >&2";
+    let mut sandbox =
+        NativeContainer::start_with(&fixture.config("root-stdio", script), &options).unwrap();
+    drop((stdin_read, stdout_write, stderr_write));
+    stdin_write.write_all(b"ping\n").unwrap();
+    let mut answer = String::new();
+    std::io::BufReader::new(&mut stdout_read)
+        .read_line(&mut answer)
+        .unwrap();
+    assert_eq!(answer, "got ping\n");
+    let mut errors = String::new();
+    stderr_read.read_to_string(&mut errors).unwrap();
+    assert_eq!(errors, "oops\n");
+    let mut rest = Vec::new();
+    stdout_read.read_to_end(&mut rest).unwrap();
+    assert!(rest.is_empty(), "stdout ends when the workload exits");
+    assert_eq!(sandbox.wait().unwrap(), 0);
 }
 
 #[test]
