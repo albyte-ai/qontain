@@ -6,11 +6,14 @@
 # allowlisted and recorded under its own name; a server that exits is
 # recorded and not restarted; and nothing of it is left after the run.
 # Needs root, cgroup v2, iptables, outbound HTTPS to pull python:3.12-alpine
+# (QONTAIN_TEST_PYTHON_IMAGE names another copy, such as a mirror)
 # and to reach api.anthropic.com.
 # Usage: sudo scripts/mcp-stdio-e2e.sh [path/to/qontain]
 set -euo pipefail
 
 die() { printf 'error: %s\n' "$*" >&2; exit 2; }
+
+python_image=${QONTAIN_TEST_PYTHON_IMAGE:-python:3.12-alpine}
 
 qontain=$(realpath "${1:-target/release/qontain}")
 [ -x "$qontain" ] || die "qontain binary not found: $qontain"
@@ -65,14 +68,14 @@ time.sleep(600)
 EOF
 chmod 755 "$work/agent.py"
 
-SERVER_SCRIPT="$server_script" WORK="$work" python3 - <<'EOF'
+PYTHON_IMAGE="$python_image" SERVER_SCRIPT="$server_script" WORK="$work" python3 - <<'EOF'
 import json, os
 server = open(os.environ["SERVER_SCRIPT"]).read()
 work = os.environ["WORK"]
 compose = {
     "agents": {
         "researcher": {
-            "image": "python:3.12-alpine",
+            "image": os.environ["PYTHON_IMAGE"],
             "isolation": "container",
             "entrypoint": "/probe/agent.py",
             "volumes": [f"{work}:/probe:ro"],
