@@ -56,6 +56,12 @@ are marked **Breaking**.
   credentials accept IPv6 hosts, bracketed or not, and match them on any
   port.
 
+### Fixed
+
+- A truncated Anthropic stream sent with a content type other than
+  `text/event-stream` is charged its `message_start` input tokens too, not
+  only the output of its last usage.
+
 ## [0.1.0] - 2026-12-01
 
 The first release. This section covers everything since the first commit.

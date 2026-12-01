@@ -240,6 +240,17 @@ fn a_truncated_event_stream_sent_as_another_content_type_is_read_from_its_whole_
 }
 
 #[test]
+fn a_truncated_anthropic_stream_sent_as_another_content_type_keeps_its_input_tokens() {
+    let head = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-haiku-4-5\",\"usage\":{\"input_tokens\":900,\"output_tokens\":1}}}\n\nevent: content_block_delta\ndata: {\"ty";
+    let tail = b"pe\":\"text_delta\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":40}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    assert_metered(
+        extract_usage_from_parts(head, tail, false, false),
+        (900, 40),
+        HAIKU_4_5,
+    );
+}
+
+#[test]
 fn an_event_seen_in_both_the_head_and_the_tail_counts_once() {
     let head = b"data: {\"message\":{\"model\":\"claude-haiku-4-5\",\"usage\":{\"input_tokens\":900}}}\n\ndata: {\"usage\":{\"output_tokens\":40}}\n\ndata: {\"ty";
     let tail = b"\"usage\":{\"output_tokens\":40}}\n\ndata: {\"usage\":{\"output_tokens\":40}}\n";

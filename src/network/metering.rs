@@ -115,13 +115,17 @@ pub fn extract_usage_from_parts_with_model(
                 .or_else(|| usage_from_json_parts(head, head, model_hint))
         };
     }
-    if !event_stream && let Some(usage) = usage_from_json_parts(head, tail, model_hint) {
-        return Some(usage);
-    }
+    // Events first, whatever the content type: the last usage of a stream's
+    // tail lacks the input tokens its first event reported. JSON text has
+    // no line starting with `data:`, so a JSON body finds no events.
     let mut acc = SseUsage::default();
     acc.absorb(&whole_lines(head, false, true));
     acc.absorb(&whole_lines(tail, true, false));
-    acc.finish(model_hint)
+    let streamed = acc.finish(model_hint);
+    if streamed.is_some() || event_stream {
+        return streamed;
+    }
+    usage_from_json_parts(head, tail, model_hint)
 }
 
 /// A JSON body too large to keep whole, or one embedded in binary frames
