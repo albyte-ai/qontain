@@ -9,7 +9,15 @@
 
 <p align="center">
   <a href="https://github.com/albyte-ai/qontain/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/albyte-ai/qontain/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://crates.io/crates/qontain"><img alt="crates.io" src="https://img.shields.io/crates/v/qontain"></a>
+  <a href="https://pypi.org/project/qontain/"><img alt="PyPI" src="https://img.shields.io/pypi/v/qontain"></a>
+  <a href="https://www.npmjs.com/package/qontain"><img alt="npm" src="https://img.shields.io/npm/v/qontain"></a>
   <a href="#license"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue"></a>
+  <br>
+  <a href="#platform-support"><img alt="Platforms: Linux, macOS" src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey"></a>
+  <a href="#security-model"><img alt="Isolation: microVM" src="https://img.shields.io/badge/isolation-microVM-purple"></a>
+  <a href="https://github.com/albyte-ai/qontain/actions/workflows/mutants.yml"><img alt="Mutation tested" src="https://img.shields.io/badge/mutation-tested-brightgreen"></a>
+  <a href="SECURITY.md"><img alt="Security policy" src="https://img.shields.io/badge/security-policy-red"></a>
 </p>
 
 qontain runs each agent in its own microVM with no network: that is what a
