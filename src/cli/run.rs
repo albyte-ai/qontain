@@ -102,6 +102,12 @@ pub async fn execute(args: RunArgs) -> anyhow::Result<()> {
         reset_usage,
     };
 
+    let mut policy = prepared.policy.clone();
+    if let Some(session) = &session {
+        session
+            .start_mcp_servers(instance_name, spec, &mut policy)
+            .await?;
+    }
     // Held until the policy is registered; a failed start drops it and ends
     // the broker's wait for this agent.
     let registration = session.as_ref().map(BrokerSession::expect_agent);
@@ -118,12 +124,7 @@ pub async fn execute(args: RunArgs) -> anyhow::Result<()> {
     if let Some(session) = &session {
         let registered = match runtime.agent_state(&container_id) {
             Ok(state) => {
-                broker_session::register_agent_policy(
-                    session.broker(),
-                    state,
-                    prepared.policy.clone(),
-                )
-                .await
+                broker_session::register_agent_policy(session.broker(), state, policy).await
             }
             Err(e) => Err(e),
         };
@@ -158,10 +159,14 @@ pub async fn execute(args: RunArgs) -> anyhow::Result<()> {
                 Ok(())
             }
         };
-        // The broker lives in this process, so the agent stops with it.
+        // The broker lives in this process, so the agent stops with it, and
+        // then its MCP servers.
         let _ = runtime
             .stop_agent(&container_id, false, AGENT_STOP_TIMEOUT_SECS)
             .await;
+        if let Some(session) = &session {
+            session.stop_mcp_servers(None).await;
+        }
         attached?;
     }
 

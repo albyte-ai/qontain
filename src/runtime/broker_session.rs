@@ -5,6 +5,7 @@ use crate::network::broker::wire_auth::WIRE_KEY_ENV;
 use crate::network::broker::{
     AgentPolicy, Credential, EgressBroker, McpServer, RegistrationGuard, ReplayCache, Wire, WireKey,
 };
+use crate::runtime::mcp_servers::{self, Launcher, McpServers};
 use crate::runtime::{AbortOnDrop, BrokerHandle};
 use crate::spec::credentials::{credential_env_conflicts, resolve_credentials};
 use crate::spec::{AgentSpec, ComposeSpec};
@@ -44,8 +45,13 @@ pub struct BrokerSession {
     token: Option<String>,
     /// Replay answers from a recording, so no upstream credential is used.
     replay: bool,
+    /// The flight recorder's run id.
+    run_id: String,
     /// The key each wire destination verifies its deliveries with.
     wire_keys: HashMap<String, WireKey>,
+    /// The stdio MCP servers started for the session's agents, stopped
+    /// with it.
+    mcp: McpServers,
     _listeners: Vec<AbortOnDrop>,
 }
 
@@ -64,6 +70,7 @@ impl BrokerSession {
                 for (server, spec) in &service.mcp {
                     McpServer::from_spec(server, spec).with_context(|| format!("agent {name}"))?;
                 }
+                mcp_servers::check_secrets(name, &service.mcp)?;
             }
         }
         crate::network::broker::extra_roots()?;
@@ -105,9 +112,39 @@ impl BrokerSession {
             port,
             token,
             replay: replaying,
+            run_id,
             wire_keys,
+            mcp: McpServers::new(mcp_servers::default_launcher()),
             _listeners: listeners,
         })
+    }
+
+    /// This session, starting stdio MCP servers with `launcher` instead of
+    /// the native sandbox.
+    pub fn with_mcp_launcher(mut self, launcher: Arc<dyn Launcher>) -> Self {
+        self.mcp = McpServers::new(launcher);
+        self
+    }
+
+    /// Start agent `name`'s stdio MCP servers, each as its own principal,
+    /// and point its `policy` at them. Call before the agent starts, so it
+    /// never reaches a server that is not up yet. Replay starts none: it
+    /// answers from the recording.
+    pub async fn start_mcp_servers(
+        &self,
+        name: &str,
+        spec: &AgentSpec,
+        policy: &mut AgentPolicy,
+    ) -> Result<()> {
+        if self.replay {
+            return Ok(());
+        }
+        self.mcp.start(&self.handle(), name, spec, policy).await
+    }
+
+    /// Stop the stdio MCP servers of agent `name`, or of every agent.
+    pub async fn stop_mcp_servers(&self, name: Option<&str>) {
+        self.mcp.stop(&self.broker, name).await;
     }
 
     /// The broker for a single `qontain run` agent: a flight recorder and
@@ -134,6 +171,11 @@ impl BrokerSession {
 
     pub fn broker(&self) -> &Arc<EgressBroker> {
         &self.broker
+    }
+
+    /// The run id the flight recorder records this session under.
+    pub fn run_id(&self) -> &str {
+        &self.run_id
     }
 
     pub fn port(&self) -> u16 {
@@ -251,6 +293,15 @@ pub fn agent_policy(name: &str, spec: &AgentSpec, run_env: &[String]) -> Result<
         .iter()
         .map(|e| e.split_once('=').map_or(e.as_str(), |(k, _)| k))
         .chain(spec.env.keys().map(String::as_str));
+    let env_names: Vec<&str> = env_names.collect();
+    for var in mcp_servers::secret_env_conflicts(&spec.permissions.mcp, env_names.iter().copied()) {
+        let message = format!(
+            "agent {name} is given {var} in its environment, which also holds a secret of one of \
+             its stdio MCP servers: the agent can read it. Drop it from -e / env:"
+        );
+        tracing::warn!("{message}");
+        eprintln!("warning: {message}");
+    }
     for var in credential_env_conflicts(&network.credentials, env_names) {
         let message = format!(
             "agent {name} is given {var} in its environment, which also holds a credential the \

@@ -5,6 +5,8 @@
 
 #[path = "common/runtime.rs"]
 mod runtime_fixtures;
+#[path = "common/stdio_mcp.rs"]
+mod stdio_mcp;
 
 use qontain::runtime::orchestrator::Orchestrator;
 use qontain::runtime::testing::RecordingRuntime;
@@ -391,4 +393,78 @@ async fn a_replay_of_a_run_that_was_never_recorded_fails() {
         .unwrap_err();
     assert!(format!("{err:#}").contains("run-neverwas"), "{err:#}");
     assert!(runtime.started().is_empty());
+}
+
+/// A topology whose agent `researcher` has the fake stdio server `files`.
+fn stdio_compose() -> ComposeSpec {
+    let args = stdio_mcp::args()
+        .iter()
+        .map(|a| format!("\"{a}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    compose(&format!(
+        "agents:\n  researcher:\n    image: r\n    mcp:\n      files:\n        command: {}\n        \
+         args: [{args}]\n        tools: [search]\n",
+        stdio_mcp::COMMAND
+    ))
+}
+
+#[tokio::test]
+async fn compose_up_starts_an_agents_stdio_server_before_it_and_stops_it_with_the_run() {
+    isolated_home();
+    let _env = env_lock().await;
+    let _token = EnvVar::set("QONTAIN_BROKER_TOKEN", None);
+    let _bind = EnvVar::set("QONTAIN_BROKER_BIND", None);
+    let runtime = Arc::new(RecordingRuntime::default());
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = stdio_mcp::PlainLauncher::new(dir.path());
+
+    let launched = Orchestrator::with_runtime(runtime.clone())
+        .with_broker()
+        .with_mcp_launcher(launcher.clone())
+        .launch_until(&stdio_compose(), None, std::future::pending())
+        .await
+        .unwrap();
+
+    let process = launcher.process_of("researcher.mcp.files");
+    assert!(!process.has_exited());
+    assert_eq!(runtime.started(), ["researcher"]);
+    let (_, config) = &runtime.starts()[0];
+    let port = launched.broker_port().unwrap();
+    assert!(
+        config.env.iter().all(|e| !e.starts_with("FAKE_MCP")),
+        "the server's variables are not the agent's: {:?}",
+        config.env
+    );
+    assert_eq!(config.broker.as_ref().unwrap().port, port);
+
+    launched.stop_mcp_servers().await;
+
+    assert_eq!(process.exited_status(), Some(0));
+}
+
+#[tokio::test]
+async fn an_agent_that_fails_to_start_takes_its_stdio_servers_down_with_it() {
+    isolated_home();
+    let _env = env_lock().await;
+    let _token = EnvVar::set("QONTAIN_BROKER_TOKEN", None);
+    let _bind = EnvVar::set("QONTAIN_BROKER_BIND", None);
+    let runtime = Arc::new(RecordingRuntime::failing_on("researcher"));
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = stdio_mcp::PlainLauncher::new(dir.path());
+
+    let err = Orchestrator::with_runtime(runtime)
+        .with_broker()
+        .with_mcp_launcher(launcher.clone())
+        .launch_until(&stdio_compose(), None, std::future::pending())
+        .await
+        .err()
+        .unwrap();
+
+    assert!(
+        format!("{err:#}").contains("cannot start agent researcher"),
+        "{err:#}"
+    );
+    let process = launcher.process_of("researcher.mcp.files");
+    assert_eq!(process.exited_status(), Some(0));
 }

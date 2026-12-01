@@ -171,3 +171,18 @@ fn without_a_pidfd_the_watcher_waits_for_the_child_itself() {
         "waited without reaping it"
     );
 }
+
+#[tokio::test]
+async fn waiting_for_an_exit_without_a_timeout_ends_with_its_status() {
+    let registry = SandboxRegistry::default();
+    let exiting = registry.insert("exiting", "exiting", Sandbox::new(exiting_with(4)));
+    assert_eq!(
+        tokio::time::timeout(DEADLINE, exiting.exited())
+            .await
+            .unwrap(),
+        Some(4)
+    );
+    let released = registry.insert("released", "released", Sandbox::new(sleeper()));
+    drop(released.take_sandbox());
+    assert_eq!(released.exited().await, Some(UNKNOWN_EXIT));
+}

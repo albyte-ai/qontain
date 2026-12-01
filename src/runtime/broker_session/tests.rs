@@ -236,3 +236,23 @@ fn a_reset_breaker_trips_again_while_spend_is_over() {
     assert!(check_and_trip_breaker(&store, &["a".into()], 1.0, &breaker));
     assert!(breaker.load(Ordering::Relaxed));
 }
+
+#[test]
+fn an_agent_given_a_stdio_servers_secret_variable_is_warned() {
+    let spec = crate::spec::AgentSpec::parse(
+        "name: a\nversion: \"1\"\nruntime: {base: b}\nmodel: m\nentrypoint: /e\n\
+         permissions: {mcp: {files: {command: /bin/f, env: {T: {from_env: FILES_TOKEN}}}}}\n",
+    )
+    .unwrap();
+    let logs = crate::runtime::testing::logs_of(|| {
+        agent_policy("a", &spec, &["FILES_TOKEN=leaked".into()]).unwrap();
+    });
+    assert!(
+        logs.contains("is given FILES_TOKEN") && logs.contains("stdio MCP servers"),
+        "{logs}"
+    );
+    let quiet = crate::runtime::testing::logs_of(|| {
+        agent_policy("a", &spec, &["OTHER=x".into()]).unwrap();
+    });
+    assert!(!quiet.contains("stdio MCP servers"), "{quiet}");
+}

@@ -5,6 +5,8 @@
 
 #[path = "common/runtime.rs"]
 mod runtime_fixtures;
+#[path = "common/stdio_mcp.rs"]
+mod stdio_mcp;
 
 use qontain::network::broker::{AgentPolicy, EgressBroker, ReplayCache, ReplayMode};
 use qontain::runtime::broker_session::{self, BrokerSession};
@@ -296,4 +298,217 @@ async fn a_live_session_reads_an_agents_mcp_credentials_for_its_policy() {
         session.agent_policy("keyed", &unreadable, &[]).unwrap_err()
     );
     assert!(err.contains("agent keyed"), "{err}");
+}
+
+/// An agent granted the fake stdio server `issues`, whose token is read
+/// from `QONTAIN_TEST_ISSUES_TOKEN` and which reports it from its `env`
+/// tool.
+fn stdio_compose(agent: &str) -> ComposeSpec {
+    let args = stdio_mcp::args()
+        .iter()
+        .map(|a| format!("\"{a}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    compose(&format!(
+        "agents:\n  {agent}:\n    image: a\n    mcp:\n      issues:\n        command: {}\n        \
+         args: [{args}]\n        env:\n          FAKE_MCP_ENV_NAME: ISSUES_TOKEN\n          \
+         ISSUES_TOKEN: {{from_env: {TOKEN_SOURCE}}}\n        tools: [search, env, crash]\n",
+        stdio_mcp::COMMAND
+    ))
+}
+
+const TOKEN_SOURCE: &str = "QONTAIN_TEST_ISSUES_TOKEN";
+const TOKEN: &str = "issues-token-only-the-server-holds";
+
+/// A live session with `agent` registered at loopback and its stdio
+/// servers started by `launcher`.
+async fn stdio_session(
+    agent: &str,
+    launcher: &Arc<stdio_mcp::PlainLauncher>,
+) -> (BrokerSession, qontain::spec::AgentSpec) {
+    let compose = stdio_compose(agent);
+    let session = BrokerSession::start(&compose, None)
+        .await
+        .unwrap()
+        .with_mcp_launcher(launcher.clone());
+    let spec = compose.agents[agent].to_agent_spec(agent).unwrap();
+    let mut policy = session.agent_policy(agent, &spec, &[]).unwrap();
+    session
+        .start_mcp_servers(agent, &spec, &mut policy)
+        .await
+        .unwrap();
+    let state = AgentState {
+        id: agent.into(),
+        name: agent.into(),
+        container_ip: Some("127.0.0.1".into()),
+        ..Default::default()
+    };
+    broker_session::register_agent_policy(session.broker(), Some(state), policy)
+        .await
+        .unwrap();
+    (session, spec)
+}
+
+/// The agent's `tools/call` of `tool` on `issues`, as JSON-RPC.
+async fn call_tool(session: &BrokerSession, tool: &str) -> serde_json::Value {
+    let request = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": tool, "arguments": {"query": "q"},
+                   "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}},
+    });
+    reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/mcp/issues", session.port()))
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-protocol-version", "2026-07-28")
+        .body(request.to_string())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_stdio_server_holds_its_secret_and_the_agent_only_its_broker_url() {
+    let _env = broker_env(None, None).await;
+    let _token = EnvVar::set(TOKEN_SOURCE, Some(TOKEN));
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = stdio_mcp::PlainLauncher::new(dir.path());
+    let (session, spec) = stdio_session("holder", &launcher).await;
+
+    let answer = call_tool(&session, "env").await;
+
+    assert_eq!(answer["result"]["content"][0]["text"], TOKEN);
+    let server_env = launcher.env_of("holder.mcp.issues");
+    assert!(
+        server_env.contains(&format!("ISSUES_TOKEN={TOKEN}")),
+        "{server_env:?}"
+    );
+    let broker_url = format!("http://127.0.0.1:{}", session.port());
+    assert!(
+        server_env.contains(&format!("QONTAIN_BROKER={broker_url}")),
+        "its egress goes through the broker: {server_env:?}"
+    );
+    let agent_env = qontain::runtime::agent_env::agent_env_for(
+        &[],
+        &spec,
+        Some(qontain::runtime::agent_env::BrokerEnv {
+            url: &broker_url,
+            token: None,
+        }),
+    );
+    assert!(
+        agent_env
+            .iter()
+            .all(|e| !e.contains(TOKEN) && !e.starts_with("ISSUES_TOKEN=")),
+        "{agent_env:?}"
+    );
+    assert!(
+        agent_env.contains(&format!("QONTAIN_MCP_ISSUES={broker_url}/mcp/issues")),
+        "{agent_env:?}"
+    );
+    session.stop_mcp_servers(None).await;
+}
+
+#[tokio::test]
+async fn a_stdio_server_starts_with_its_agent_and_stops_with_the_run_without_an_exit_report() {
+    let _env = broker_env(None, None).await;
+    let _token = EnvVar::set(TOKEN_SOURCE, Some(TOKEN));
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = stdio_mcp::PlainLauncher::new(dir.path());
+    let (session, _) = stdio_session("stopper", &launcher).await;
+    let process = launcher.process_of("stopper.mcp.issues");
+    assert!(!process.has_exited());
+    assert_eq!(call_tool(&session, "search").await["id"], 1);
+
+    session.stop_mcp_servers(None).await;
+
+    assert_eq!(
+        process.exited_status(),
+        Some(0),
+        "stdin closed: it exits cleanly"
+    );
+    let events = qontain::state::events::EventLog::read(session.run_id()).unwrap();
+    assert!(
+        events
+            .iter()
+            .all(|e| e.kind != qontain::state::events::EventKind::McpServerExited),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_stdio_server_that_exits_during_the_run_is_reported_and_its_calls_fail() {
+    let _env = broker_env(None, None).await;
+    let _token = EnvVar::set(TOKEN_SOURCE, Some(TOKEN));
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = stdio_mcp::PlainLauncher::new(dir.path());
+    let (session, _) = stdio_session("crasher", &launcher).await;
+
+    let crashed = call_tool(&session, "crash").await;
+
+    assert_eq!(crashed["error"]["code"], -32004);
+    let started = Instant::now();
+    let exited = loop {
+        let events = qontain::state::events::EventLog::read(session.run_id()).unwrap();
+        if let Some(event) = events
+            .into_iter()
+            .find(|e| e.kind == qontain::state::events::EventKind::McpServerExited)
+        {
+            break event;
+        }
+        assert!(started.elapsed() < DEADLINE, "the exit was never recorded");
+        tokio::task::yield_now().await;
+    };
+    assert_eq!(exited.agent, "crasher");
+    assert_eq!(exited.detail["principal"], "crasher.mcp.issues");
+    assert_eq!(exited.detail["exit_code"], stdio_mcp::CRASH_STATUS);
+    let after = call_tool(&session, "search").await;
+    assert_eq!(after["error"]["code"], -32004);
+    assert_eq!(launcher.launched.lock().unwrap().len(), 1, "not restarted");
+}
+
+#[tokio::test]
+async fn a_missing_stdio_secret_fails_the_run_before_anything_starts() {
+    let _env = broker_env(None, None).await;
+    let _token = EnvVar::set(TOKEN_SOURCE, None);
+    let err = format!(
+        "{:#}",
+        BrokerSession::start(&stdio_compose("unkeyed"), None)
+            .await
+            .err()
+            .unwrap()
+    );
+    assert!(
+        err.contains("MCP server issues of agent unkeyed") && err.contains(TOKEN_SOURCE),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn a_replay_starts_no_stdio_server_and_reads_none_of_its_secrets() {
+    let _env = broker_env(None, None).await;
+    let _token = EnvVar::set(TOKEN_SOURCE, None);
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = stdio_mcp::PlainLauncher::new(dir.path());
+    let compose = stdio_compose("replayed");
+    let replay = ReplayCache::from_events(&[], ReplayMode::Loose);
+    let session = BrokerSession::start(&compose, Some(replay))
+        .await
+        .unwrap()
+        .with_mcp_launcher(launcher.clone());
+    let spec = compose.agents["replayed"]
+        .to_agent_spec("replayed")
+        .unwrap();
+    let mut policy = session.agent_policy("replayed", &spec, &[]).unwrap();
+
+    session
+        .start_mcp_servers("replayed", &spec, &mut policy)
+        .await
+        .unwrap();
+
+    assert!(launcher.launched.lock().unwrap().is_empty());
+    assert!(policy.mcp[0].is_stdio());
 }

@@ -38,6 +38,9 @@ pub struct Orchestrator {
     /// The usage file a live run resets each agent's record in, once the
     /// agent's name is claimed. `None`: no reset.
     usage: Option<std::path::PathBuf>,
+    /// What starts the agents' stdio MCP servers instead of the native
+    /// sandbox.
+    mcp_launcher: Option<Arc<dyn crate::runtime::mcp_servers::Launcher>>,
 }
 
 /// What a launched run holds until it is torn down.
@@ -54,6 +57,13 @@ impl Launched {
     /// Whether a budget monitor enforces the run's budgets.
     pub fn is_monitored(&self) -> bool {
         self.monitor.is_some()
+    }
+
+    /// Stop the run's stdio MCP servers, once its agents are stopped.
+    pub async fn stop_mcp_servers(&self) {
+        if let Some(session) = &self.session {
+            session.stop_mcp_servers(None).await;
+        }
     }
 }
 
@@ -155,6 +165,7 @@ impl Orchestrator {
             runtime: Arc::new(ContainerRuntime::new().await?),
             offline,
             usage: (!offline).then(UsageStore::default_path).transpose()?,
+            mcp_launcher: None,
         })
     }
 
@@ -164,7 +175,18 @@ impl Orchestrator {
             runtime,
             offline: true,
             usage: None,
+            mcp_launcher: None,
         }
+    }
+
+    /// Start the agents' stdio MCP servers with `launcher` instead of the
+    /// native sandbox.
+    pub fn with_mcp_launcher(
+        mut self,
+        launcher: Arc<dyn crate::runtime::mcp_servers::Launcher>,
+    ) -> Self {
+        self.mcp_launcher = Some(launcher);
+        self
     }
 
     /// Start a broker for each run and gate dependents on readiness, as a
@@ -221,6 +243,7 @@ impl Orchestrator {
             println!("\nAll agents running. Press Ctrl+C to stop.");
             signals.recv().await;
             self.down(compose).await?;
+            launched.stop_mcp_servers().await;
         }
         drop(launched);
         Ok(())
@@ -292,6 +315,7 @@ impl Orchestrator {
         }
 
         let _ = self.down(compose).await;
+        launched.stop_mcp_servers().await;
         drop(launched);
         let _ = crate::state::supervisor::remove(std::path::Path::new(compose_file));
         Ok(())
@@ -380,7 +404,11 @@ impl Orchestrator {
         let session = if self.offline {
             None
         } else {
-            Some(BrokerSession::start(compose, replay).await?)
+            let session = BrokerSession::start(compose, replay).await?;
+            Some(match &self.mcp_launcher {
+                Some(launcher) => session.with_mcp_launcher(launcher.clone()),
+                None => session,
+            })
         };
 
         let mut monitored = Vec::new();
@@ -457,16 +485,27 @@ impl Orchestrator {
             .extend(session.and_then(|s| s.wire_key_env(name)));
 
         // Built before the start, so an unreadable credential fails it.
-        let policy = session
+        let mut policy = session
             .map(|s| s.agent_policy(name, agent.spec, &config.env))
             .transpose()?;
+        if let (Some(session), Some(policy)) = (session, policy.as_mut()) {
+            session.start_mcp_servers(name, agent.spec, policy).await?;
+        }
         // Held until the policy is registered; a failed start drops it and
         // ends the broker's wait for this agent.
         let registration = session.map(BrokerSession::expect_agent);
         progress.in_flight = Some(name.to_string());
         let started = self.runtime.start_agent(agent.spec, &config).await;
         progress.in_flight = None;
-        let id = started.map_err(|e| e.context(format!("cannot start agent {name}")))?;
+        let id = match started {
+            Ok(id) => id,
+            Err(e) => {
+                if let Some(session) = session {
+                    session.stop_mcp_servers(Some(name)).await;
+                }
+                return Err(e.context(format!("cannot start agent {name}")));
+            }
+        };
         progress.started.push(id.clone());
 
         if let (Some(session), Some(policy)) = (session, policy) {

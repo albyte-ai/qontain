@@ -157,6 +157,13 @@ impl Entry {
         }
     }
 
+    /// Wait for the agent to exit, however long that takes.
+    pub(crate) async fn exited(&self) -> Option<i32> {
+        let mut rx = self.exit.subscribe();
+        let _ = rx.wait_for(|exit| exit.is_some()).await;
+        self.exit_status()
+    }
+
     /// Signal the agent's process unless it has exited. While the sandbox
     /// holds it unreaped, the pid cannot have been reused.
     pub(crate) fn signal(&self, signal: nix::sys::signal::Signal) -> bool {

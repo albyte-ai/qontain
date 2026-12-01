@@ -10,6 +10,7 @@ pub mod healthcheck;
 pub mod image;
 pub mod isolation;
 pub mod logs;
+pub mod mcp_servers;
 #[cfg(krun_any)]
 pub mod microvm;
 mod names;
@@ -40,7 +41,8 @@ pub fn preflight(spec: &AgentSpec) -> Result<()> {
     if crate::mode::mock_runtime() {
         return Ok(());
     }
-    backend::preflight(spec)
+    backend::preflight(spec)?;
+    mcp_servers::preflight(spec)
 }
 
 /// How one agent is started, besides its spec.
