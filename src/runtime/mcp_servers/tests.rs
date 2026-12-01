@@ -639,3 +639,16 @@ async fn the_default_launcher_is_the_native_sandbox_or_none() {
     let err = launcher.launch(&plan, &session.handle).await.err().unwrap();
     assert!(err.to_string().contains("researcher.mcp.files"), "{err}");
 }
+
+#[test]
+fn preflight_refuses_a_stdio_server_weaker_than_its_microvm_agent() {
+    let mut spec = agent_spec(STDIO);
+    spec.runtime.isolation = IsolationType::MicroVM;
+    if downgrade_allowed() {
+        return;
+    }
+    let err = preflight(&spec).unwrap_err().to_string();
+    assert!(err.starts_with("MCP server f: "), "{err}");
+    spec.permissions.mcp.clear();
+    preflight(&spec).unwrap();
+}

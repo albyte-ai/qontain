@@ -323,3 +323,20 @@ async fn a_connection_shows_its_principal_and_state_but_not_its_pipes() {
     assert!(shown.contains(PRINCIPAL), "{shown}");
     assert!(shown.contains("open: true"), "{shown}");
 }
+
+#[tokio::test]
+async fn dropping_the_connection_stops_reading_the_servers_stdout() {
+    let (connection, mut server) = connected();
+    let clone = connection.clone();
+    drop(connection);
+    drop(clone);
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while server.stdout.write_all(b"{}\n").await.is_ok() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "stdout is still read after the connection was dropped"
+        );
+        tokio::task::yield_now().await;
+    }
+}
