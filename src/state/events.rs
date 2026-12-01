@@ -48,11 +48,14 @@ pub enum EventKind {
     RecorderTruncated,
     /// Strict replay met a request the recording does not have.
     ReplayDivergence,
+    /// A request on the broker's `/mcp/{server}` route, written when it
+    /// ends.
+    Mcp,
 }
 
 impl EventKind {
     /// Every kind.
-    pub const ALL: [EventKind; 7] = [
+    pub const ALL: [EventKind; 8] = [
         EventKind::Egress,
         EventKind::EgressDenied,
         EventKind::ToolCall,
@@ -60,6 +63,7 @@ impl EventKind {
         EventKind::Tunnel,
         EventKind::RecorderTruncated,
         EventKind::ReplayDivergence,
+        EventKind::Mcp,
     ];
 
     /// The kind as written in the log.
@@ -72,6 +76,7 @@ impl EventKind {
             EventKind::Tunnel => "tunnel",
             EventKind::RecorderTruncated => "recorder_truncated",
             EventKind::ReplayDivergence => "replay_divergence",
+            EventKind::Mcp => "mcp",
         }
     }
 }
@@ -116,11 +121,15 @@ pub enum Outcome {
     DeliveryFailed,
     /// Strict replay refused a request the recording does not match.
     ReplayDiverged,
+    /// The agent closed the response stream before it ended.
+    Cancelled,
+    /// An MCP request's mirrored headers said something its body did not.
+    RejectedHeaderMismatch,
 }
 
 impl Outcome {
     /// Every outcome.
-    pub const ALL: [Outcome; 14] = [
+    pub const ALL: [Outcome; 16] = [
         Outcome::Ok,
         Outcome::AllowedOverBudget,
         Outcome::DeniedUnknownSource,
@@ -135,6 +144,8 @@ impl Outcome {
         Outcome::BackendFailed,
         Outcome::DeliveryFailed,
         Outcome::ReplayDiverged,
+        Outcome::Cancelled,
+        Outcome::RejectedHeaderMismatch,
     ];
 
     /// Whether the request or message was refused.
@@ -150,6 +161,7 @@ impl Outcome {
                 | Outcome::RejectedSchema
                 | Outcome::RejectedNotJson
                 | Outcome::ReplayDiverged
+                | Outcome::RejectedHeaderMismatch
         )
     }
 }

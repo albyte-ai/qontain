@@ -1,7 +1,7 @@
 use super::*;
 use rstest::rstest;
 
-const SURFACES: [(Surface, &str, &str); 4] = [
+const SURFACES: [(Surface, &str, &str); 5] = [
     (Surface::Egress, "qontain_egress_requests_total", "egress"),
     (
         Surface::Channel,
@@ -10,6 +10,7 @@ const SURFACES: [(Surface, &str, &str); 4] = [
     ),
     (Surface::Tool, "qontain_tool_calls_total", "tool"),
     (Surface::Tunnel, "qontain_tunnels_total", "tunnel"),
+    (Surface::Mcp, "qontain_mcp_requests_total", "mcp"),
 ];
 
 /// The value of the sample `name`, which must appear exactly once.
@@ -71,6 +72,7 @@ fn every_counter_is_a_documented_prometheus_counter_starting_at_zero() {
         .collect();
     expected.extend(
         [
+            "qontain_mcp_tools_filtered_total",
             "qontain_tunnel_bytes_total",
             "qontain_prompt_tokens_total",
             "qontain_completion_tokens_total",
@@ -87,6 +89,7 @@ fn every_counter_is_a_documented_prometheus_counter_starting_at_zero() {
 #[case::channel(1)]
 #[case::tool(2)]
 #[case::tunnel(3)]
+#[case::mcp(4)]
 fn a_surface_counts_its_own_admissions_refusals_and_upstream_errors(#[case] index: usize) {
     let (surface, ..) = SURFACES[index];
     let m = BrokerMetrics::new();
@@ -118,6 +121,18 @@ fn tunnel_bytes_add_both_directions() {
     assert_eq!(
         sample(&m.render_prometheus(), "qontain_tunnel_bytes_total"),
         "50"
+    );
+}
+
+#[test]
+fn tools_filtered_from_mcp_lists_are_counted() {
+    let m = BrokerMetrics::new();
+    m.mcp_tools_filtered(3);
+    m.mcp_tools_filtered(0);
+    m.mcp_tools_filtered(2);
+    assert_eq!(
+        sample(&m.render_prometheus(), "qontain_mcp_tools_filtered_total"),
+        "5"
     );
 }
 

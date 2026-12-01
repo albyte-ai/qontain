@@ -40,6 +40,7 @@ pub enum EventKind {
     Tunnel,
     RecorderTruncated,
     ReplayDivergence,
+    Mcp,
 }
 
 impl From<EventKind> for events::EventKind {
@@ -52,6 +53,7 @@ impl From<EventKind> for events::EventKind {
             EventKind::Tunnel => events::EventKind::Tunnel,
             EventKind::RecorderTruncated => events::EventKind::RecorderTruncated,
             EventKind::ReplayDivergence => events::EventKind::ReplayDivergence,
+            EventKind::Mcp => events::EventKind::Mcp,
         }
     }
 }
@@ -193,12 +195,14 @@ fn summarize_kind(kind: events::EventKind, detail: &serde_json::Value) -> String
         events::EventKind::ReplayDivergence => format!(
             "{} {} differs from the recording ({})",
             get("surface"),
-            match get("tool").as_str() {
-                "" => format!("{} {}/{}", get("method"), get("host"), get("path")),
-                tool => tool.to_string(),
+            match (get("surface").as_str(), get("tool").as_str()) {
+                ("mcp", _) => mcp_call(&get, "mcp_method"),
+                (_, "") => format!("{} {}/{}", get("method"), get("host"), get("path")),
+                (_, tool) => tool.to_string(),
             },
             get("differed"),
         ),
+        events::EventKind::Mcp => format!("{} {}", mcp_call(&get, "method"), get("outcome")),
         events::EventKind::ChannelMessage => match get("outcome").as_str() {
             "rejected_schema" => format!(
                 "{} -> {} REJECTED by schema: {}",
@@ -218,6 +222,18 @@ fn summarize_kind(kind: events::EventKind, detail: &serde_json::Value) -> String
                 get("bytes")
             ),
         },
+    }
+}
+
+/// `server method name` of an MCP event, its JSON-RPC method under
+/// `method_key`, without the name when the method has none.
+fn mcp_call(get: &dyn Fn(&str) -> String, method_key: &str) -> String {
+    let call = format!("{} {}", get("server"), get(method_key));
+    let name = get("name");
+    if name.is_empty() {
+        call
+    } else {
+        format!("{call} {name}")
     }
 }
 

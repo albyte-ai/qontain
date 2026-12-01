@@ -152,9 +152,10 @@ function eventDetail(e) {
 const REFUSED = new Set([
   "denied_unknown_source", "denied_invalid_host", "denied_not_in_allowlist", "denied_budget",
   "denied_not_allowed", "denied_no_wire", "rejected_schema", "rejected_not_json",
-  "replay_diverged",
+  "replay_diverged", "rejected_header_mismatch",
 ]);
 const FAILED = new Set(["no_backend", "backend_failed", "delivery_failed"]);
+const ABANDONED = new Set(["cancelled"]);
 
 function kindCell(e) {
   const d = e.detail || {};
@@ -164,6 +165,7 @@ function kindCell(e) {
   }
   if (FAILED.has(outcome)) return status("critical", `${e.kind} (${outcome})`);
   if (outcome === "allowed_over_budget") return status("warning", `${e.kind} (over budget)`);
+  if (ABANDONED.has(outcome)) return status("warning", `${e.kind} (${outcome})`);
   if (e.kind === "recorder_truncated") return status("warning", e.kind);
   if (d.metering === "failed") return status("warning", `${e.kind} (unmetered)`);
   return status("", e.kind);
