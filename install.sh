@@ -19,6 +19,7 @@ LIBKRUNFW_SHA256_aarch64=dea7905a167eee17d482200ea2fe15871aceb293b0674ac825ed7ae
 LIBKRUN_VERSION=v1.19.7
 LIBKRUN_COMMIT=43b2f5aadeebb90f42053c9df2ec8b16583e554f
 MACOS_LIBKRUN_VERSION=v1.19.8
+MACOS_LIBKRUNFW_VERSION=v5.6.4
 # The Linux microVM build is linked on a glibc 2.34 system.
 MICROVM_GLIBC_FLOOR=2.34
 
@@ -255,7 +256,7 @@ install_libkrun_macos() {
     || die "brew install libkrun failed; if libkrun is installed from another tap (such as slp/krun), run: brew uninstall libkrun libkrunfw, then rerun"
   [ "$dry_run" = 1 ] && return
   check_brew_version libkrun "${MACOS_LIBKRUN_VERSION#v}" "${QONTAIN_ALLOW_LIBKRUN_VERSION:-}"
-  check_brew_version libkrunfw "${LIBKRUNFW_VERSION#v}" ""
+  check_brew_version libkrunfw "${MACOS_LIBKRUNFW_VERSION#v}" ""
 }
 
 ldconfig_p() {

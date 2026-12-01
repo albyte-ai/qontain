@@ -158,7 +158,7 @@ jobs:
             fi
           }
           check libkrun MACOS_LIBKRUN_VERSION
-          check libkrunfw LIBKRUNFW_VERSION
+          check libkrunfw MACOS_LIBKRUNFW_VERSION
 
       - name: Install the Rust toolchain
         run: |

@@ -78,7 +78,7 @@ Each release also carries the `install.sh` it was built with, covered by
   backend can be [built from source](#building-from-source).
 - [Homebrew](https://brew.sh) in its default prefix, `/opt/homebrew`: the
   installer runs `brew install homebrew/core/libkrun`, and the binary links
-  against that libkrun. It expects libkrun 1.19.8 and libkrunfw 5.6.2 and
+  against that libkrun. It expects libkrun 1.19.8 and libkrunfw 5.6.4 and
   stops on another version; `QONTAIN_ALLOW_LIBKRUN_VERSION=<version>` accepts
   a different libkrun.
 - `codesign` (Xcode Command Line Tools: `xcode-select --install`).

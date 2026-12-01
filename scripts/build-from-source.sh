@@ -24,6 +24,7 @@ LIBKRUN_COMMIT=43b2f5aadeebb90f42053c9df2ec8b16583e554f
 # own; the install stops unless it gives the versions below and above
 # (QONTAIN_ALLOW_LIBKRUN_VERSION=<version> accepts another libkrun).
 MACOS_LIBKRUN_VERSION=v1.19.8
+MACOS_LIBKRUNFW_VERSION=v5.6.4
 PREFIX=${PREFIX:-$HOME/.local}
 bindir=${QONTAIN_INSTALL_DIR:-$PREFIX/bin}
 
@@ -155,7 +156,7 @@ case "$os" in
       brew install homebrew/core/libkrun \
         || die "brew install libkrun failed; if libkrun is installed from another tap (such as slp/krun), run: brew uninstall libkrun libkrunfw, then rerun"
       check_brew_version libkrun "${MACOS_LIBKRUN_VERSION#v}" "${QONTAIN_ALLOW_LIBKRUN_VERSION:-}"
-      check_brew_version libkrunfw "${LIBKRUNFW_VERSION#v}" ""
+      check_brew_version libkrunfw "${MACOS_LIBKRUNFW_VERSION#v}" ""
       say "building qontain"
       cargo build --release --locked -q --features krun
       build_guest aarch64-unknown-linux-musl

@@ -103,12 +103,13 @@ url=http://127.0.0.1:$(cat "$work/port")
 
 # --- stubs
 mkdir -p "$work/fake/base" "$work/fake/mac" "$work/fake/krun" "$work/fake/nokrun" "$work/fake/gh-ok" "$work/fake/gh-bad"
+pin() { sed -n "s/^$1=v//p" "$installer"; }
 cat > "$work/fake/mac/brew" << EOF
 #!/bin/sh
 echo "brew \$*" >> "$work/brew.log"
 case "\$1 \$2 \${3:-}" in
-  "list --versions libkrun") echo "libkrun 1.19.8" ;;
-  "list --versions libkrunfw") echo "libkrunfw 5.6.2" ;;
+  "list --versions libkrun") echo "libkrun $(pin MACOS_LIBKRUN_VERSION)" ;;
+  "list --versions libkrunfw") echo "libkrunfw $(pin MACOS_LIBKRUNFW_VERSION)" ;;
 esac
 EOF
 cat > "$work/fake/mac/codesign" << EOF
@@ -321,7 +322,7 @@ with_args -- --help
 check "--help prints the options" '[ "$status" = 0 ] && has "--verify-provenance" && has "QONTAIN_DOWNLOAD_BASE"'
 
 echo "--- pins"
-pins() { grep -E '^(LIBKRUNFW_VERSION|LIBKRUNFW_SHA256_[a-z0-9_]+|LIBKRUN_VERSION|LIBKRUN_COMMIT|MACOS_LIBKRUN_VERSION)=' "$1" | sort; }
+pins() { grep -E '^(LIBKRUNFW_VERSION|LIBKRUNFW_SHA256_[a-z0-9_]+|LIBKRUN_VERSION|LIBKRUN_COMMIT|MACOS_LIBKRUN_VERSION|MACOS_LIBKRUNFW_VERSION)=' "$1" | sort; }
 if [ "$(pins "$installer")" = "$(pins "$root/scripts/build-from-source.sh")" ] && [ -n "$(pins "$installer")" ]; then
   pass "install.sh and scripts/build-from-source.sh pin the same libkrun"
 else
