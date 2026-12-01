@@ -302,6 +302,154 @@ agent of the standalone broker config (`qontain broker --config`).
   its credential, so configure credentials only for API hosts; the flight
   recorder redacts the secret from recorded response bodies regardless.
 
+## MCP servers
+
+An agent can reach Model Context Protocol servers over Streamable HTTP
+through the broker's `/mcp/{server}` route, which parses every JSON-RPC
+message in both directions. The agent sees and calls only the tools you
+list, with arguments the tool's schema accepts, within `max_tool_calls`,
+and never holds the server's credential. Declare each server under
+`permissions.mcp`:
+
+```yaml
+# Qontainfile
+permissions:
+  network:
+    outbound: [api.anthropic.com]
+  mcp:
+    issues:
+      url: https://mcp.example.com/mcp
+      credential: {header: authorization, scheme: Bearer, from_file: /run/secrets/issues-mcp}
+      tools: [search_issues, get_issue]
+budget:
+  max_tool_calls: 50          # counts /tools calls and MCP tools/call
+```
+
+The same map goes under a compose service's `mcp:` and under an agent of
+the standalone broker config.
+
+- The server name follows the agent name rules (`[a-z0-9][a-z0-9_-]*`):
+  it appears in the URL and in a variable name. Each brokered agent gets
+  `QONTAIN_MCP_<SERVER>` (uppercased, `-` as `_`) set to
+  `http://<broker>/mcp/<server>`; point its MCP client there instead of at
+  the server.
+- `url` must be `https`, without a user name, password or fragment.
+  `private: true` allows `http` and a private or loopback address for
+  that server alone; a link-local address (instance metadata) is refused
+  even then. Names resolve through the broker's guarded resolver, IP
+  literals are checked the same way, and redirects are not followed.
+- `credential` is a credential as under `permissions.network.credentials`
+  (`header`/`scheme` with `from_env` or `from_file`, or `sigv4`), set on
+  every request to `url` and nowhere else. Every credential the agent
+  sends, and every other header it sends, is dropped: the request to the
+  server is built from the JSON-RPC body alone. A server named by an IPv6
+  address cannot hold a credential.
+- `tools` lists the tools the agent may see and call; empty means none.
+- A server's host may not also be covered by the agent's `outbound`
+  entries or `direct` openings, which would let the agent reach it around
+  the route; validation names the overlapping entry.
+- An image's own `permissions.mcp` is never used, even with
+  `accept_image_policy`: a shared image could otherwise point your
+  credential at a host of its choosing. Declare servers in the
+  Qontainfile you run with `--file`, the compose file or the broker
+  config.
+- Not supported yet, and refused by validation: `resources`, `prompts`,
+  tool definition pins (`{name, sha256}`), `server_requests` and `command`
+  (a stdio server qontain would launch). OAuth flows are not run; use a
+  token you already hold.
+
+**Protocol versions.** The broker relays revision 2026-07-28 (stateless)
+and the legacy revisions 2025-06-18 and 2025-11-25 (with `initialize`) in
+whichever the agent's client chose, without translating between them.
+Every message but `initialize` must carry `MCP-Protocol-Version`; another
+or a missing version is refused with `-32022` before the server is
+contacted. A legacy `initialize` whose server opens a session gets a
+broker session id (`qms-...`) bound to that agent and server; the server's
+own id never reaches the agent, any other use of the id is `404`, a
+session idle for `tunnel_idle` ends, an agent holds at most 8 (opening
+another ends its least recently used), and sessions do not survive a
+broker restart. `DELETE` ends a session at the broker and the server.
+`GET` streams are not relayed (`405`).
+
+**What the broker relays.** `initialize`, `server/discover`, `ping`,
+`logging/setLevel`, `tools/list` and `tools/call`, and the notifications
+`notifications/initialized` and `notifications/cancelled`:
+
+- `tools/list` pages are cut to the listed tools; `nextCursor` is kept, so
+  a page may come back empty with a cursor.
+- `tools/call` must name a listed tool the server lists, with arguments
+  valid for its `inputSchema` as last listed (the broker reads
+  `tools/list` itself when it has none). Arguments are checked with the
+  same JSON Schema subset as wires; annotation keywords (`format`,
+  `readOnly`, `deprecated`, `x-*`, ...) are ignored, and a tool whose
+  schema uses another keyword (`anyOf`, `$ref`, ...) cannot be called.
+- `Mcp-Method`, `Mcp-Name` and `Mcp-Param-*` headers must match the body
+  (`-32020` otherwise); the broker sends the server headers built from
+  the body.
+- Client capabilities for sampling, elicitation and roots are removed, and
+  a server request for one (a legacy request on a stream, or an MRTR
+  `input_required` result) is refused: the server gets `-32601`, and an
+  input request reaches the agent as `-32001`. Server capabilities for
+  resources, prompts and completions are removed from `initialize` and
+  `server/discover`.
+- Resources, prompts, completion and subscription methods, and any other
+  method, are refused with `-32601`.
+- Event streams are relayed event by event with `X-Accel-Buffering: no`:
+  progress, log and tool-list-changed notifications are forwarded, others
+  are dropped, and an event that is not a JSON-RPC message for the request
+  ends the stream with an error.
+
+**Budgets.** Each `tools/call` reserves one call against `max_tool_calls`
+before it is sent, exactly as `/tools` does, and commits it once the
+server's answer has been read, whether it is a result, `isError: true`,
+a JSON-RPC error or a refused input request. A request that never reaches
+the server, or a stream cut before its first byte, gives the reservation
+back. Lists, `initialize` and the rest are not counted. With a budget, each
+MCP request (a stream until it ends) also takes one of the agent's
+`budget.max_concurrent_requests` slots.
+
+**Refusals.** Before the body is read (breaker, recorder, broker token,
+unknown source, a server the agent was not granted, an `Origin` header) a
+request gets the usual HTTP status and denial body. After it, a refusal is
+a JSON-RPC error with HTTP `200`, so MCP clients treat it as an ordinary
+failure, carrying the denial in `error.data.qontain` with `type`,
+`reason`, `status` (the HTTP status `/tools` would use, which the SDKs map
+to their error types) and `server`:
+
+| Reason | Code | `status` |
+|---|---|---|
+| `mcp_tool_not_allowed` | `-32602` | 403 |
+| `mcp_arguments_invalid` | `-32602` | 422 |
+| `mcp_method_not_allowed` | `-32601` | 403 |
+| `mcp_server_request_denied` | `-32001` | 403 |
+| `max_tool_calls_exhausted`, `concurrency_limit` | `-32002` | 429 |
+| `budget_store_unavailable` | `-32003` | 503 |
+| `mcp_upstream_failed` | `-32004` | 502 |
+| `mcp_upstream_unauthorized` | `-32005` | 502 |
+| `replay_divergence`, `replay_exhausted` | `-32006` | 409, 410 |
+| `mcp_parse_error`, `mcp_invalid_request`, `mcp_header_mismatch`, `mcp_protocol_version_unsupported` | `-32700`, `-32600`, `-32020`, `-32022` | 400 (with HTTP `400`) |
+
+A refused notification gets HTTP `400`. A server's own JSON-RPC errors
+reach the agent unchanged; its `401` or `403` becomes
+`mcp_upstream_unauthorized`, with `WWW-Authenticate` recorded but not
+followed.
+
+**Recording and replay.** Each request is one `mcp` event, written when it
+ends, with the server, its host, the method, the tool name, the agent's
+protocol version and JSON-RPC id, the session, the request's
+`request_sha256`, the answer, for a stream the forwarded notifications
+(their bodies under `notifications_body` with `record: full`), and for a
+list the removed tools and each kept tool's definition digest. The request
+hash leaves out the JSON-RPC `id` and every `_meta` field but the protocol
+version, so strict replay answers a request whose id changed, rewriting
+the answer's id to the agent's. Event streams replay as streams, a
+recorded `initialize` gets a fresh session, and a recorded call in which
+the server sent a request diverges as `server_request`. `qontain events`
+prints `mcp issues tools/call get_issue ok`; `/metrics` adds
+`qontain_mcp_requests_total`, `qontain_mcp_denied_total`,
+`qontain_mcp_upstream_errors_total` and
+`qontain_mcp_tools_filtered_total`.
+
 ## Forward proxy (HTTPS_PROXY)
 
 Tools that have no base-URL variable (pip, npm, curl, language SDKs)
@@ -406,6 +554,7 @@ compose `env:` or the spec's `env`:
 | `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` | Always | Anthropic and OpenAI SDKs |
 | `GOOGLE_GEMINI_BASE_URL` | Always (`GEMINI_API_KEY` placeholder with a credential for `generativelanguage.googleapis.com`) | Python `google-genai` (checked in 3.0.0); other Gemini SDKs not checked |
 | `AZURE_OPENAI_ENDPOINT` | `outbound` names exactly one Azure OpenAI resource host (`AZURE_OPENAI_API_KEY` placeholder with a credential for it) | OpenAI SDK `AzureOpenAI` (checked in Python `openai` 3.46; it appends `/openai/...`). `OPENAI_API_VERSION` is still yours to set |
+| `QONTAIN_MCP_<SERVER>` | One per server in `permissions.mcp` (see MCP servers) | The agent's MCP client, pointed at it by you |
 | `AWS_ENDPOINT_URL_BEDROCK_RUNTIME`, `AWS_ENDPOINT_URL_BEDROCK` | A `sigv4` credential for a `bedrock-runtime.*` / `bedrock.*` host, with `AWS_REGION`, `AWS_DEFAULT_REGION` and placeholder `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` (SDKs refuse to sign without keys; the broker replaces the signature) | AWS SDKs with service-specific endpoints (checked with boto3/botocore 1.35, which keeps the `/egress/...` path prefix); other SDKs not checked |
 
 Vertex AI has no standard base-URL variable for its regional hosts, so
@@ -633,7 +782,8 @@ broker config):
   (`response_body`, `response_truncated`), with a broker-held credential
   redacted from both bodies. Tool events carry the arguments
   (`request_*`) and the result (`response_*`); channel events carry the
-  message (`message_*`).
+  message (`message_*`); `mcp` events carry the JSON-RPC request as sent
+  and the answer (see MCP servers).
 - `metadata`: the same events, query and hashes, without any `*_body`
   field. Such a run cannot be replayed.
 
@@ -645,7 +795,8 @@ every field. The dashboard never shows bodies.
 ## Replay
 
 `qontain compose replay <run-id>` starts the compose file's agents against
-a broker that answers egress and tool calls from the run's recording. It
+a broker that answers egress, tool and MCP calls from the run's recording
+(MCP requests are matched as described under MCP servers). It
 never contacts an upstream or a tool backend, reads no credentials and
 spends no budget. Wires between agents are delivered live.
 

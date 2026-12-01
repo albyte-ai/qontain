@@ -49,6 +49,10 @@ trust:
   offline from its recorded model and tool responses.
 - **Keys stay outside the agent.** The broker holds provider API keys and
   sets them on the way out; the agent never sees them.
+- **MCP servers, per tool.** An agent's MCP client talks to the broker,
+  which shows and allows only the tools you list, checks their arguments,
+  counts each call against the budget and holds the server's credential
+  ([docs/operations.md](docs/operations.md#mcp-servers)).
 - **No changes to the agent.** Anthropic and OpenAI SDKs reach the broker
   through `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL`, which qontain sets.
 
