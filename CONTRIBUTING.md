@@ -74,8 +74,8 @@ microVM path or the broker need the end-to-end suites on a real host:
 | `scripts/macos-e2e.sh` | Apple Silicon Mac |
 
 The Linux suites also run against vsock-only VMs with
-`QONTAIN_MICROVM_NETWORK=vsock`. [`infra/testbed`](infra/testbed) deploys a
-suitable KVM host on EC2.
+`QONTAIN_MICROVM_NETWORK=vsock`; they need a host with KVM, such as a
+bare-metal or nested-virtualization cloud instance.
 
 ## Style
 

@@ -6,7 +6,7 @@ through the broker, which it reaches on `QONTAIN_BROKER`
 (`http://127.0.0.1:9118` in the guest, relayed over vsock to a per-agent
 Unix socket). Allowlisted `outbound:` hosts are reached through the broker
 too; direct egress is always blocked. Published ports still listen on
-`127.0.0.1` only. Design: [design/macos-microvm.md](design/macos-microvm.md).
+`127.0.0.1` only.
 
 Volumes are shared with the guest over virtio-fs, which shares directories
 only: a volume whose host path is a file is refused at start. Put the file

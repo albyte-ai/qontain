@@ -2,7 +2,8 @@
 //! own usage ledger ([`UsageStore`]), as it always has. Brokers that share a
 //! budget admit against leases carved from it instead ([`LeasedBudgets`]),
 //! taken from a [`LeaseBackend`]: an in-process one, or Redis with the
-//! `budget-redis` feature. See docs/design/multi-node-budgets.md.
+//! `budget-redis` feature. docs/operations.md describes the configuration
+//! and what happens when the store is unreachable.
 
 mod leased;
 mod memory;
