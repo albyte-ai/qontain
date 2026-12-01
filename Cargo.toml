@@ -7,7 +7,6 @@ authors.workspace = true
 description = "Run AI agents like untrusted code: own kernel, no network, a broker for every request"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme = "README.md"
 include = [
     "/src/**",
@@ -111,4 +110,3 @@ rust-version = "1.89"
 authors = ["Albin <albin@albyte.ai>"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/albyte-ai/qontain"
-homepage = "https://github.com/albyte-ai/qontain"

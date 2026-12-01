@@ -7,7 +7,6 @@ description = "Docker/OCI container backend for qontain agent isolation. Interna
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 
 [dependencies]
 anyhow = "1"

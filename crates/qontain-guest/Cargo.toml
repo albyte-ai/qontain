@@ -7,7 +7,6 @@ description = "Runs inside a qontain vsock-only microVM: bridges the broker and 
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 
 [dependencies]
 libc = "0.2"

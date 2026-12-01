@@ -7,7 +7,6 @@ description = "Keeps qontain agents' iptables rules installed while the agents l
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 
 [dependencies]
 anyhow = "1"

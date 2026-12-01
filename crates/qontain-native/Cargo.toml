@@ -7,7 +7,6 @@ description = "Native Linux container isolation for qontain (namespaces + cgroup
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 
 [dependencies]
 anyhow = "1"
