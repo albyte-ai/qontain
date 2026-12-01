@@ -343,8 +343,7 @@ the standalone broker config.
   (`header`/`scheme` with `from_env` or `from_file`, or `sigv4`), set on
   every request to `url` and nowhere else. Every credential the agent
   sends, and every other header it sends, is dropped: the request to the
-  server is built from the JSON-RPC body alone. A server named by an IPv6
-  address cannot hold a credential.
+  server is built from the JSON-RPC body alone.
 - `tools` lists the tools the agent may see and call; empty means none.
 - A server's host may not also be covered by the agent's `outbound`
   entries or `direct` openings, which would let the agent reach it around

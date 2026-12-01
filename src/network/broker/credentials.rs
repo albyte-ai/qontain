@@ -14,6 +14,7 @@
 
 use super::REDACTED;
 use axum::http::{HeaderName, HeaderValue};
+use std::net::Ipv6Addr;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -86,13 +87,39 @@ fn sensitive(value: &str, host: &str) -> anyhow::Result<HeaderValue> {
     Ok(value)
 }
 
+/// `host` as a credential holds it: an `egress_host` name or IPv4 address
+/// without a port, or an IPv6 address (brackets optional) in canonical
+/// form. None for anything else.
+pub fn credential_host(host: &str) -> Option<String> {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(address) = bare.parse::<Ipv6Addr>() {
+        return Some(address.to_string());
+    }
+    super::egress_host(host).filter(|h| !h.contains(':'))
+}
+
+/// The host of a request's `host[:port]`, where an IPv6 address is
+/// bracketed with a port or bare without one.
+fn without_port(host: &str) -> &str {
+    if let Some((address, _port)) = host.strip_prefix('[').and_then(|h| h.split_once(']')) {
+        return address;
+    }
+    if host.parse::<Ipv6Addr>().is_ok() {
+        return host;
+    }
+    host.rsplit_once(':').map_or(host, |(name, _port)| name)
+}
+
 impl Credential {
-    /// A credential for `host` (a host name, any port). Errors never contain
-    /// the value.
+    /// A credential for `host` (a host name or IP address, any port).
+    /// Errors never contain the value.
     pub fn new(host: &str, header: &str, value: &str) -> anyhow::Result<Self> {
-        let normalized = super::egress_host(host)
-            .filter(|h| !h.contains(':'))
-            .ok_or_else(|| anyhow::anyhow!("credential host {host:?} is not a host name"))?;
+        let normalized = credential_host(host).ok_or_else(|| {
+            anyhow::anyhow!("credential host {host:?} is not a host name or IP address")
+        })?;
         let header = HeaderName::from_bytes(header.trim().to_ascii_lowercase().as_bytes())
             .map_err(|_| {
                 anyhow::anyhow!("credential for {host}: invalid header name {header:?}")
@@ -155,7 +182,7 @@ impl Credential {
         Ok(credential)
     }
 
-    /// The host this credential is for, in `egress_host` form.
+    /// The host this credential is for, in [`credential_host`] form.
     pub fn host(&self) -> &str {
         &self.host
     }
@@ -282,10 +309,10 @@ impl Credential {
         out
     }
 
-    /// Whether it applies to a request for `host` (`egress_host` form): the
-    /// same host name, on any port.
+    /// Whether it applies to a request for `host` (`host[:port]`): the
+    /// same host, on any port.
     pub(super) fn applies_to(&self, host: &str) -> bool {
-        host.rsplit_once(':').map_or(host, |(name, _)| name) == self.host
+        credential_host(without_port(host)).is_some_and(|name| name == self.host)
     }
 }
 

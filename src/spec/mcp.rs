@@ -204,9 +204,9 @@ impl McpServerSpec {
         let url = self.checked_url()?;
         if let Some(credential) = &self.credential {
             let host = url_host(&url);
-            if crate::network::broker::egress_host(&host).is_none() {
+            if crate::network::broker::credential_host(&host).is_none() {
                 anyhow::bail!(
-                    "credential: the broker holds credentials for host names and IPv4 addresses \
+                    "credential: the broker holds credentials for host names and IP addresses \
                      only, and {host} is neither"
                 );
             }

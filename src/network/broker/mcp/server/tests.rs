@@ -25,6 +25,17 @@ fn an_ipv6_servers_host_has_no_brackets() {
     assert!(server.is_private());
 }
 
+#[test]
+fn a_server_at_an_ipv6_address_holds_its_credential() {
+    let spec: crate::spec::mcp::McpServerSpec = serde_yaml::from_str(
+        "{url: \"http://[::1]:8080/mcp\", private: true, \
+         credential: {header: authorization, from_env: PATH}}",
+    )
+    .unwrap();
+    let server = McpServer::from_spec("local", &spec).unwrap();
+    assert_eq!(server.credential().map(Credential::host), Some("::1"));
+}
+
 #[rstest]
 #[case::bad_name("Issues", "https://mcp.example.com/mcp", false, "server name")]
 #[case::plain_http("issues", "http://mcp.example.com/mcp", false, "private: true")]

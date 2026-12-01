@@ -364,12 +364,13 @@ impl CredentialSpec {
 /// The credential's host key in `egress_host` form, or an error. A port is
 /// refused: a credential belongs to a host on every port.
 fn credential_host(host: &str) -> anyhow::Result<String> {
-    let normalized = egress_host(host)
-        .ok_or_else(|| anyhow::anyhow!("credential host {host:?} is not a valid host name"))?;
-    if normalized.contains(':') {
+    if let Some(normalized) = crate::network::broker::credential_host(host) {
+        return Ok(normalized);
+    }
+    if egress_host(host).is_some() {
         anyhow::bail!("credential host {host:?} must not have a port");
     }
-    Ok(normalized)
+    anyhow::bail!("credential host {host:?} is not a valid host name")
 }
 
 /// Validate a credential map against the agent's outbound allowlist: every

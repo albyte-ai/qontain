@@ -66,12 +66,30 @@ fn a_credential_normalizes_its_host_and_header_name() {
 }
 
 #[rstest]
-#[case::same_host(HOST, true)]
-#[case::any_port("api.example.com:443", true)]
-#[case::subdomain("x.api.example.com", false)]
-#[case::parent("example.com", false)]
-fn a_credential_applies_to_its_host_on_any_port(#[case] host: &str, #[case] applies: bool) {
-    let c = Credential::new(HOST, "x-api-key", "sk-hidden-1").unwrap();
+#[case::bare("2001:DB8:0::1")]
+#[case::bracketed("[2001:db8::1]")]
+fn an_ipv6_credential_holds_its_address_in_canonical_form(#[case] host: &str) {
+    let c = Credential::new(host, "authorization", "sk-hidden-1").unwrap();
+    assert_eq!(c.host(), "2001:db8::1");
+}
+
+#[rstest]
+#[case::same_host(HOST, HOST, true)]
+#[case::any_port(HOST, "api.example.com:443", true)]
+#[case::subdomain(HOST, "x.api.example.com", false)]
+#[case::parent(HOST, "example.com", false)]
+#[case::ipv6_bare("2001:db8::1", "2001:db8::1", true)]
+#[case::ipv6_written_otherwise("2001:db8::1", "2001:DB8:0:0::1", true)]
+#[case::ipv6_with_a_port("2001:db8::1", "[2001:db8::1]:8443", true)]
+#[case::another_ipv6("2001:db8::1", "[2001:db8::2]:8443", false)]
+#[case::a_name_for_an_ipv6_credential("2001:db8::1", HOST, false)]
+#[case::an_ipv6_host_for_a_named_credential(HOST, "[2001:db8::1]:443", false)]
+fn a_credential_applies_to_its_host_on_any_port(
+    #[case] credential_host: &str,
+    #[case] host: &str,
+    #[case] applies: bool,
+) {
+    let c = Credential::new(credential_host, "x-api-key", "sk-hidden-1").unwrap();
     assert_eq!(c.applies_to(host), applies);
 }
 
@@ -88,6 +106,7 @@ fn a_credential_value_is_sensitive_and_never_shown_in_debug() {
 
 #[rstest]
 #[case::host_with_a_port("h:443", "x", "sk-hidden-2", "is not a host name")]
+#[case::ipv6_with_a_port("[::1]:443", "x", "sk-hidden-2", "is not a host name")]
 #[case::host_not_a_name("bad host", "x", "sk-hidden-2", "is not a host name")]
 #[case::header_not_a_name("h", "bad header", "sk-hidden-2", "invalid header name")]
 #[case::value_not_a_header_value("h", "x", "bad\nsk-hidden-2", "not a valid header value")]

@@ -52,6 +52,9 @@ are marked **Breaking**.
 - An MCP server `credential` with OAuth client settings (`client_id`,
   `token_url`, `scopes`, ...) is refused with the reason, qontain runs no
   OAuth flow, instead of as an unknown field.
+- An MCP server at an IPv6 address can hold a credential: broker-held
+  credentials accept IPv6 hosts, bracketed or not, and match them on any
+  port.
 
 ## [0.1.0] - 2026-12-01
 

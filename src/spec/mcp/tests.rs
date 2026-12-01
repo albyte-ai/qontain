@@ -52,6 +52,9 @@ fn a_server_serializes_back_to_what_was_written() {
     "url: https://mcp.example.com/mcp\ncredential: {header: authorization, scheme: Bearer, from_env: TOKEN}\n"
 )]
 #[case::with_tools("url: https://mcp.example.com/mcp\ntools: [a, b]\n")]
+#[case::ipv6_with_credential(
+    "url: http://[::1]:8080/mcp\nprivate: true\ncredential: {header: authorization, from_env: TOKEN}\n"
+)]
 fn a_well_formed_server_validates(#[case] yaml: &str) {
     let url = server(yaml).validate().unwrap().expect("a server at a url");
     assert!(url.host_str().is_some());
@@ -107,10 +110,6 @@ fn a_well_formed_server_validates(#[case] yaml: &str) {
 #[case::server_requests(
     "url: https://mcp.example.com/mcp\nserver_requests: [sampling]\n",
     "server_requests is not supported yet"
-)]
-#[case::ipv6_with_credential(
-    "url: http://[::1]:8080/mcp\nprivate: true\ncredential: {header: authorization, from_env: TOKEN}\n",
-    "::1 is neither"
 )]
 #[case::underscore_host_with_credential(
     "url: https://mcp_server.example/mcp\ncredential: {header: authorization, from_env: TOKEN}\n",
