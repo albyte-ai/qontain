@@ -47,6 +47,8 @@ are marked **Breaking**.
 - The Python and TypeScript SDKs return a server's broker URL
   (`mcp_url`/`mcpUrl`) and turn an MCP refusal into the same typed error a
   `/tools` refusal raises (`mcp_error_for`/`mcpErrorFor`).
+- `qontain inspect` lists the outbound hosts, allowed tools and MCP
+  servers (name, host and tools) an agent was started with.
 
 ## [0.1.0] - 2026-12-01
 

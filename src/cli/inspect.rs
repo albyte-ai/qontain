@@ -2,6 +2,7 @@ use super::text::sanitize;
 use clap::Args;
 use qontain::runtime::{PortInfo, Runtime};
 use qontain::spec::{Budget, BudgetRemaining, ComposeSpec};
+use qontain::state::AgentGrants;
 use qontain::state::events::{Event, EventKind, EventLog};
 use qontain::state::usage::UsageStore;
 
@@ -17,7 +18,7 @@ pub struct InspectArgs {
     /// Agent name or ID
     pub agent: String,
 
-    /// Show ports and broker traffic
+    /// Show ports, broker traffic, outbound hosts and MCP servers
     #[arg(long, default_value_t = false)]
     pub network: bool,
 
@@ -25,7 +26,7 @@ pub struct InspectArgs {
     #[arg(long, default_value_t = false)]
     pub usage: bool,
 
-    /// Show recorded tool calls
+    /// Show allowed tools and recorded tool calls
     #[arg(long, default_value_t = false)]
     pub tools: bool,
 
@@ -47,6 +48,9 @@ struct Inspection {
     /// supervisor's compose file gives it; `None` when neither is known.
     budget: Option<Budget>,
     budget_remaining: Option<BudgetRemaining>,
+    /// The outbound hosts, tools and MCP servers the agent was started
+    /// with; `None` when they are not on record.
+    grants: Option<AgentGrants>,
     /// The newest recorded run with events from this agent.
     run_id: Option<String>,
     tool_calls: Vec<ToolCall>,
@@ -124,6 +128,7 @@ pub async fn execute(args: InspectArgs, runtime: &dyn Runtime) -> anyhow::Result
         },
         budget,
         budget_remaining,
+        grants: info.grants,
         run_id,
         tool_calls,
     };
@@ -150,6 +155,11 @@ pub async fn execute(args: InspectArgs, runtime: &dyn Runtime) -> anyhow::Result
         println!("  Ports: {}", ports.join(", "));
         println!("  Bytes in (via broker): {}", inspection.usage.bytes_in);
         println!("  Bytes out (via broker): {}", inspection.usage.bytes_out);
+        if let Some(grants) = &inspection.grants {
+            for line in network_grant_lines(grants) {
+                println!("  {line}");
+            }
+        }
     }
 
     if all || args.usage {
@@ -172,6 +182,9 @@ pub async fn execute(args: InspectArgs, runtime: &dyn Runtime) -> anyhow::Result
             Some(run) => println!("\n=== Tool calls (run {}) ===", sanitize(run)),
             None => println!("\n=== Tool calls ==="),
         }
+        if let Some(grants) = &inspection.grants {
+            println!("  Allowed tools: {}", listed(&grants.tools));
+        }
         if inspection.tool_calls.is_empty() {
             println!("  (none recorded)");
         }
@@ -186,6 +199,35 @@ pub async fn execute(args: InspectArgs, runtime: &dyn Runtime) -> anyhow::Result
     }
 
     Ok(())
+}
+
+/// The `Outbound` and MCP server lines of the network section.
+fn network_grant_lines(grants: &AgentGrants) -> Vec<String> {
+    let mut lines = vec![format!("Outbound: {}", listed(&grants.outbound))];
+    if grants.mcp.is_empty() {
+        lines.push("MCP servers: (none)".to_string());
+    }
+    lines.extend(grants.mcp.iter().map(|server| {
+        format!(
+            "MCP server {} ({}): {}",
+            sanitize(&server.name),
+            sanitize(&server.host),
+            listed(&server.tools)
+        )
+    }));
+    lines
+}
+
+/// `items` joined for display, or `(none)`.
+fn listed(items: &[String]) -> String {
+    if items.is_empty() {
+        return "(none)".to_string();
+    }
+    items
+        .iter()
+        .map(|item| sanitize(item))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The budget a running supervisor's compose file gives `agent`.
@@ -230,3 +272,6 @@ fn detail_str(event: &Event, key: &str) -> String {
         None => String::new(),
     }
 }
+
+#[cfg(test)]
+mod tests;

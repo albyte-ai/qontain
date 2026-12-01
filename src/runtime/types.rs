@@ -45,4 +45,6 @@ pub struct AgentInspectInfo {
     pub ports: Vec<PortInfo>,
     /// The budget the agent was started with, if it has one on record.
     pub budget: Option<crate::spec::Budget>,
+    /// What the agent was granted, if it is on record.
+    pub grants: Option<crate::state::AgentGrants>,
 }

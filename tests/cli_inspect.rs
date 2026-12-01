@@ -1,5 +1,5 @@
-//! `qontain inspect`: an agent's ports, metered usage, budget and tool
-//! calls, from the runtime and qontain's own records.
+//! `qontain inspect`: an agent's ports, grants, metered usage, budget and
+//! tool calls, from the runtime and qontain's own records.
 
 mod common;
 
@@ -92,4 +92,27 @@ fn a_section_flag_shows_only_that_section() {
             );
         }
     }
+}
+
+#[test]
+fn inspect_lists_the_outbound_hosts_tools_and_mcp_servers_the_agent_was_granted() {
+    let s = Sandbox::new();
+    let stdout = ok(s.mock().args(["inspect", "mock-researcher"]));
+    for line in [
+        "Outbound: api.anthropic.com, api.github.com (restricted)",
+        "MCP server issues (mcp.example.com): search_issues, get_issue",
+        "Allowed tools: web-search",
+    ] {
+        assert!(stdout.contains(line), "{line}: {stdout}");
+    }
+    let json = ok(s.mock().args(["inspect", "--json", "mock-researcher"]));
+    let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        parsed["grants"]["mcp"][0],
+        serde_json::json!({
+            "name": "issues",
+            "host": "mcp.example.com",
+            "tools": ["search_issues", "get_issue"],
+        })
+    );
 }

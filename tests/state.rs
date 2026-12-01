@@ -214,12 +214,16 @@ fn current_state_loads_and_round_trips() {
     let budget = researcher.budget.unwrap();
     assert_eq!(budget.max_tokens, Some(100000));
     assert_eq!(budget.concurrency_limit(), 4);
+    let grants = researcher.grants.unwrap();
+    assert_eq!(grants.mcp[0].name, "issues");
+    assert_eq!(grants.mcp[0].tools, ["get_issue"]);
     let coder = store
         .get_agent("0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e")
         .unwrap()
         .unwrap();
     assert_eq!(coder.name, "coder");
     assert!(coder.budget.is_none());
+    assert!(coder.grants.is_none());
 
     // Rewriting the file keeps every field the fixture has.
     store.remove_agent("nobody").unwrap();

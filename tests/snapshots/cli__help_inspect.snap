@@ -2,7 +2,7 @@
 source: tests/cli.rs
 expression: "ok(s.cmd().args(*sub).arg(\"--help\"))"
 ---
-Inspect an agent's ports, metered usage, budget and tool calls
+Inspect an agent's ports, grants, metered usage, budget and tool calls
 
 Usage: qontain inspect [OPTIONS] <AGENT>
 
@@ -10,8 +10,8 @@ Arguments:
   <AGENT>  Agent name or ID
 
 Options:
-      --network  Show ports and broker traffic
+      --network  Show ports, broker traffic, outbound hosts and MCP servers
       --usage    Show token and cost usage and the budget
-      --tools    Show recorded tool calls
+      --tools    Show allowed tools and recorded tool calls
       --json     Output as JSON
   -h, --help     Print help

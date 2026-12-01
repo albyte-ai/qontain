@@ -24,7 +24,24 @@
         "max_concurrent_requests": 4,
         "on_exceed": "stop"
       },
-      "instance_id": "i-7c1d2e3f"
+      "instance_id": "i-7c1d2e3f",
+      "grants": {
+        "outbound": [
+          "api.anthropic.com"
+        ],
+        "tools": [
+          "web-search"
+        ],
+        "mcp": [
+          {
+            "name": "issues",
+            "host": "mcp.example.com",
+            "tools": [
+              "get_issue"
+            ]
+          }
+        ]
+      }
     },
     "0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e": {
       "id": "0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e",
@@ -38,7 +55,8 @@
       "container_ip": null,
       "pid_start_time": null,
       "budget": null,
-      "instance_id": null
+      "instance_id": null,
+      "grants": null
     }
   }
 }

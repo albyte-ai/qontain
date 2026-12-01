@@ -468,10 +468,7 @@ pub fn requested_grants(
     let list = |items: &[String]| format!("[{}]", items.join(", "));
     let hosts: Vec<String> = outbound
         .iter()
-        .map(|entry| match entry {
-            super::outbound::OutboundEntry::Host(host) => host.clone(),
-            super::outbound::OutboundEntry::Rule(rule) => format!("{} (restricted)", rule.host),
-        })
+        .map(super::outbound::OutboundEntry::summary)
         .collect();
     let servers = if mcp.is_empty() {
         String::new()

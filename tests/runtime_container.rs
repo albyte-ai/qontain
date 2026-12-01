@@ -568,6 +568,11 @@ mod docker {
         assert_eq!(record.pid, 0);
         assert_eq!(record.isolation, "docker");
         assert!(record.container_ip.is_some());
+        assert_eq!(
+            record.grants,
+            Some(qontain::state::AgentGrants::of(&spec)),
+            "inspect shows what the agent was started with"
+        );
 
         let client = bollard::Docker::connect_with_local_defaults().unwrap();
         let inspected = client.inspect_container(&id, None).await.unwrap();

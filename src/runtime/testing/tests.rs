@@ -54,6 +54,7 @@ async fn the_mock_runtime_gives_canned_answers_and_starts_nothing() {
         started_at: String::new(),
         ports: vec![],
         budget: None,
+        grants: None,
     };
     let mock = MockRuntime {
         agents: vec![],

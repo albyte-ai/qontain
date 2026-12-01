@@ -57,6 +57,15 @@ impl OutboundEntry {
             OutboundEntry::Rule(rule) => &rule.host,
         }
     }
+
+    /// The host as an operator reviews it: marked `(restricted)` when
+    /// methods or paths limit it.
+    pub fn summary(&self) -> String {
+        match self {
+            OutboundEntry::Host(host) => host.clone(),
+            OutboundEntry::Rule(rule) => format!("{} (restricted)", rule.host),
+        }
+    }
 }
 
 impl From<&str> for OutboundEntry {

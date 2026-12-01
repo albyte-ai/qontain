@@ -15,7 +15,7 @@ Commands:
   compose    Start a multi-agent topology from a compose file
   ps         List running agents
   logs       Show the output of a detached agent
-  inspect    Inspect an agent's ports, metered usage, budget and tool calls
+  inspect    Inspect an agent's ports, grants, metered usage, budget and tool calls
   stop       Stop a running agent
   events     Show the flight recorder for a run (egress, tool calls, channel messages)
   top        Show live per-agent usage: tokens, cost, requests, tool calls and budget left

@@ -19,6 +19,7 @@ mod top;
 use clap::{Parser, Subcommand};
 use qontain::runtime::testing::MockRuntime;
 use qontain::runtime::{AgentInspectInfo, AgentInstance, ContainerRuntime, PortInfo, Runtime};
+use qontain::state::{AgentGrants, McpGrant};
 
 #[derive(Parser)]
 #[command(
@@ -49,7 +50,7 @@ pub enum Command {
     Ps(ps::PsArgs),
     /// Show the output of a detached agent
     Logs(logs::LogsArgs),
-    /// Inspect an agent's ports, metered usage, budget and tool calls
+    /// Inspect an agent's ports, grants, metered usage, budget and tool calls
     Inspect(inspect::InspectArgs),
     /// Stop a running agent
     Stop(stop::StopArgs),
@@ -127,6 +128,18 @@ fn create_mock_runtime() -> MockRuntime {
             // `inspect` reads usage and tool calls from qontain's own
             // records.
             budget: None,
+            grants: Some(AgentGrants {
+                outbound: vec![
+                    "api.anthropic.com".into(),
+                    "api.github.com (restricted)".into(),
+                ],
+                tools: vec!["web-search".into()],
+                mcp: vec![McpGrant {
+                    name: "issues".into(),
+                    host: "mcp.example.com".into(),
+                    tools: vec!["search_issues".into(), "get_issue".into()],
+                }],
+            }),
         }),
     }
 }

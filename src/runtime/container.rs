@@ -98,6 +98,7 @@ impl Runtime for ContainerRuntime {
             ports: ports.iter().map(PortMapping::pair).collect(),
             started_at: super::now_secs().to_string(),
             budget: spec.budget.clone(),
+            grants: Some(crate::state::AgentGrants::of(spec)),
             instance_id: Some(instance_id),
             ..Default::default()
         };
@@ -211,6 +212,7 @@ impl Runtime for ContainerRuntime {
                 status: status.to_string(),
                 ports: agent.ports.iter().copied().map(PortInfo::tcp).collect(),
                 budget: agent.budget,
+                grants: agent.grants,
                 id: agent.id,
                 name: agent.name,
                 image: agent.image,
@@ -229,6 +231,7 @@ impl Runtime for ContainerRuntime {
                 started_at: info.started_at,
                 ports: vec![],
                 budget: None,
+                grants: None,
             });
         }
 

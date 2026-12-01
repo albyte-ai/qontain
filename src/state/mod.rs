@@ -36,6 +36,66 @@ pub struct AgentState {
     /// the agent (host firewall rules), so cleanup only touches its own.
     #[serde(default)]
     pub instance_id: Option<String>,
+    /// What the agent was granted, for `inspect`. None in records written
+    /// before it existed.
+    #[serde(default)]
+    pub grants: Option<AgentGrants>,
+}
+
+/// The outbound hosts, tools and MCP servers an agent was started with.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentGrants {
+    /// Allowlisted hosts; a host with method or path rules is marked
+    /// `(restricted)`.
+    pub outbound: Vec<String>,
+    pub tools: Vec<String>,
+    pub mcp: Vec<McpGrant>,
+}
+
+/// Put before a stdio server's command where a URL server has its host.
+const STDIO_HOST_PREFIX: &str = "stdio ";
+
+/// One MCP server an agent may reach through the broker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpGrant {
+    pub name: String,
+    /// The URL's host, or `stdio <command>` for a server qontain launches.
+    pub host: String,
+    pub tools: Vec<String>,
+}
+
+impl AgentGrants {
+    /// The grants `spec` gives its agent.
+    pub fn of(spec: &crate::spec::AgentSpec) -> Self {
+        let outbound = spec
+            .permissions
+            .network
+            .outbound
+            .iter()
+            .map(crate::spec::outbound::OutboundEntry::summary)
+            .collect();
+        let mcp = spec
+            .permissions
+            .mcp
+            .iter()
+            .map(|(name, server)| McpGrant {
+                name: name.clone(),
+                host: if server.is_stdio() {
+                    format!("{STDIO_HOST_PREFIX}{}", server.command)
+                } else {
+                    reqwest::Url::parse(&server.url)
+                        .map(|url| crate::spec::mcp::url_host(&url))
+                        .unwrap_or_default()
+                },
+                tools: server.tool_names(),
+            })
+            .collect();
+        Self {
+            outbound,
+            tools: spec.broker_tools(),
+            mcp,
+        }
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
