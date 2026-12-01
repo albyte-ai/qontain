@@ -1,0 +1,8 @@
+# Settings for `cargo mutants`, used by .github/workflows/mutants.yml.
+
+# On flag constants whose bits are disjoint, `|` and `^` give the same value.
+exclude_re = ['replace \| with \^']
+
+# qontain-krun's tests link libkrun, which CI runners other than the microVM
+# job lack; the fuzz targets are not tested code.
+exclude_globs = ["crates/qontain-krun/**", "fuzz/**"]

@@ -1,0 +1,51 @@
+name: Mutants
+
+# Mutation testing of the lines a pull request changes: every way of
+# breaking them must be caught by a test (docs/engineering-standards.md).
+# Code that only root, KVM or Docker reaches can leave survivors here; list
+# those in the pull request with the e2e suite that covers them.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "**.rs"
+      - "**/Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/mutants.toml"
+      - ".github/workflows/mutants.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutants-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  mutants:
+    name: Mutants in the diff
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-mutants@27.1.0
+      - name: Diff against the base branch
+        run: git diff "origin/$GITHUB_BASE_REF...HEAD" > "$RUNNER_TEMP/pr.diff"
+      - name: Mutate the changed lines
+        run: cargo mutants --workspace --in-diff "$RUNNER_TEMP/pr.diff" --no-shuffle -j 2 --minimum-test-timeout 60
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: mutants.out
+          path: mutants.out

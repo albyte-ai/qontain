@@ -72,4 +72,7 @@ precise English; no filler or promotional wording.
 - **Mutation testing.** `cargo mutants` on the business logic (admission,
   budgets, allowlists, credentials, metering, wire authentication, the
   firewall guard) leaves no surviving mutant: every way of breaking the
-  logic is caught by a test.
+  logic is caught by a test. Each pull request runs it on the lines it
+  changes (`.github/workflows/mutants.yml`); a survivor in code only root,
+  KVM or Docker reaches is listed in the pull request with the suite that
+  covers it.

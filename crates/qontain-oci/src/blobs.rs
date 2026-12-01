@@ -15,7 +15,7 @@ use tempfile::NamedTempFile;
 pub(crate) const BLOBS_DIR: &str = "blobs";
 
 /// Bytes read at a time while a stored blob is hashed.
-const HASH_CHUNK_BYTES: usize = 64 * 1024;
+const HASH_CHUNK_BYTES: usize = 1 << 16;
 
 /// SHA-256 of everything `reader` yields.
 fn hash_reader(reader: &mut impl Read) -> io::Result<Sha256> {
