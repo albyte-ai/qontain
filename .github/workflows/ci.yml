@@ -242,15 +242,19 @@ jobs:
         with:
           components: llvm-tools-preview
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: taiki-e/install-action@3f7c3597aa4e6da3f315e128de702ce61e7b2877 # cargo-llvm-cov
+      # 0.9 finds test binaries under cargo's new build-dir layout
+      # (target/<profile>/build/<pkg>/<hash>/out); 0.8 misses the unit-test
+      # binaries there and reports far lower coverage than the tests reach.
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-llvm-cov@0.9.2
       # Every crate's tests count, so the gate covers the member crates too.
       # qontain-krun is left out: its tests link libkrun, which this runner
       # lacks (the microvm job exercises it). Root-gated code runs
       # unprivileged here, so the gate is the measured workspace coverage,
-      # rounded down, not an aspiration: 80.76% of lines when the workspace
-      # was first measured (the qontain crate alone had been gated at 90).
-      # Raise it as the member crates' unprivileged tests grow.
-      - run: RUST_LOG=trace cargo llvm-cov --workspace --exclude qontain-krun --summary-only --fail-under-lines 80
+      # rounded down, not an aspiration: 93.81% of lines when last measured
+      # with every test binary found. Raise it as the unprivileged tests grow.
+      - run: RUST_LOG=trace cargo llvm-cov --workspace --exclude qontain-krun --summary-only --fail-under-lines 93
 
   sdk-python:
     name: SDK (Python ${{ matrix.python }})

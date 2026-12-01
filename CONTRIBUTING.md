@@ -21,9 +21,11 @@ cargo clippy --features krun -- -D warnings
 scripts/check-coverage.sh         # needs cargo-llvm-cov
 ```
 
-CI runs these on every push. Line coverage stays at or above 80%: the
-workspace in CI (`cargo llvm-cov --workspace --fail-under-lines 80`) and
-each core module in `scripts/check-coverage.sh`.
+CI runs these on every push. Line coverage stays at or above 93% for the
+workspace in CI (`cargo llvm-cov --workspace --fail-under-lines 93`) and
+80% for each core module in `scripts/check-coverage.sh`. Use
+cargo-llvm-cov 0.9 or later: older releases miss the unit-test binaries
+under cargo's new build-dir layout and report too little.
 
 The SDKs have their own tests:
 
