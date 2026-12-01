@@ -9,8 +9,9 @@ const BASIC_MATCHES: [&str; 5] = ["-s", "-d", "-i", "-o", "-p"];
 const NEGATION: &str = "!";
 /// The `--reject-with` iptables and ip6tables print when none was given.
 const DEFAULT_REJECTS: [&str; 2] = ["icmp-port-unreachable", "icmp6-port-unreachable"];
-/// The match module `--dport` implies, printed as `-m tcp`.
-const IMPLIED_MATCH: &str = "tcp";
+/// The flag naming a rule's protocol, whose match module (`-m tcp`,
+/// `-m udp`) iptables loads by itself and prints.
+const PROTOCOL: &str = "-p";
 const IPV4_HOST_PREFIX: u8 = 32;
 const IPV6_HOST_PREFIX: u8 = 128;
 
@@ -57,10 +58,12 @@ struct BasicMatch<'a> {
 /// Rule arguments as `iptables -S` prints them back, so that a rule as
 /// installed and as listed compare equal: the basic matches (`-s`, `-d`,
 /// `-i`, `-o`, `-p`, possibly negated) sorted, since iptables prints them in
-/// its own order, addresses with their prefix length, without the `-m tcp`
-/// that `--dport` implies and the default `--reject-with`, with conntrack
-/// states sorted and comments unquoted.
+/// its own order, addresses with their prefix length, without the match
+/// module of the rule's own protocol (`-p udp` implies `-m udp`) and the
+/// default `--reject-with`, with conntrack states sorted and comments
+/// unquoted.
 pub fn normalize(args: &[String]) -> Vec<String> {
+    let protocol = protocol(args);
     let mut basic: Vec<BasicMatch> = Vec::new();
     let mut rest: Vec<String> = Vec::with_capacity(args.len());
     let mut tokens = args.iter().peekable();
@@ -84,7 +87,7 @@ pub fn normalize(args: &[String]) -> Vec<String> {
         }
         if tokens
             .peek()
-            .is_some_and(|next| is_printed_default(token, next))
+            .is_some_and(|next| is_printed_default(token, next, protocol))
         {
             tokens.next();
             continue;
@@ -112,11 +115,18 @@ fn is_basic(token: &str) -> bool {
     BASIC_MATCHES.contains(&token)
 }
 
+/// The value of the rule's `-p`, if it has one.
+fn protocol(args: &[String]) -> Option<&str> {
+    args.windows(2)
+        .find(|pair| pair[0] == PROTOCOL)
+        .map(|pair| pair[1].as_str())
+}
+
 /// Whether `token` followed by `next` is what iptables adds or leaves out
-/// of its listing by itself.
-fn is_printed_default(token: &str, next: &str) -> bool {
+/// of its listing by itself, in a rule for `protocol`.
+fn is_printed_default(token: &str, next: &str, protocol: Option<&str>) -> bool {
     match token {
-        "-m" => next == IMPLIED_MATCH,
+        "-m" => protocol == Some(next),
         "--reject-with" => DEFAULT_REJECTS.contains(&next),
         _ => false,
     }

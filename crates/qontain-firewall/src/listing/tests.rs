@@ -20,6 +20,10 @@ fn args(text: &str) -> Vec<String> {
     "-s 10.200.7.2/32 -d 10.200.0.1/32 -p tcp --dport 4000 -j ACCEPT",
     "-s 10.200.7.2/32 -d 10.200.0.1/32 -p tcp -m tcp --dport 4000 -j ACCEPT"
 )]
+#[case::implied_udp_match(
+    "-d 10.200.0.1/32 -p udp --dport 53 -j ACCEPT",
+    "-d 10.200.0.1/32 -p udp -m udp --dport 53 -j ACCEPT"
+)]
 #[case::conntrack_states_in_any_order(
     "-m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
     "-m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
@@ -42,6 +46,10 @@ fn an_installed_rule_equals_its_listing(#[case] installed: &str, #[case] listed:
 )]
 #[case::another_address("-s 10.0.0.1 -j DROP", "-s 10.0.0.1/24 -j DROP")]
 #[case::another_match_module("-m udp --dport 53 -j ACCEPT", "--dport 53 -j ACCEPT")]
+#[case::a_module_of_another_protocol(
+    "-p tcp -m udp --dport 53 -j ACCEPT",
+    "-p tcp --dport 53 -j ACCEPT"
+)]
 #[case::another_state(
     "-m conntrack --ctstate ESTABLISHED -j ACCEPT",
     "-m conntrack --ctstate NEW -j ACCEPT"
