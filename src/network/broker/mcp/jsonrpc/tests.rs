@@ -9,6 +9,11 @@ fn parsed(value: Value) -> Result<Message, Malformed> {
 #[rstest]
 #[case::request(json!({"jsonrpc":"2.0","id":7,"method":"tools/list"}), Kind::Request { id: json!(7) })]
 #[case::request_with_a_string_id(json!({"jsonrpc":"2.0","id":"a","method":"ping"}), Kind::Request { id: json!("a") })]
+#[case::request_with_a_negative_id(json!({"jsonrpc":"2.0","id":-3,"method":"ping"}), Kind::Request { id: json!(-3) })]
+#[case::request_with_an_id_above_i64(
+    json!({"jsonrpc":"2.0","id":u64::MAX,"method":"ping"}),
+    Kind::Request { id: json!(u64::MAX) }
+)]
 #[case::notification(json!({"jsonrpc":"2.0","method":"notifications/initialized"}), Kind::Notification)]
 #[case::result(json!({"jsonrpc":"2.0","id":7,"result":{}}), Kind::Response { id: json!(7) })]
 #[case::error(json!({"jsonrpc":"2.0","id":7,"error":{"code":1}}), Kind::Response { id: json!(7) })]

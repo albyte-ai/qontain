@@ -9,7 +9,7 @@ use super::super::inflight::Slot;
 use super::super::{BrokerState, UNKNOWN_AGENT, auth, deny_with_detail, next_req_id, replay};
 use super::catalog::Known;
 use super::jsonrpc::{Kind, Malformed, Message};
-use super::policy::{self, Action, TOOLS_LIST};
+use super::policy::{self, Action};
 use super::protocol::{self, Era, Negotiated, SESSION_HEADER};
 use super::refusal::{Reason, Refusal, json_response};
 use super::relay::{Finish, ResultContext, finish_result, set_session, set_stream_headers};
@@ -698,8 +698,7 @@ impl<'a> Call<'a> {
             agent: self.agent(),
             server,
             method,
-            first_page: method == TOOLS_LIST
-                && message.params().is_none_or(|p| !p.contains_key("cursor")),
+            first_page: message.params().is_none_or(|p| !p.contains_key("cursor")),
         };
         finish_result(&context, &mut answer).map_err(|r| self.refuse(id, r))?;
         self.state.metrics.admitted(Surface::Mcp);

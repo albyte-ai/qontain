@@ -742,19 +742,36 @@ async fn replay_answers_a_call_whose_tool_list_the_agent_kept_from_before() {
     assert_eq!(recalled, called);
 }
 
+/// Page through `tools/list` as an agent does.
+async fn list_every_page(client: &Client) {
+    let mut cursor: Option<String> = None;
+    for page in 0.. {
+        let params = cursor.take().map_or(json!({}), |c| json!({"cursor": c}));
+        let answer = client.call(page, "tools/list", params).await;
+        match answer["result"]["nextCursor"].as_str() {
+            Some(next) => cursor = Some(next.into()),
+            None => break,
+        }
+    }
+}
+
 #[tokio::test]
 async fn replay_still_checks_arguments_against_the_replayed_tool_list() {
-    let fake = FakeMcp::start(Config::with_tools(&["search"])).await;
-    let live = broker_for(&fake, &["search"]).await;
-    Client::modern(&live).call(1, "tools/list", json!({})).await;
+    let fake = FakeMcp::start(Config {
+        page_size: 1,
+        ..Config::with_tools(&["search", "admin", "get_issue"])
+    })
+    .await;
+    let live = broker_for(&fake, &ALLOWED).await;
+    list_every_page(&Client::modern(&live)).await;
 
     let cache = ReplayCache::from_events(&live.events(), ReplayMode::Loose);
-    let replay = RunningBroker::start(vec![policy(vec![server(&fake, &["search"])], None)], |b| {
+    let replay = RunningBroker::start(vec![policy(vec![server(&fake, &ALLOWED)], None)], |b| {
         b.with_replay(cache)
     })
     .await;
     let client = Client::modern(&replay);
-    client.call(2, "tools/list", json!({})).await;
+    list_every_page(&client).await;
     let answer = client
         .call(
             3,
@@ -921,11 +938,14 @@ async fn arguments_the_tools_schema_refuses_never_reach_the_server(
     assert_eq!(last_mcp(&broker).outcome(), Some(Outcome::RejectedSchema));
 }
 
+#[rstest]
+#[case::on_the_last_page(["admin", "search"])]
+#[case::on_the_first_page(["search", "admin"])]
 #[tokio::test]
-async fn a_call_without_a_known_tool_list_makes_the_broker_read_it_first() {
+async fn a_call_without_a_known_tool_list_makes_the_broker_read_it_first(#[case] tools: [&str; 2]) {
     let fake = FakeMcp::start(Config {
         page_size: 1,
-        ..Config::with_tools(&["admin", "search"])
+        ..Config::with_tools(&tools)
     })
     .await;
     let broker = broker_for(&fake, &["search"]).await;
@@ -1298,6 +1318,11 @@ async fn a_legacy_session_is_the_brokers_and_hides_the_servers_id() {
         .await;
 
     assert!(session.starts_with("qms-"), "{session}");
+    assert_eq!(
+        listed.header("mcp-session-id"),
+        None,
+        "an answer in a session opened another"
+    );
     for answer in [&opened, &listed] {
         assert!(!answer.text.contains(UPSTREAM_SESSION), "{}", answer.text);
         assert!(answer.headers.values().all(|v| v != UPSTREAM_SESSION));
@@ -1457,6 +1482,12 @@ async fn an_answer_that_is_not_a_response_to_the_call_fails_and_still_counts(
     );
     assert_eq!(broker.usage(AGENT).tool_calls, 1);
     assert_eq!(fake.received().len(), 2, "a redirect was followed");
+    let counted = metrics(&broker).await;
+    assert!(
+        counted.contains("qontain_mcp_upstream_errors_total 1"),
+        "{counted}"
+    );
+    assert!(counted.contains("qontain_mcp_denied_total 0"), "{counted}");
 }
 
 #[tokio::test]
@@ -1579,6 +1610,12 @@ async fn an_event_stream_is_relayed_event_by_event_with_only_the_notifications_t
         json!(["notifications/resources/updated"])
     );
     assert_eq!(broker.usage(AGENT).tool_calls, 1);
+    let counted = metrics(&broker).await;
+    assert!(
+        counted.contains("qontain_mcp_requests_total 1"),
+        "{counted}"
+    );
+    assert!(counted.contains("qontain_mcp_denied_total 0"), "{counted}");
 }
 
 #[rstest]
@@ -2021,4 +2058,67 @@ async fn an_open_stream_holds_one_of_the_agents_in_flight_slots_until_it_ends() 
     assert_eq!(denial(&refused)["status"], 429);
     assert_eq!(admitted["result"], json!({}));
     assert_eq!(fake.calls("ping").len(), 1);
+}
+
+#[tokio::test]
+async fn a_tool_from_any_page_of_the_agents_listing_is_callable_without_listing_again() {
+    let fake = FakeMcp::start(Config {
+        page_size: 1,
+        ..Config::with_tools(&["search", "admin", "get_issue"])
+    })
+    .await;
+    let broker = broker_for(&fake, &ALLOWED).await;
+    let client = Client::modern(&broker);
+    let mut cursor: Option<String> = None;
+    for page in 0.. {
+        let params = cursor.take().map_or(json!({}), |c| json!({"cursor": c}));
+        let answer = client.call(page, "tools/list", params).await;
+        match answer["result"]["nextCursor"].as_str() {
+            Some(next) => cursor = Some(next.into()),
+            None => break,
+        }
+    }
+
+    let first = client.call(10, "tools/call", call_params("search")).await;
+    let last = client
+        .call(11, "tools/call", call_params("get_issue"))
+        .await;
+
+    assert!(first.get("result").is_some(), "{first}");
+    assert!(last.get("result").is_some(), "{last}");
+    assert_eq!(fake.calls("tools/list").len(), 3, "the broker listed again");
+}
+
+#[rstest]
+#[case::after_the_server_sent_something("hang", 1)]
+#[case::before_the_server_sent_anything("mute", 0)]
+#[tokio::test]
+async fn a_cancelled_call_counts_only_if_the_server_had_started_answering(
+    #[case] tool: &str,
+    #[case] counted: u64,
+) {
+    use futures_util::StreamExt;
+    let fake = FakeMcp::start(Config::with_tools(&[tool])).await;
+    let broker =
+        RunningBroker::start(vec![policy(vec![server(&fake, &[tool])], Some(5))], |b| b).await;
+    let client = Client::modern(&broker);
+    let response = client
+        .post(&client.request(1, "tools/call", call_params(tool)), &[])
+        .await;
+    assert_eq!(response.status(), 200);
+    let mut body = response.bytes_stream();
+    if counted == 1 {
+        body.next().await.unwrap().unwrap();
+    }
+
+    drop(body);
+
+    wait_until("the call is recorded as cancelled", || {
+        broker
+            .events()
+            .iter()
+            .any(|e| e.outcome() == Some(Outcome::Cancelled))
+    })
+    .await;
+    assert_eq!(broker.usage(AGENT).tool_calls, counted);
 }

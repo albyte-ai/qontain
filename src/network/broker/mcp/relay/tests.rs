@@ -136,3 +136,10 @@ fn an_agent_gets_its_broker_session_id_and_stream_headers() {
     assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
     assert_eq!(headers["mcp-session-id"], "qms-1");
 }
+
+#[test]
+fn a_stream_is_over_the_limit_only_past_it() {
+    assert!(!exceeds(0, 16));
+    assert!(!exceeds(16, 16));
+    assert!(exceeds(17, 16));
+}

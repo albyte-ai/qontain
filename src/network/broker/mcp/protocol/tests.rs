@@ -162,6 +162,19 @@ fn parameter_headers_are_built_from_the_arguments() {
 }
 
 #[test]
+fn an_agent_header_for_the_only_mirrored_parameter_is_accepted() {
+    let schema = json!({"properties": {"region": {"type": "string", "x-mcp-header": "Region"}}});
+    let built = param_headers(
+        &headers(&[("mcp-param-region", "eu")]),
+        &schema,
+        &arguments(json!({"region": "eu"})),
+    )
+    .unwrap();
+    assert_eq!(built.len(), 1);
+    assert_eq!(built[0].1, "eu");
+}
+
+#[test]
 fn a_parameter_value_a_header_cannot_carry_is_not_mirrored() {
     let built = param_headers(
         &HeaderMap::new(),

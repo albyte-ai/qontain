@@ -296,9 +296,11 @@ async fn a_server_request_is_answered_method_not_found() {
     let mut upstream = upstream(&broker, server_at(&server.url("127.0.0.1"), true), legacy());
     upstream.session = Some("up-1".into());
 
-    upstream
+    let taken = upstream
         .refuse_server_request(&json!("srv-1"), "sampling/createMessage")
         .await;
+
+    assert!(taken);
 
     let seen = server.seen();
     assert_eq!(seen.len(), 1);
@@ -320,12 +322,15 @@ async fn a_legacy_server_is_told_of_a_cancelled_request_and_a_modern_one_is_not(
     let broker = broker(false);
     let url = server.url("127.0.0.1");
 
-    upstream(&broker, server_at(&url, true), modern())
+    let modern_told = upstream(&broker, server_at(&url, true), modern())
         .cancel(&json!(4))
         .await;
-    upstream(&broker, server_at(&url, true), legacy())
+    let legacy_took = upstream(&broker, server_at(&url, true), legacy())
         .cancel(&json!(4))
         .await;
+
+    assert!(!modern_told);
+    assert!(!legacy_took, "the server answered 400");
 
     let seen = server.seen();
     assert_eq!(seen.len(), 1, "{seen:?}");
@@ -346,7 +351,7 @@ async fn a_message_to_a_server_that_is_gone_is_dropped() {
         legacy(),
     );
 
-    upstream.cancel(&json!(1)).await;
+    assert!(!upstream.cancel(&json!(1)).await);
 }
 
 #[tokio::test]

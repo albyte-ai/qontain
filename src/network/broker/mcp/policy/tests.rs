@@ -18,21 +18,26 @@ fn the_tool_and_session_methods_are_relayed(#[case] method: &str, #[case] action
 }
 
 #[rstest]
-#[case::resources_list("resources/list", "not relayed")]
-#[case::resource_templates("resources/templates/list", "not relayed")]
-#[case::resources_read("resources/read", "not relayed")]
-#[case::prompts_list("prompts/list", "not relayed")]
-#[case::prompts_get("prompts/get", "not relayed")]
-#[case::completion("completion/complete", "not relayed")]
-#[case::subscriptions("subscriptions/listen", "not relayed")]
-#[case::unknown("tools/delete", "Method not found: tools/delete")]
-#[case::sampling_by_the_agent("sampling/createMessage", "Method not found")]
-fn a_method_outside_the_table_is_refused_as_not_found(#[case] method: &str, #[case] says: &str) {
+#[case::resources_list("resources/list", true)]
+#[case::resource_templates("resources/templates/list", true)]
+#[case::resources_read("resources/read", true)]
+#[case::prompts_list("prompts/list", true)]
+#[case::prompts_get("prompts/get", true)]
+#[case::completion("completion/complete", true)]
+#[case::subscriptions("subscriptions/listen", true)]
+#[case::unknown("tools/delete", false)]
+#[case::sampling_by_the_agent("sampling/createMessage", false)]
+fn a_method_outside_the_table_is_refused_as_not_found(#[case] method: &str, #[case] later: bool) {
     let Action::Refuse(refusal) = request_action(method) else {
         panic!("{method} was not refused");
     };
     assert_eq!(refusal.reason, Reason::MethodNotAllowed);
-    assert!(refusal.message.contains(says), "{}", refusal.message);
+    let expected = if later {
+        format!("Method not found: {method} is not relayed by the qontain broker")
+    } else {
+        format!("Method not found: {method}")
+    };
+    assert_eq!(refusal.message, expected);
 }
 
 #[rstest]

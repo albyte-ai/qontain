@@ -197,7 +197,7 @@ impl Inner {
                 );
             }
             "initialize" => {
-                let mut response = self.answer(
+                let response = self.answer(
                     &config,
                     &request,
                     json!({
@@ -206,11 +206,6 @@ impl Inner {
                         "serverInfo": {"name": SERVER_NAME, "version": "1"},
                     }),
                 );
-                if let Some(session) = &config.session {
-                    response
-                        .headers_mut()
-                        .insert("mcp-session-id", session.parse().unwrap());
-                }
                 return response;
             }
             "server/discover" => json!({
@@ -225,13 +220,21 @@ impl Inner {
         self.answer(&config, &request, result)
     }
 
+    /// `result` as JSON or a one-event stream, with the session id on it
+    /// as a server in a session sends it.
     fn answer(&self, config: &Config, request: &Value, result: Value) -> Response<Body> {
         let message = json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
-        if config.stream {
+        let mut response = if config.stream {
             stream_response(vec![Ok(event(&message))])
         } else {
             json_response(StatusCode::OK, message)
+        };
+        if let Some(session) = &config.session {
+            response
+                .headers_mut()
+                .insert("mcp-session-id", session.parse().unwrap());
         }
+        response
     }
 
     async fn call(
@@ -324,6 +327,14 @@ impl Inner {
                 Err(std::io::Error::other("server broke off")),
             ]),
             "silent" => stream_response(Vec::new()),
+            "mute" => {
+                let body = futures_util::stream::pending::<Result<Bytes, std::io::Error>>();
+                let mut response = Response::new(Body::from_stream(body));
+                response
+                    .headers_mut()
+                    .insert(header::CONTENT_TYPE, "text/event-stream".parse().unwrap());
+                response
+            }
             "hang" => {
                 let first = futures_util::stream::iter(vec![Ok::<_, std::io::Error>(Bytes::from(event(&progress)))]);
                 let body = futures_util::StreamExt::chain(first, futures_util::stream::pending());

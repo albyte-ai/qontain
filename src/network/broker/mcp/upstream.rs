@@ -207,41 +207,50 @@ impl Upstream {
     }
 
     /// Answer a request the server sent the client with "method not found":
-    /// the broker relays no server-initiated request.
-    pub async fn refuse_server_request(&self, id: &Value, method: &str) {
+    /// the broker relays no server-initiated request. Whether the server
+    /// took the answer.
+    pub async fn refuse_server_request(&self, id: &Value, method: &str) -> bool {
         let answer = jsonrpc::error(
             id,
             super::refusal::Reason::MethodNotAllowed.code(),
             &format!("Method not found: the qontain broker does not relay {method}"),
         );
-        self.notify(&answer).await;
+        self.notify(&answer).await
     }
 
     /// Tell a legacy server the agent gave up on request `id`. A modern
-    /// server learns it from the closed stream.
-    pub async fn cancel(&self, id: &Value) {
+    /// server learns it from the closed stream. Whether a legacy server
+    /// took the notice.
+    pub async fn cancel(&self, id: &Value) -> bool {
         if self.negotiated.era != Era::Legacy {
-            return;
+            return false;
         }
         let mut params = serde_json::Map::new();
         params.insert("requestId".into(), id.clone());
         params.insert("reason".into(), "the client closed the stream".into());
         let cancelled = jsonrpc::notification("notifications/cancelled", params);
-        self.notify(&cancelled).await;
+        self.notify(&cancelled).await
     }
 
-    /// Send a message that expects no answer; a failure is logged.
-    async fn notify(&self, message: &Message) {
+    /// Send a message that expects no answer; whether the server took it.
+    /// A failure is logged.
+    async fn notify(&self, message: &Message) -> bool {
         match self.post(message, Vec::new()).await {
-            Ok(response) if response.status().is_success() => {}
-            Ok(response) => tracing::warn!(
-                server = %self.server.name(), status = %response.status(),
-                "MCP server refused a message from the broker"
-            ),
-            Err(e) => tracing::warn!(
-                server = %self.server.name(), error = %e,
-                "Cannot send a message to the MCP server"
-            ),
+            Ok(response) if response.status().is_success() => true,
+            Ok(response) => {
+                tracing::warn!(
+                    server = %self.server.name(), status = %response.status(),
+                    "MCP server refused a message from the broker"
+                );
+                false
+            }
+            Err(e) => {
+                tracing::warn!(
+                    server = %self.server.name(), error = %e,
+                    "Cannot send a message to the MCP server"
+                );
+                false
+            }
         }
     }
 }

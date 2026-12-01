@@ -444,7 +444,7 @@ impl Finish {
                 None => break End::Incomplete,
             };
             seen.bytes += chunk.len();
-            if seen.bytes > limit {
+            if exceeds(seen.bytes, limit) {
                 break End::TooLarge;
             }
             for item in parser.push(&chunk) {
@@ -491,7 +491,8 @@ impl Finish {
                     agent = %self.agent, server = %self.server().name(), %method,
                     "MCP server sent a request; refused on the agent's behalf"
                 );
-                self.upstream.refuse_server_request(id, &method).await;
+                // The stream goes on whether or not the server took it.
+                let _ = self.upstream.refuse_server_request(id, &method).await;
                 seen.server_requests.push(method);
                 Step::Skip
             }
@@ -531,7 +532,7 @@ impl Finish {
                     .await;
             }
             End::Cancelled => {
-                self.upstream.cancel(&self.request_id()).await;
+                let _ = self.upstream.cancel(&self.request_id()).await;
                 self.settle(seen.bytes > 0);
                 self.state().metrics.admitted(Surface::Mcp);
                 self.log(Outcome::Cancelled, extra);
@@ -598,6 +599,12 @@ impl Finish {
         let last = self.last_event(outcome, extra, event);
         let _ = tx.send(last).await;
     }
+}
+
+/// Whether `received` bytes of a stream are over `limit`; a stream of
+/// exactly the limit is relayed, as a JSON answer of that size is.
+fn exceeds(received: usize, limit: usize) -> bool {
+    received > limit
 }
 
 /// The headers of an event stream relayed to the agent.
