@@ -18,6 +18,12 @@ pub const SOLO_COMPOSE: &str = "agents:\n  solo:\n    image: solo:latest\n";
 
 /// How often [`wait_until`] checks its condition.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// How long [`run`] lets a command take: one that should exit but serves
+/// instead (a refused start that went ahead) fails the test rather than
+/// hanging it.
+const COMMAND_DEADLINE: Duration = Duration::from_secs(120);
+/// How often [`run`] checks whether its command has exited.
+const EXIT_POLL: Duration = Duration::from_millis(5);
 
 /// A HOME and a working directory for one test, so no test touches the
 /// real ~/.qontain or another test's state.
@@ -137,7 +143,40 @@ impl Sandbox {
 
 /// Run `cmd` and return its status, stdout and stderr.
 pub fn run(cmd: &mut Command) -> (Output, String, String) {
-    let out = cmd.output().unwrap();
+    let mut child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                pipe.read_to_end(&mut bytes).unwrap();
+            }
+            bytes
+        })
+    };
+    let stdout = drain(child.stdout.take().map(|p| Box::new(p) as _));
+    let stderr = drain(child.stderr.take().map(|p| Box::new(p) as _));
+    let deadline = Instant::now() + COMMAND_DEADLINE;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("{cmd:?} ran over {COMMAND_DEADLINE:?}");
+        }
+        std::thread::sleep(EXIT_POLL);
+    };
+    let out = Output {
+        status,
+        stdout: stdout.join().unwrap(),
+        stderr: stderr.join().unwrap(),
+    };
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     (out, stdout, stderr)

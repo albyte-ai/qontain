@@ -70,3 +70,11 @@ fn the_lock_wait_is_detected_from_the_tools_version(
 fn a_tool_that_cannot_run_waits_as_before() {
     assert_eq!(detect_lock_wait("/nonexistent/iptables"), ["-w"]);
 }
+
+#[test]
+fn each_tool_waits_for_the_lock_as_its_version_allows() {
+    for family in [Family::V4, Family::V6] {
+        assert_eq!(lock_wait(family), detect_lock_wait(family.tool()));
+        assert_eq!(lock_wait(family)[0], "-w");
+    }
+}
