@@ -13,6 +13,23 @@ use tempfile::NamedTempFile;
 
 /// Where a store keeps its blobs, under its root.
 pub(crate) const BLOBS_DIR: &str = "blobs";
+
+/// Bytes read at a time while a stored blob is hashed.
+const HASH_CHUNK_BYTES: usize = 64 * 1024;
+
+/// SHA-256 of everything `reader` yields.
+fn hash_reader(reader: &mut impl Read) -> io::Result<Sha256> {
+    let mut hasher = Sha256::new();
+    let mut chunk = vec![0; HASH_CHUNK_BYTES];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => return Ok(hasher),
+            Ok(n) => hasher.update(&chunk[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
 /// The directory under the blob root holding sha256 blobs.
 const SHA256_DIR: &str = "sha256";
 
@@ -39,8 +56,8 @@ impl BlobStore {
         let Ok(mut file) = File::open(&path) else {
             return Ok(None);
         };
-        let mut hasher = Sha256::new();
-        io::copy(&mut file, &mut hasher).with_context(|| format!("cannot read blob {digest}"))?;
+        let hasher =
+            hash_reader(&mut file).with_context(|| format!("cannot read blob {digest}"))?;
         if digest_of(hasher) == digest {
             return Ok(Some(path));
         }

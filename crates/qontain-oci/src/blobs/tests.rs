@@ -195,3 +195,49 @@ fn a_writer_needs_the_store_directory() {
         "{err}"
     );
 }
+
+/// Yields `data` a few bytes per read, each read interrupted once first.
+struct InterruptedReader<'a> {
+    data: &'a [u8],
+    interrupted: bool,
+}
+
+impl Read for InterruptedReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.interrupted = !self.interrupted;
+        if self.interrupted {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let n = buf.len().min(self.data.len()).min(SMALL_READ_BYTES);
+        buf[..n].copy_from_slice(&self.data[..n]);
+        self.data = &self.data[n..];
+        Ok(n)
+    }
+}
+
+const SMALL_READ_BYTES: usize = 5;
+
+#[rstest]
+#[case::empty(b"")]
+#[case::one_chunk(b"layer bytes")]
+#[case::past_one_chunk(&[7u8; HASH_CHUNK_BYTES + 1])]
+fn hashing_a_blob_covers_every_byte_and_retries_interrupted_reads(#[case] data: &[u8]) {
+    let mut reader = InterruptedReader {
+        data,
+        interrupted: false,
+    };
+    let hasher = hash_reader(&mut reader).unwrap();
+    assert_eq!(digest_of(hasher), sha256_digest(data));
+}
+
+#[test]
+fn a_read_error_while_hashing_a_blob_is_returned() {
+    struct Failing;
+    impl Read for Failing {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+    }
+    let err = hash_reader(&mut Failing).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+}
