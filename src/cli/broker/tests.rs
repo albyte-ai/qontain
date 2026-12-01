@@ -12,6 +12,7 @@ async fn a_conflicting_config_fails_instead_of_being_half_applied() {
         credentials: Default::default(),
         unmetered: vec![],
         record: Default::default(),
+        mcp: Default::default(),
     };
     let shared_ip = BrokerConfig {
         agents: vec![agent("a"), agent("b")],

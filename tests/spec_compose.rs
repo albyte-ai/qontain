@@ -849,3 +849,45 @@ fn compose_starts_from_a_local_agent_image_and_applies_its_own_fields() {
     assert_eq!(spec.runtime.isolation, IsolationType::Container);
     assert!(spec.volumes.is_empty());
 }
+
+#[test]
+fn a_services_mcp_servers_reach_its_agent_spec() {
+    let compose = ComposeSpec::parse(
+        "agents:\n  researcher:\n    image: qontain-test-oci-only:1\n    outbound: [api.anthropic.com]\n    \
+         mcp:\n      issues:\n        url: https://mcp.example.com/mcp\n        \
+         credential: {header: authorization, scheme: Bearer, from_env: ISSUES_MCP_TOKEN}\n        \
+         tools: [search_issues, get_issue]\n",
+    )
+    .unwrap();
+    let agent = compose.agents["researcher"]
+        .to_agent_spec("researcher")
+        .unwrap();
+    let server = &agent.permissions.mcp["issues"];
+    assert_eq!(server.tool_names(), ["search_issues", "get_issue"]);
+    assert_eq!(
+        server.credential.as_ref().unwrap().from_env.as_deref(),
+        Some("ISSUES_MCP_TOKEN")
+    );
+}
+
+#[rstest]
+#[case::covered_by_outbound(
+    "    outbound: [mcp.example.com]\n    mcp:\n      issues: {url: \"https://mcp.example.com/mcp\"}\n",
+    "outbound entry mcp.example.com"
+)]
+#[case::a_bad_server_name(
+    "    mcp:\n      Issues: {url: \"https://mcp.example.com/mcp\"}\n",
+    "server name"
+)]
+#[case::a_pin(
+    "    mcp:\n      issues: {url: \"https://mcp.example.com/mcp\", tools: [{name: a, sha256: ab}]}\n",
+    "not supported yet"
+)]
+fn a_services_mcp_server_the_broker_cannot_relay_is_refused(
+    #[case] service: &str,
+    #[case] says: &str,
+) {
+    let err = rejected(&format!("agents:\n  a:\n    image: a\n{service}"));
+    assert!(err.starts_with("agent 'a': mcp: "), "{err}");
+    assert!(err.contains(says), "{err}");
+}

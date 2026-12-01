@@ -3,6 +3,7 @@
 
 use super::compose::{WireSpec, validate_wires};
 use super::credentials::{CredentialMap, validate_credentials, validate_unmetered};
+use super::mcp::{McpMap, validate_mcp};
 use super::name::{AgentName, is_env_var_name};
 use super::{Budget, RecordMode};
 use crate::network::provider::prices::{PriceMap, validate_prices};
@@ -134,6 +135,10 @@ pub struct AgentConfig {
     /// What the flight recorder keeps of this agent's traffic.
     #[serde(default)]
     pub record: RecordMode,
+    /// MCP servers the agent reaches through `/mcp/{server}`; credentials
+    /// are read from the broker's environment or files at start.
+    #[serde(default)]
+    pub mcp: McpMap,
 }
 
 /// A channel the standalone broker delivers, signed with its key.
@@ -258,6 +263,8 @@ impl BrokerConfig {
             }
             validate_credentials(&agent.credentials, &agent.outbound).map_err(context)?;
             validate_unmetered(&agent.unmetered, Some(&agent.outbound)).map_err(context)?;
+            validate_mcp(&agent.mcp, Some(&agent.outbound), &[])
+                .map_err(|e| context(anyhow::anyhow!("mcp: {e}")))?;
         }
         let wires: Vec<WireSpec> = self.wires.iter().map(WireConfig::wire_spec).collect();
         validate_wires(&wires, |agent| names.contains(agent))?;

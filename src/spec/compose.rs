@@ -3,6 +3,7 @@ use super::agent::{
     validate_ports,
 };
 use super::credentials::{CredentialMap, validate_credential_shapes, validate_unmetered};
+use super::mcp::{McpMap, validate_mcp};
 use super::name::{AgentName, is_env_var_name, parse_wire_source};
 use super::{Budget, RecordMode};
 use crate::network::provider::prices::{PriceMap, validate_prices};
@@ -172,6 +173,10 @@ pub struct AgentService {
     /// `full`). An image's own setting is ignored.
     #[serde(default)]
     pub record: Option<RecordMode>,
+    /// MCP servers the agent reaches through the broker, as a
+    /// Qontainfile's `permissions.mcp`. An image's own are never used.
+    #[serde(default, skip_serializing_if = "McpMap::is_empty")]
+    pub mcp: McpMap,
 }
 
 /// Accepted only so a non-empty `networks:` can be refused with a clear
@@ -225,8 +230,12 @@ impl AgentService {
             );
             let tools = inherited(self.tools.is_some(), spec.broker_tools());
             if !self.accept_image_policy
-                && let Some(grants) =
-                    super::agent::requested_grants(&outbound, &tools, spec.budget.as_ref())
+                && let Some(grants) = super::agent::requested_grants(
+                    &outbound,
+                    &tools,
+                    &McpMap::new(),
+                    spec.budget.as_ref(),
+                )
             {
                 let unset: Vec<&str> = [
                     ("`outbound:`", !outbound.is_empty()),
@@ -274,10 +283,11 @@ impl AgentService {
         };
         spec.name = name.to_string();
         spec.volumes.extend(self.volumes.iter().cloned());
-        // Images carry neither (see `AgentSpec::strip_host_access`): only
-        // the compose file grants them.
+        // Images carry none of these (see `AgentSpec::strip_host_access`):
+        // only the compose file grants them.
         spec.permissions.network.credentials = self.credentials.clone();
         spec.permissions.network.unmetered = self.unmetered.clone();
+        spec.permissions.mcp = self.mcp.clone();
         spec.record = self.record.unwrap_or_default();
         spec.ports = self
             .ports
@@ -377,6 +387,8 @@ impl AgentService {
                 .map_err(context)?;
             validate_unmetered(&self.unmetered, Some(outbound)).map_err(context)?;
         }
+        validate_mcp(&self.mcp, self.outbound.as_deref(), &[])
+            .map_err(|e| anyhow::anyhow!("agent '{name}': mcp: {e}"))?;
         Ok(())
     }
 }

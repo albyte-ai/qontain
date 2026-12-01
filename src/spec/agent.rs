@@ -1,4 +1,5 @@
 use super::credentials::{CredentialMap, validate_credentials, validate_unmetered};
+use super::mcp::{McpMap, validate_mcp};
 use super::name::{AgentName, is_env_var_name, validate_version};
 use super::{Budget, RecordMode};
 use serde::{Deserialize, Serialize};
@@ -335,6 +336,11 @@ pub struct Permissions {
     pub filesystem: Option<FilesystemPermissions>,
     #[serde(default)]
     pub tools_allowed: Vec<String>,
+    /// MCP servers the agent reaches through the broker's `/mcp/{server}`
+    /// route, by server name; see [`super::mcp`]. Never taken from an
+    /// image.
+    #[serde(default, skip_serializing_if = "McpMap::is_empty")]
+    pub mcp: McpMap,
 }
 
 /// Hosts, tools and credentials the broker allows an agent.
@@ -453,9 +459,10 @@ pub fn looks_like_secret(key: &str) -> bool {
 pub fn requested_grants(
     outbound: &[super::outbound::OutboundEntry],
     tools: &[String],
+    mcp: &McpMap,
     budget: Option<&super::Budget>,
 ) -> Option<String> {
-    if outbound.is_empty() && tools.is_empty() {
+    if outbound.is_empty() && tools.is_empty() && mcp.is_empty() {
         return None;
     }
     let list = |items: &[String]| format!("[{}]", items.join(", "));
@@ -466,8 +473,13 @@ pub fn requested_grants(
             super::outbound::OutboundEntry::Rule(rule) => format!("{} (restricted)", rule.host),
         })
         .collect();
+    let servers = if mcp.is_empty() {
+        String::new()
+    } else {
+        format!(", MCP servers {}", list(&super::mcp::describe(mcp)))
+    };
     Some(format!(
-        "outbound hosts {}, tools {}, budget {}",
+        "outbound hosts {}, tools {}{servers}, budget {}",
         list(&hosts),
         list(tools),
         budget.map_or("none".to_string(), |b| format!("{{{}}}", b.summary()))
@@ -495,9 +507,9 @@ impl AgentSpec {
     ///
     /// An image may come from anyone (`qontain pull`), so it does not get to
     /// choose host mounts, firewall openings or credentials: its `volumes`,
-    /// `permissions.network.direct`, `credentials`, `unmetered` and
-    /// secret-looking `env` entries are dropped. Those come only from the
-    /// local invocation.
+    /// `permissions.network.direct`, `credentials`, `unmetered`,
+    /// `permissions.mcp` and secret-looking `env` entries are dropped. Those
+    /// come only from the local invocation.
     pub fn from_image(image: &str) -> anyhow::Result<Self> {
         Self::from_image_store(&crate::runtime::image::agent_image_store()?, image)
     }
@@ -540,7 +552,8 @@ impl AgentSpec {
     /// Remove what only the local invocation may grant: host mounts, direct
     /// firewall openings, broker-held credentials (an image naming one could
     /// send a host secret to a host of its choosing), unmetered allowances
-    /// (which would let an image spend past the runner's budget) and
+    /// (which would let an image spend past the runner's budget), MCP
+    /// servers (whose URL and credential only the operator may name) and
     /// secret-looking environment values. Returns a description of each
     /// removed item.
     pub fn strip_host_access(&mut self) -> Vec<String> {
@@ -568,6 +581,11 @@ impl AgentSpec {
                 .drain(..)
                 .map(|u| format!("unmetered allowance {u}")),
         );
+        removed.extend(
+            std::mem::take(&mut self.permissions.mcp)
+                .into_keys()
+                .map(|server| format!("MCP server {server}")),
+        );
         let secrets: Vec<String> = self
             .env
             .keys()
@@ -589,6 +607,7 @@ impl AgentSpec {
         requested_grants(
             &self.permissions.network.outbound,
             &self.broker_tools(),
+            &self.permissions.mcp,
             self.budget.as_ref(),
         )
     }
@@ -667,6 +686,12 @@ impl AgentSpec {
             .map_err(|e| anyhow::anyhow!("permissions.network.credentials: {e}"))?;
         validate_unmetered(&network.unmetered, Some(&network.outbound))
             .map_err(|e| anyhow::anyhow!("permissions.network.unmetered: {e}"))?;
+        validate_mcp(
+            &self.permissions.mcp,
+            Some(&network.outbound),
+            &network.direct,
+        )
+        .map_err(|e| anyhow::anyhow!("permissions.mcp: {e}"))?;
         Ok(())
     }
 }
