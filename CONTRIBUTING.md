@@ -77,6 +77,11 @@ The Linux suites also run against vsock-only VMs with
 `QONTAIN_MICROVM_NETWORK=vsock`; they need a host with KVM, such as a
 bare-metal or nested-virtualization cloud instance.
 
+The suites pull `alpine:3.22` and the docker tests `busybox:latest` from
+Docker Hub. Set `QONTAIN_TEST_ALPINE_IMAGE` and `QONTAIN_TEST_BUSYBOX_IMAGE`
+to pull them from elsewhere (CI uses `public.ecr.aws/docker/library/...`);
+pass them through `sudo` with `--preserve-env`.
+
 ## Style
 
 - Match the code around you, and keep diffs focused on one change.

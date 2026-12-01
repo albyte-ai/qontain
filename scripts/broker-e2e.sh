@@ -8,6 +8,10 @@ set -euo pipefail
 # agent's last checks hold connections open for several seconds each.
 AGENT_DONE_WAIT_SECS=300
 
+# The base image agents run; CI points it at a mirror of Docker Hub's, whose
+# anonymous pull limit shared runners hit.
+alpine_image=${QONTAIN_TEST_ALPINE_IMAGE:-alpine:3.22}
+
 die() { printf 'error: %s\n' "$*" >&2; exit 2; }
 
 qontain=$(realpath "${1:-target/release/qontain}")
@@ -81,7 +85,7 @@ agent=worker
 cat > "$work/compose.yaml" <<EOF
 agents:
   $agent:
-    image: alpine:3.22
+    image: $alpine_image
     isolation: microvm
     entrypoint: /probe/agent.sh
     volumes:
@@ -188,7 +192,7 @@ cat > "$work/solo.yaml" <<EOF
 name: solo
 version: "0.1"
 runtime:
-  base: alpine:3.22
+  base: $alpine_image
   isolation: microvm
 model: none
 volumes:

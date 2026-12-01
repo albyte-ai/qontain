@@ -13,6 +13,10 @@
 # script needs root, and it also checks that confinement.
 set -euo pipefail
 
+# The base image agents run; CI points it at a mirror of Docker Hub's, whose
+# anonymous pull limit shared runners hit.
+alpine_image=${QONTAIN_TEST_ALPINE_IMAGE:-alpine:3.22}
+
 os=$(uname -s)
 setup=1
 case "${1:-}" in
@@ -107,7 +111,7 @@ qontainfile() { # name entrypoint
 name: $1
 version: "0.1"
 runtime:
-  base: alpine:3.22
+  base: $alpine_image
   isolation: microvm
   resources:
     memory: 512m
@@ -237,7 +241,7 @@ chmod 755 "$work/agent.sh"
 cat > "$work/compose.yaml" << EOF
 agents:
   worker:
-    image: alpine:3.22
+    image: $alpine_image
     isolation: microvm
     entrypoint: /probe/agent.sh
     volumes:

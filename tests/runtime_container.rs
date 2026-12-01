@@ -252,8 +252,9 @@ async fn stopped_agents_are_listed_only_on_request() {
 
 fn spec(isolation: &str) -> qontain::spec::AgentSpec {
     qontain::spec::AgentSpec::parse(&format!(
-        "name: a\nversion: \"1\"\nruntime:\n  base: busybox\n  isolation: {isolation}\n\
-         model: none\nentrypoint: /a\n"
+        "name: a\nversion: \"1\"\nruntime:\n  base: {}\n  isolation: {isolation}\n\
+         model: none\nentrypoint: /a\n",
+        runtime_fixtures::busybox_image()
     ))
     .unwrap()
 }
@@ -314,8 +315,6 @@ mod docker {
     use runtime_fixtures::{EnvVar, env_lock, isolated_home, unique_name};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    const IMAGE: &str = "busybox:latest";
-
     async fn daemon() -> Option<DockerBackend> {
         let docker = DockerBackend::connect().await.ok();
         if docker.is_none() {
@@ -327,7 +326,7 @@ mod docker {
     fn sleeping(name: &str, network: Option<String>) -> DockerContainerConfig {
         DockerContainerConfig {
             name: name.to_string(),
-            image: IMAGE.to_string(),
+            image: runtime_fixtures::busybox_image(),
             command: vec!["sleep".into(), "300".into()],
             env: vec![],
             ports: vec![],
@@ -343,7 +342,7 @@ mod docker {
         AgentState {
             id: id.into(),
             name: name.into(),
-            image: IMAGE.into(),
+            image: runtime_fixtures::busybox_image(),
             isolation: "docker".into(),
             ..Default::default()
         }
@@ -492,7 +491,7 @@ mod docker {
                         .build(),
                 ),
                 bollard::models::ContainerCreateBody {
-                    image: Some(IMAGE.to_string()),
+                    image: Some(runtime_fixtures::busybox_image()),
                     cmd: Some(vec!["sleep".to_string(), "300".to_string()]),
                     ..Default::default()
                 },
@@ -548,8 +547,9 @@ mod docker {
         }
         let host_port = runtime_fixtures::free_port();
         let spec = AgentSpec::parse(&format!(
-            "name: {name}\nversion: \"1\"\nruntime:\n  base: {IMAGE}\n  isolation: container\n\
+            "name: {name}\nversion: \"1\"\nruntime:\n  base: {}\n  isolation: container\n\
              model: none\nvolumes: [\"{}:/site:ro\"]\nentrypoint: /site/run.sh\n",
+            runtime_fixtures::busybox_image(),
             site.path().display()
         ))
         .unwrap();

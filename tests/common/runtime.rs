@@ -9,6 +9,18 @@ use tokio::sync::{Mutex, MutexGuard};
 
 /// How long a test waits for a condition before failing.
 pub const DEADLINE: Duration = Duration::from_secs(10);
+/// Names the busybox image the tests run, so CI can pull it from a mirror
+/// instead of Docker Hub, whose anonymous pull limit shared runners hit.
+pub const BUSYBOX_IMAGE_ENV: &str = "QONTAIN_TEST_BUSYBOX_IMAGE";
+const DEFAULT_BUSYBOX_IMAGE: &str = "busybox:latest";
+
+/// The busybox image to run: `QONTAIN_TEST_BUSYBOX_IMAGE`, or Docker Hub's.
+pub fn busybox_image() -> String {
+    std::env::var(BUSYBOX_IMAGE_ENV)
+        .ok()
+        .filter(|image| !image.is_empty())
+        .unwrap_or_else(|| DEFAULT_BUSYBOX_IMAGE.to_string())
+}
 
 /// Record every event at every level, and print none: what a test runs it
 /// also logs, as a run with `RUST_LOG` set would.

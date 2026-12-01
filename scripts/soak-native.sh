@@ -6,6 +6,10 @@
 # Usage: sudo scripts/soak-native.sh [path/to/qontain] [cycles] [agents-per-cycle]
 set -euo pipefail
 
+# The base image agents run; CI points it at a mirror of Docker Hub's, whose
+# anonymous pull limit shared runners hit.
+alpine_image=${QONTAIN_TEST_ALPINE_IMAGE:-alpine:3.22}
+
 DEFAULT_CYCLES=100
 DEFAULT_PARALLEL=4
 CENSUS_EVERY=10
@@ -43,7 +47,7 @@ cat > "$work/churn.yaml" <<EOF
 name: churn
 version: "0.1"
 runtime:
-  base: alpine:3.22
+  base: $alpine_image
   isolation: container
   resources:
     memory: 128m

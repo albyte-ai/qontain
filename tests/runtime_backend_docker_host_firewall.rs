@@ -10,6 +10,9 @@
 
 #![cfg(all(feature = "docker", target_os = "linux"))]
 
+#[path = "common/runtime.rs"]
+mod runtime_fixtures;
+
 use qontain::runtime::broker_session::BrokerSession;
 use qontain::runtime::{ContainerRuntime, Runtime, StartConfig};
 use qontain::spec::AgentSpec;
@@ -72,8 +75,9 @@ async fn a_deleted_docker_firewall_rule_comes_back_or_the_agent_stops() {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let spec = AgentSpec::parse(&format!(
-        "name: {name}\nversion: \"0.1\"\nruntime:\n  base: busybox:latest\n  isolation: container\n\
+        "name: {name}\nversion: \"0.1\"\nruntime:\n  base: {}\n  isolation: container\n\
          model: none\nvolumes:\n  - {}:/probe:ro\nentrypoint: /probe/run.sh\n",
+        runtime_fixtures::busybox_image(),
         probe.path().display()
     ))
     .unwrap();

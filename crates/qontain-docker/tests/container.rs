@@ -6,7 +6,18 @@ use bollard::models::ContainerCreateBody;
 use bollard::query_parameters::CreateContainerOptionsBuilder;
 use qontain_docker::{DockerBackend, DockerContainerConfig};
 
-const IMAGE: &str = "busybox:latest";
+/// Names the image the tests run, so CI can pull it from a mirror instead
+/// of Docker Hub, whose anonymous pull limit shared runners hit.
+const IMAGE_ENV: &str = "QONTAIN_TEST_BUSYBOX_IMAGE";
+const DEFAULT_IMAGE: &str = "busybox:latest";
+
+/// `QONTAIN_TEST_BUSYBOX_IMAGE`, or Docker Hub's busybox.
+fn image() -> String {
+    std::env::var(IMAGE_ENV)
+        .ok()
+        .filter(|image| !image.is_empty())
+        .unwrap_or_else(|| DEFAULT_IMAGE.to_string())
+}
 
 async fn daemon() -> Option<DockerBackend> {
     let docker = DockerBackend::connect().await.ok();
@@ -40,7 +51,7 @@ fn container_leftover(name: &str) -> Leftover {
 fn sleeping(name: &str) -> DockerContainerConfig {
     DockerContainerConfig {
         name: name.to_string(),
-        image: IMAGE.to_string(),
+        image: image(),
         command: vec!["sleep".into(), "300".into()],
         env: vec![],
         ports: vec![],
@@ -87,12 +98,12 @@ async fn an_unrelated_container_with_the_same_name_is_never_removed() {
     let client = bollard::Docker::connect_with_local_defaults().unwrap();
     let name = unique("qontain-it-foreign");
     let _leftover = container_leftover(&name);
-    docker.ensure_image(IMAGE).await.unwrap();
+    docker.ensure_image(&image()).await.unwrap();
     client
         .create_container(
             Some(CreateContainerOptionsBuilder::new().name(&name).build()),
             ContainerCreateBody {
-                image: Some(IMAGE.to_string()),
+                image: Some(image()),
                 cmd: Some(vec!["sleep".to_string(), "300".to_string()]),
                 ..Default::default()
             },

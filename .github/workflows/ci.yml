@@ -12,6 +12,10 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Docker Hub's library images from its public mirror: anonymous pulls
+  # from Docker Hub hit its rate limit on shared runners.
+  QONTAIN_TEST_BUSYBOX_IMAGE: public.ecr.aws/docker/library/busybox:latest
+  QONTAIN_TEST_ALPINE_IMAGE: public.ecr.aws/docker/library/alpine:3.22
 
 jobs:
   check:
@@ -215,16 +219,16 @@ jobs:
         run: cargo test --release --features krun --lib
       - name: TSI microVMs
         if: steps.kvm.outputs.usable == 'true'
-        run: sudo scripts/microvm-e2e.sh target/release/qontain
+        run: sudo --preserve-env=QONTAIN_TEST_ALPINE_IMAGE scripts/microvm-e2e.sh target/release/qontain
       - name: Vsock-only microVMs (the macOS model) in the native sandbox
         if: steps.kvm.outputs.usable == 'true'
         run: |
-          sudo QONTAIN_MICROVM_NETWORK=vsock scripts/microvm-e2e.sh target/release/qontain
-          sudo QONTAIN="$PWD/target/release/qontain" QONTAIN_GUEST="$PWD/target/release/qontain-guest" \
+          sudo --preserve-env=QONTAIN_TEST_ALPINE_IMAGE QONTAIN_MICROVM_NETWORK=vsock scripts/microvm-e2e.sh target/release/qontain
+          sudo --preserve-env=QONTAIN_TEST_ALPINE_IMAGE QONTAIN="$PWD/target/release/qontain" QONTAIN_GUEST="$PWD/target/release/qontain-guest" \
             scripts/macos-e2e.sh --skip-setup
       - name: Broker
         if: steps.kvm.outputs.usable == 'true'
-        run: sudo scripts/broker-e2e.sh target/release/qontain
+        run: sudo --preserve-env=QONTAIN_TEST_ALPINE_IMAGE scripts/broker-e2e.sh target/release/qontain
       - name: Hand target/ back to the runner user for the cache
         if: always() && steps.kvm.outputs.usable == 'true'
         run: sudo chown -R "$(id -u):$(id -g)" target

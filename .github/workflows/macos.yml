@@ -11,6 +11,10 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Docker Hub's library images from its public mirror: anonymous pulls
+  # from Docker Hub hit its rate limit on shared runners.
+  QONTAIN_TEST_BUSYBOX_IMAGE: public.ecr.aws/docker/library/busybox:latest
+  QONTAIN_TEST_ALPINE_IMAGE: public.ecr.aws/docker/library/alpine:3.22
 
 jobs:
   macos:

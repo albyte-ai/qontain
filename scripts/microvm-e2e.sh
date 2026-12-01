@@ -5,6 +5,10 @@
 # Usage: sudo scripts/microvm-e2e.sh [path/to/qontain]
 set -euo pipefail
 
+# The base image agents run; CI points it at a mirror of Docker Hub's, whose
+# anonymous pull limit shared runners hit.
+alpine_image=${QONTAIN_TEST_ALPINE_IMAGE:-alpine:3.22}
+
 DETACHED_AGENTS="bg-native bg-vm pub-vm pub-native crash"
 
 die() { printf 'error: %s\n' "$*" >&2; exit 2; }
@@ -42,7 +46,7 @@ qontainfile() { # name isolation direct-egress-allowlist
 name: $1
 version: "0.1"
 runtime:
-  base: alpine:3.22
+  base: $alpine_image
   isolation: $2
   resources:
     memory: 512m

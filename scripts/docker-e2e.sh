@@ -5,6 +5,10 @@
 # Usage: sudo scripts/docker-e2e.sh [path/to/qontain]
 set -euo pipefail
 
+# The base image agents run; CI points it at a mirror of Docker Hub's, whose
+# anonymous pull limit shared runners hit.
+alpine_image=${QONTAIN_TEST_ALPINE_IMAGE:-alpine:3.22}
+
 TOOL_PORT=19501
 PUBLISHED_PORT=18611
 RUN_TIMEOUT_SECS=90
@@ -65,7 +69,7 @@ cat > "$work/dock.yaml" << EOF
 name: dock
 version: "0.1"
 runtime:
-  base: alpine:3.22
+  base: $alpine_image
   isolation: container
 model: none
 volumes:
