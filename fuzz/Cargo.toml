@@ -54,3 +54,10 @@ path = "fuzz_targets/wire_schema.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "mcp"
+path = "fuzz_targets/mcp.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,4 @@
+get_issue,search_issues
+{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_issue","arguments":{"id":7}}}
+{"tools":[{"name":"get_issue","inputSchema":{"type":"object"}},{"name":"delete_repo"}],"nextCursor":"c2"}

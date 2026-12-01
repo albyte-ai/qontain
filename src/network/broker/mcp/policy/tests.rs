@@ -1,4 +1,5 @@
 use super::*;
+use proptest::prelude::*;
 use rstest::rstest;
 use serde_json::json;
 
@@ -217,4 +218,51 @@ fn a_result_without_tools_is_left_alone() {
 #[case::plain(json!({"content":[]}), false)]
 fn a_result_asking_for_input_is_recognised(#[case] result: Value, #[case] asks: bool) {
     assert_eq!(is_input_required(&result), asks);
+}
+
+/// A `tools/list` entry: a named tool, one without a name, or not an
+/// object at all.
+fn listed_tool() -> impl Strategy<Value = Value> {
+    prop_oneof![
+        4 => "[a-d]{1,2}".prop_map(|name| json!({"name": name, "inputSchema": {"type": "object"}})),
+        1 => Just(json!({"description": "no name"})),
+        1 => Just(json!({"name": 7})),
+        1 => Just(json!("not an object")),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(256),
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn a_filtered_tools_list_keeps_exactly_the_allowlisted_tools_in_order(
+        tools in prop::collection::vec(listed_tool(), 0..8),
+        allowlist in prop::collection::vec("[a-d]{1,2}", 0..4),
+        cursor in prop::option::of("[a-z0-9]{1,4}"),
+    ) {
+        let mut page = json!({"tools": tools.clone()});
+        if let Some(cursor) = &cursor {
+            page["nextCursor"] = json!(cursor);
+        }
+        let is_allowed = |tool: &Value| {
+            tool.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| allowlist.iter().any(|a| a == name))
+        };
+        let expected: Vec<Value> = tools.iter().filter(|t| is_allowed(t)).cloned().collect();
+
+        let filtered = filter_tools(&mut page, &allowlist);
+
+        prop_assert_eq!(&page["tools"], &json!(expected));
+        prop_assert_eq!(page.get("nextCursor").and_then(Value::as_str), cursor.as_deref());
+        let kept: Vec<Value> = filtered.kept.iter().map(|(_, d)| Value::Object(d.clone())).collect();
+        prop_assert_eq!(kept, expected.clone());
+        prop_assert!(filtered.kept.iter().all(|(name, _)| allowlist.contains(name)));
+        prop_assert_eq!(filtered.kept.len() + filtered.removed.len(), tools.len());
+        let again = filter_tools(&mut page, &allowlist);
+        prop_assert!(again.removed.is_empty(), "filtering is idempotent");
+    }
 }

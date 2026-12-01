@@ -43,7 +43,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [spec_parse, oci_extract, egress_host, metering, wire_schema]
+        target: [spec_parse, oci_extract, egress_host, metering, wire_schema, mcp]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -91,6 +91,7 @@ jobs:
           PROPTEST_CASES: ${{ inputs.proptest_cases || '4096' }}
         run: |
           cargo test --release --lib network::broker::attribution::tests
+          cargo test --release --lib network::broker::mcp::policy::tests
           cargo test --release --test network_broker_host --test network_broker_attribution \
             --test network_broker_credentials --test network_provider_endpoints \
             --test state_usage

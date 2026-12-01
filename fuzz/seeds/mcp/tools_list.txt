@@ -1,0 +1,4 @@
+get_issue
+
+{"jsonrpc":"2.0","id":"a","method":"tools/list","params":{"cursor":"c1"}}
+{"tools":[{"title":"nameless"},{"name":"get_issue"}]}

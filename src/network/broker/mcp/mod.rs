@@ -16,6 +16,7 @@
 
 mod call;
 mod catalog;
+pub mod fuzzing;
 mod jsonrpc;
 mod policy;
 mod protocol;
