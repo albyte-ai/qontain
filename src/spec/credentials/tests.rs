@@ -322,3 +322,49 @@ fn unmetered_entries_are_host_and_prefix() {
     assert!(validate_unmetered(&["api.anthropic.com/v1".into()], Some(&outbound)).is_err());
     assert!(validate_unmetered(&["/v1".into()], None).is_err());
 }
+
+/// A field read the way an MCP server's `credential` is.
+#[derive(Debug, Deserialize)]
+struct McpCredential {
+    #[serde(default, deserialize_with = "deserialize_without_oauth")]
+    credential: Option<CredentialSpec>,
+}
+
+fn mcp_credential(yaml: &str) -> Result<Option<CredentialSpec>, String> {
+    serde_yaml::from_str::<McpCredential>(yaml)
+        .map(|c| c.credential)
+        .map_err(|e| e.to_string())
+}
+
+#[rstest]
+#[case::client_credentials(
+    "{client_id: app, client_secret: s, token_url: https://idp.example/token}"
+)]
+#[case::scopes("{header: authorization, from_env: TOKEN, scopes: [read]}")]
+#[case::a_nested_oauth_block("{oauth: {issuer: https://idp.example}}")]
+fn an_oauth_setting_in_an_mcp_credential_is_refused_with_the_reason(#[case] credential: &str) {
+    let err = mcp_credential(&format!("credential: {credential}\n")).unwrap_err();
+    assert!(err.contains("is an OAuth setting"), "{err}");
+    assert!(err.contains("does not run OAuth flows"), "{err}");
+    assert!(!err.contains("unknown field"), "{err}");
+}
+
+#[test]
+fn an_mcp_credential_without_oauth_settings_reads_as_any_credential() {
+    let read = mcp_credential("credential: {header: authorization, scheme: Bearer, from_env: T}\n");
+    assert_eq!(
+        read.unwrap(),
+        Some(CredentialSpec {
+            header: "authorization".into(),
+            scheme: Some("Bearer".into()),
+            from_env: Some("T".into()),
+            from_file: None,
+            sigv4: None,
+        })
+    );
+    for absent in ["{}\n", "credential: null\n"] {
+        assert_eq!(mcp_credential(absent).unwrap(), None, "{absent}");
+    }
+    let err = mcp_credential("credential: {header: a, form_env: T}\n").unwrap_err();
+    assert!(err.contains("unknown field `form_env`"), "{err}");
+}

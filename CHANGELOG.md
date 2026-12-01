@@ -49,6 +49,9 @@ are marked **Breaking**.
   `/tools` refusal raises (`mcp_error_for`/`mcpErrorFor`).
 - `qontain inspect` lists the outbound hosts, allowed tools and MCP
   servers (name, host and tools) an agent was started with.
+- An MCP server `credential` with OAuth client settings (`client_id`,
+  `token_url`, `scopes`, ...) is refused with the reason, qontain runs no
+  OAuth flow, instead of as an unknown field.
 
 ## [0.1.0] - 2026-12-01
 

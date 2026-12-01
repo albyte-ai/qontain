@@ -9,11 +9,55 @@
 use super::name::is_env_var_name;
 use super::outbound::{OutboundEntry, covers_host};
 use crate::network::broker::egress_host;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 
 /// Allowlisted host -> the credential the broker injects for it.
 pub type CredentialMap = BTreeMap<String, CredentialSpec>;
+
+/// Settings of an OAuth client. The broker runs no OAuth flow, so a
+/// credential naming one is refused with that reason.
+const OAUTH_FIELDS: &[&str] = &[
+    "oauth",
+    "oauth2",
+    "client_id",
+    "client_secret",
+    "grant_type",
+    "token_url",
+    "token_endpoint",
+    "authorization_url",
+    "authorization_endpoint",
+    "auth_url",
+    "redirect_uri",
+    "refresh_token",
+    "scope",
+    "scopes",
+    "issuer",
+    "audience",
+];
+
+/// Reads an MCP server's `credential`, refusing OAuth client settings with
+/// the reason (the broker runs no OAuth flow) instead of "unknown field".
+pub fn deserialize_without_oauth<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<CredentialSpec>, D::Error> {
+    use serde::de::Error;
+    let Some(value) = Option::<serde_json::Value>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let oauth = value
+        .as_object()
+        .and_then(|fields| OAUTH_FIELDS.iter().find(|f| fields.contains_key(**f)));
+    if let Some(field) = oauth {
+        return Err(D::Error::custom(format!(
+            "credential: {field} is an OAuth setting, and qontain does not run OAuth flows; \
+             obtain a token yourself and set it with header, scheme and from_env or from_file"
+        )));
+    }
+    CredentialSpec::deserialize(value)
+        .map(Some)
+        .map_err(D::Error::custom)
+}
 
 /// One broker-held credential: the header the broker sets on every request
 /// to the host, and where the secret is read from.

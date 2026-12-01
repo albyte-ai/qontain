@@ -70,7 +70,11 @@ pub struct McpServerSpec {
     pub budget: Option<Budget>,
     /// The credential the broker sets on every request to `url`; the agent
     /// never holds it, and any credential the agent sends is dropped.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::credentials::deserialize_without_oauth"
+    )]
     pub credential: Option<CredentialSpec>,
     /// Allow a private or loopback address, and `http`, for this server.
     /// Link-local addresses are refused even then.

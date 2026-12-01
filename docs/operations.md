@@ -356,7 +356,9 @@ the standalone broker config.
   config.
 - Not supported yet, and refused by validation: `resources`, `prompts`,
   tool definition pins (`{name, sha256}`) and `server_requests`. OAuth
-  flows are not run; use a token you already hold.
+  flows are not run; use a token you already hold. A `credential` with
+  OAuth client settings (`client_id`, `token_url`, `scopes`, ...) is
+  refused saying so.
 
 **Stdio servers.** Set `command` instead of `url` (exactly one of the two)
 and qontain starts the server with the run, in a sandbox of its own, and

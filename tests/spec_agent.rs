@@ -727,6 +727,21 @@ fn an_image_cannot_declare_a_stdio_server_for_qontain_to_launch() {
 }
 
 #[test]
+fn an_oauth_client_as_an_mcp_credential_is_refused_naming_the_server_and_the_reason() {
+    let err = rejected(
+        "permissions:\n  mcp:\n    issues:\n      url: https://mcp.example.com/mcp\n      \
+         credential: {client_id: app, token_url: \"https://idp.example/token\"}\n",
+    );
+    assert!(
+        err.starts_with(
+            "permissions.mcp.issues: credential: client_id is an OAuth setting, and qontain \
+             does not run OAuth flows"
+        ),
+        "{err}"
+    );
+}
+
+#[test]
 fn an_images_mcp_servers_are_never_used() {
     let config = serde_json::json!({
         "name": "imaged", "version": "1", "model": "none", "entrypoint": "agent.py",
