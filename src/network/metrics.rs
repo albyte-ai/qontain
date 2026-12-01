@@ -15,6 +15,7 @@ pub enum Surface {
     Channel,
     Tool,
     Tunnel,
+    Mcp,
 }
 
 #[derive(Default)]
@@ -31,6 +32,8 @@ pub struct BrokerMetrics {
     channel: SurfaceCounters,
     tool: SurfaceCounters,
     tunnel: SurfaceCounters,
+    mcp: SurfaceCounters,
+    mcp_tools_filtered: AtomicU64,
     tunnel_bytes: AtomicU64,
     prompt_tokens: AtomicU64,
     completion_tokens: AtomicU64,
@@ -61,6 +64,7 @@ impl BrokerMetrics {
             Surface::Channel => &self.channel,
             Surface::Tool => &self.tool,
             Surface::Tunnel => &self.tunnel,
+            Surface::Mcp => &self.mcp,
         }
     }
 
@@ -83,6 +87,12 @@ impl BrokerMetrics {
     /// Bytes a closed CONNECT tunnel carried, both ways.
     pub fn tunnel_bytes(&self, up: u64, down: u64) {
         saturating_add(&self.tunnel_bytes, up.saturating_add(down));
+    }
+
+    /// Tools an MCP server listed that the broker removed from a
+    /// `tools/list` result.
+    pub fn mcp_tools_filtered(&self, n: u64) {
+        saturating_add(&self.mcp_tools_filtered, n);
     }
 
     /// A billable response whose usage could not be read.
@@ -127,6 +137,12 @@ impl BrokerMetrics {
                 "CONNECT tunnels",
                 &self.tunnel,
             ),
+            (
+                "qontain_mcp_requests_total",
+                "mcp",
+                "MCP requests",
+                &self.mcp,
+            ),
         ] {
             counter(
                 admitted,
@@ -144,6 +160,11 @@ impl BrokerMetrics {
                 g(&s.upstream_errors).to_string(),
             );
         }
+        counter(
+            "qontain_mcp_tools_filtered_total",
+            "Tools removed from MCP tools/list results: not in the agent's allowlist.",
+            g(&self.mcp_tools_filtered).to_string(),
+        );
         counter(
             "qontain_tunnel_bytes_total",
             "Bytes carried by closed CONNECT tunnels, both ways (not metered).",

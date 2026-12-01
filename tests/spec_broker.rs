@@ -43,3 +43,29 @@ fn every_broker_config_mistake_has_the_reviewed_message() {
     }
     insta::assert_snapshot!("parse_errors", report);
 }
+
+#[test]
+fn a_broker_agents_mcp_servers_are_read_and_validated() {
+    let agent = "agents:\n  - name: a\n    source_ips: [10.0.0.5]\n";
+    let config = BrokerConfig::parse(&format!(
+        "{agent}    mcp:\n      issues:\n        url: https://mcp.example.com/mcp\n        tools: [search]\n"
+    ))
+    .unwrap();
+    assert_eq!(config.agents[0].mcp["issues"].tool_names(), ["search"]);
+
+    let overlapping = error_of(BrokerConfig::parse(&format!(
+        "{agent}    outbound: [example.com]\n    mcp:\n      issues: {{url: \"https://mcp.example.com/mcp\"}}\n"
+    )));
+    assert!(
+        overlapping.starts_with("agent 'a': mcp: server issues: "),
+        "{overlapping}"
+    );
+    assert!(
+        overlapping.contains("outbound entry example.com"),
+        "{overlapping}"
+    );
+    let insecure = error_of(BrokerConfig::parse(&format!(
+        "{agent}    mcp:\n      issues: {{url: \"http://mcp.example.com/mcp\"}}\n"
+    )));
+    assert!(insecure.contains("http needs private: true"), "{insecure}");
+}

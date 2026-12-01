@@ -15,6 +15,12 @@ fn kinds_and_outcomes_serialize_as_snake_case() {
     );
     assert!(Outcome::DeniedBudget.is_denial());
     assert!(!Outcome::AllowedOverBudget.is_denial());
+    assert_eq!(EventKind::Mcp.as_str(), "mcp");
+    assert!(Outcome::RejectedHeaderMismatch.is_denial());
+    assert!(
+        !Outcome::Cancelled.is_denial(),
+        "the agent gave up; nothing was refused"
+    );
 }
 
 #[test]

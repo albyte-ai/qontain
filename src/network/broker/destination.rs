@@ -47,6 +47,17 @@ impl Destinations {
         Ok(Self { allowed })
     }
 
+    /// Every address but a link-local one: what an MCP server marked
+    /// `private` may resolve to.
+    pub fn any_but_link_local() -> Self {
+        Self {
+            allowed: vec![
+                ipnet::IpNet::V4(ipnet::Ipv4Net::default()),
+                ipnet::IpNet::V6(ipnet::Ipv6Net::default()),
+            ],
+        }
+    }
+
     /// Whether egress may connect to `ip`: a public address, or one in a
     /// listed range, and never a link-local one.
     pub fn permits(&self, ip: IpAddr) -> bool {

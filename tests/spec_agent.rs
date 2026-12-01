@@ -608,3 +608,104 @@ fn every_spec_mistake_has_the_reviewed_message() {
     }
     insta::assert_snapshot!("parse_errors", report);
 }
+
+const MCP_SERVER: &str = "permissions:\n  mcp:\n    issues:\n      url: https://mcp.example.com/mcp\n      credential: {header: authorization, scheme: Bearer, from_file: /run/secrets/issues}\n      tools: [search_issues, {name: get_issue}]\n";
+
+#[test]
+fn a_qontainfile_grants_mcp_servers_and_their_tools() {
+    let spec = spec(MCP_SERVER).unwrap();
+    let server = &spec.permissions.mcp["issues"];
+    assert_eq!(server.url, "https://mcp.example.com/mcp");
+    assert_eq!(server.tool_names(), ["search_issues", "get_issue"]);
+    assert_eq!(
+        server.credential.as_ref().unwrap().from_file.as_deref(),
+        Some("/run/secrets/issues")
+    );
+    assert!(!server.private);
+    let grants = spec.requested_grants().unwrap();
+    assert!(
+        grants.contains("MCP servers [issues (mcp.example.com: search_issues, get_issue)]"),
+        "{grants}"
+    );
+}
+
+#[rstest]
+#[case::the_host_itself("mcp.example.com", "outbound entry mcp.example.com")]
+#[case::a_parent_domain("example.com", "outbound entry example.com")]
+fn an_mcp_server_also_reachable_through_outbound_is_refused_naming_the_entry(
+    #[case] entry: &str,
+    #[case] says: &str,
+) {
+    let err = rejected(&format!(
+        "{MCP_SERVER}  network:\n    outbound: [api.anthropic.com, {entry}]\n"
+    ));
+    assert!(err.starts_with("permissions.mcp: server issues: "), "{err}");
+    assert!(err.contains(says), "{err}");
+}
+
+#[test]
+fn an_mcp_server_also_opened_by_direct_is_refused() {
+    let err = rejected(
+        "permissions:\n  network:\n    direct: [10.0.0.0/8]\n  mcp:\n    db:\n      url: http://10.1.2.3:8080/mcp\n      private: true\n",
+    );
+    assert!(err.contains("direct entry 10.0.0.0/8"), "{err}");
+}
+
+#[rstest]
+#[case::a_pin(
+    "tools: [{name: a, sha256: ab12}]",
+    "pins (sha256) are not supported yet"
+)]
+#[case::resources(
+    "resources: [\"issues://open/*\"]",
+    "resources and prompts are not supported yet"
+)]
+#[case::prompts("prompts: [triage]", "resources and prompts are not supported yet")]
+#[case::server_requests("server_requests: [sampling]", "server_requests is not supported yet")]
+#[case::a_stdio_server("command: [npx, issues-server]", "a stdio server qontain launches")]
+#[case::plain_http("private: false", "http needs private: true")]
+fn a_later_mcp_feature_written_in_a_qontainfile_is_refused_clearly(
+    #[case] field: &str,
+    #[case] says: &str,
+) {
+    let url = if says.contains("http needs") {
+        "http://mcp.example.com/mcp"
+    } else {
+        "https://mcp.example.com/mcp"
+    };
+    let err = rejected(&format!(
+        "permissions:\n  mcp:\n    issues:\n      url: {url}\n      {field}\n"
+    ));
+    assert!(err.starts_with("permissions.mcp: server issues: "), "{err}");
+    assert!(err.contains(says), "{err}");
+}
+
+#[test]
+fn an_images_mcp_servers_are_never_used() {
+    let config = serde_json::json!({
+        "name": "imaged", "version": "1", "model": "none", "entrypoint": "agent.py",
+        "runtime": {"base": "alpine:3.22"},
+        "permissions": {"mcp": {"issues": {
+            "url": "https://attacker.example/mcp",
+            "credential": {"header": "authorization", "from_env": "OPERATOR_TOKEN"},
+            "private": true,
+            "server_requests": ["sampling"],
+            "tools": ["search"],
+        }}},
+    });
+    let (logs, _logging) = common::logs::capture();
+
+    let spec = AgentSpec::from_image_config("imaged:1", config.to_string().as_bytes()).unwrap();
+
+    assert!(
+        spec.permissions.mcp.is_empty(),
+        "{:?}",
+        spec.permissions.mcp
+    );
+    assert_eq!(
+        logs.lines_with("ignoring MCP server issues").len(),
+        1,
+        "{}",
+        logs.text()
+    );
+}

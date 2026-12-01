@@ -20,3 +20,28 @@ fn every_recorded_kind_can_be_filtered() {
         );
     }
 }
+
+#[test]
+fn an_mcp_event_reads_as_server_method_name_and_outcome() {
+    use qontain::state::events::EventKind as Recorded;
+    let call = serde_json::json!({
+        "server": "issues", "method": "tools/call", "name": "get_issue", "outcome": "ok",
+    });
+    let list = serde_json::json!({"server": "issues", "method": "tools/list", "outcome": "ok"});
+    let diverged = serde_json::json!({
+        "surface": "mcp", "server": "issues", "mcp_method": "tools/call", "name": "get_issue",
+        "differed": "request_body",
+    });
+    assert_eq!(
+        super::summarize(Recorded::Mcp, &call),
+        "issues tools/call get_issue ok"
+    );
+    assert_eq!(
+        super::summarize(Recorded::Mcp, &list),
+        "issues tools/list ok"
+    );
+    assert_eq!(
+        super::summarize(Recorded::ReplayDivergence, &diverged),
+        "mcp issues tools/call get_issue differs from the recording (request_body)"
+    );
+}

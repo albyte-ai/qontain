@@ -3,7 +3,7 @@
 
 use crate::network::broker::wire_auth::WIRE_KEY_ENV;
 use crate::network::broker::{
-    AgentPolicy, Credential, EgressBroker, RegistrationGuard, ReplayCache, Wire, WireKey,
+    AgentPolicy, Credential, EgressBroker, McpServer, RegistrationGuard, ReplayCache, Wire, WireKey,
 };
 use crate::runtime::{AbortOnDrop, BrokerHandle};
 use crate::spec::credentials::{credential_env_conflicts, resolve_credentials};
@@ -61,6 +61,9 @@ impl BrokerSession {
             for (name, service) in &compose.agents {
                 resolve_credentials(&service.credentials)
                     .with_context(|| format!("agent {name}"))?;
+                for (server, spec) in &service.mcp {
+                    McpServer::from_spec(server, spec).with_context(|| format!("agent {name}"))?;
+                }
             }
         }
         crate::network::broker::extra_roots()?;
@@ -164,6 +167,9 @@ impl BrokerSession {
         if self.replay {
             let mut spec = spec.clone();
             spec.permissions.network.credentials.clear();
+            for server in spec.permissions.mcp.values_mut() {
+                server.credential = None;
+            }
             return agent_policy(name, &spec, run_env);
         }
         agent_policy(name, spec, run_env)
@@ -258,6 +264,13 @@ pub fn agent_policy(name: &str, spec: &AgentSpec, run_env: &[String]) -> Result<
         .iter()
         .map(Credential::from_resolved)
         .collect::<Result<Vec<_>>>()?;
+    let mcp = spec
+        .permissions
+        .mcp
+        .iter()
+        .map(|(server, mcp)| McpServer::from_spec(server, mcp))
+        .collect::<Result<Vec<_>>>()
+        .with_context(|| format!("agent {name}"))?;
     let (allowed_hosts, outbound_rules) = crate::spec::outbound::split(&network.outbound);
     Ok(AgentPolicy {
         agent_name: name.to_string(),
@@ -269,6 +282,7 @@ pub fn agent_policy(name: &str, spec: &AgentSpec, run_env: &[String]) -> Result<
         credentials,
         unmetered: network.unmetered.clone(),
         record: spec.record,
+        mcp,
     })
 }
 

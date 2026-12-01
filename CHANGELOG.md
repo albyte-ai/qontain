@@ -8,6 +8,26 @@ are marked **Breaking**.
 
 ## [Unreleased]
 
+### Added
+
+- MCP brokering: `permissions.mcp` (and `mcp:` on a compose service or a
+  broker config agent) declares Streamable HTTP MCP servers an agent
+  reaches through the broker at `/mcp/{server}`, given to it as
+  `QONTAIN_MCP_<SERVER>`. The broker relays the 2026-07-28 revision and
+  the 2025-06-18 and 2025-11-25 revisions in whichever the agent chose,
+  with legacy sessions owned by the broker and bound to the agent and
+  server. Agents see only the listed tools in `tools/list`; each
+  `tools/call` must name a listed tool, with arguments its `inputSchema`
+  accepts, and counts against `max_tool_calls` as `/tools` calls do. The
+  broker sets the configured credential and drops every credential the
+  agent sends, connects through the destination guard (`private: true`
+  for a private server), follows no redirects, and refuses resources,
+  prompts and every server-initiated request. Refusals are JSON-RPC
+  errors with HTTP `200` and the denial in `error.data.qontain`. Each
+  request is recorded as an `mcp` event, strict replay matches it without
+  its JSON-RPC id, and `/metrics` counts MCP requests and filtered tools.
+  A server's URL, credential and other grants never come from an image.
+
 ## [0.1.0] - 2026-12-01
 
 The first release. This section covers everything since the first commit.

@@ -3,6 +3,7 @@ pub mod broker;
 pub mod budget;
 pub mod compose;
 pub mod credentials;
+pub mod mcp;
 pub mod name;
 pub mod outbound;
 pub mod record;

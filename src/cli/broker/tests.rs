@@ -12,6 +12,7 @@ async fn a_conflicting_config_fails_instead_of_being_half_applied() {
         credentials: Default::default(),
         unmetered: vec![],
         record: Default::default(),
+        mcp: Default::default(),
     };
     let shared_ip = BrokerConfig {
         agents: vec![agent("a"), agent("b")],
@@ -235,4 +236,28 @@ wires:
     assert_eq!(send(r#"{"topic":"x"}"#).await, 200);
     assert_eq!(send(r#"{"topic":"x","extra":1}"#).await, 422);
     assert_eq!(send(r#"{}"#).await, 422);
+}
+
+#[tokio::test]
+async fn a_configs_mcp_servers_are_registered_with_their_credentials_read_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret = dir.path().join("issues.token");
+    std::fs::write(&secret, "mcp-token").unwrap();
+    let config = |path: &std::path::Path| {
+        BrokerConfig::parse(&format!(
+            "agents:\n  - name: a\n    source_ips: [10.0.0.5]\n    mcp:\n      issues:\n        \
+             url: https://mcp.example.com/mcp\n        tools: [search]\n        \
+             credential: {{header: authorization, from_file: {}}}\n",
+            path.display()
+        ))
+        .unwrap()
+    };
+    let broker = EgressBroker::new_insecure_for_tests(usage_store(&dir));
+    apply_config(&config(&secret), &broker).await.unwrap();
+
+    let missing = dir.path().join("missing.token");
+    let err = apply_config(&config(&missing), &broker).await.unwrap_err();
+    let err = format!("{err:#}");
+    assert!(err.starts_with("agent 'a': MCP server issues: "), "{err}");
+    assert!(err.contains("missing.token"), "{err}");
 }

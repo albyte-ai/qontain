@@ -32,6 +32,11 @@ impl Registered {
         self.allowlist.check(host, method, path)
     }
 
+    /// The MCP server granted under `name`, if any.
+    pub fn mcp_server(&self, name: &str) -> Option<&super::McpServer> {
+        self.policy.mcp.iter().find(|s| s.name() == name)
+    }
+
     /// The credential the broker injects for `host`, if any.
     pub fn credential_for(&self, host: &str) -> Option<&Credential> {
         self.policy.credentials.iter().find(|c| c.applies_to(host))
@@ -73,6 +78,16 @@ impl Attribution {
                     "agent '{}' has two credentials for {}",
                     policy.agent_name,
                     credential.host()
+                );
+            }
+        }
+        let mut servers = std::collections::HashSet::new();
+        for server in &policy.mcp {
+            if !servers.insert(server.name()) {
+                anyhow::bail!(
+                    "agent '{}' has two MCP servers named {}",
+                    policy.agent_name,
+                    server.name()
                 );
             }
         }

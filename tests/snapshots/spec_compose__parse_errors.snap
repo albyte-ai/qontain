@@ -9,7 +9,7 @@ missing field `agents`
 unsupported compose version "2"; only "1" exists
 
 ## compose unknown field
-agents.a: unknown field `budjet`, expected one of `image`, `build`, `ports`, `env`, `volumes`, `depends_on`, `tools`, `networks`, `budget`, `replicas`, `entrypoint`, `healthcheck`, `outbound`, `accept_image_policy`, `isolation`, `credentials`, `unmetered`, `record` at line 5 column 5
+agents.a: unknown field `budjet`, expected one of `image`, `build`, `ports`, `env`, `volumes`, `depends_on`, `tools`, `networks`, `budget`, `replicas`, `entrypoint`, `healthcheck`, `outbound`, `accept_image_policy`, `isolation`, `credentials`, `unmetered`, `record`, `mcp` at line 5 column 5
 
 ## compose dependency cycle
 circular dependency involving 'a'

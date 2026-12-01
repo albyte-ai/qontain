@@ -245,3 +245,55 @@ async fn agent_policies_register_by_sandbox_address_and_end_the_wait() {
     .unwrap_err();
     assert!(format!("{err:#}").contains("127.0.0.1"), "{err:#}");
 }
+
+const UNREADABLE_MCP_CREDENTIAL: &str = "agents:\n  keyed:\n    image: k\n    mcp:\n      issues:\n        \
+     url: https://mcp.example.com/mcp\n        tools: [search]\n        \
+     credential: {header: authorization, from_file: /nonexistent/qontain-mcp-key}\n";
+
+#[tokio::test]
+async fn a_missing_mcp_secret_fails_the_run_before_anything_starts() {
+    let _env = broker_env(None, None).await;
+    let err = BrokerSession::start(&compose(UNREADABLE_MCP_CREDENTIAL), None)
+        .await
+        .err()
+        .unwrap();
+    let err = format!("{err:#}");
+    assert!(
+        err.contains("agent keyed") && err.contains("/nonexistent/qontain-mcp-key"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn a_replay_reads_no_mcp_credentials_and_keeps_the_servers() {
+    let _env = broker_env(None, None).await;
+    let compose = compose(UNREADABLE_MCP_CREDENTIAL);
+    let replay = ReplayCache::from_events(&[], ReplayMode::Loose);
+    let session = BrokerSession::start(&compose, Some(replay)).await.unwrap();
+    let spec = compose.agents["keyed"].to_agent_spec("keyed").unwrap();
+    let policy = session.agent_policy("keyed", &spec, &[]).unwrap();
+    let servers: Vec<&str> = policy.mcp.iter().map(|s| s.name()).collect();
+    assert_eq!(servers, ["issues"]);
+}
+
+#[tokio::test]
+async fn a_live_session_reads_an_agents_mcp_credentials_for_its_policy() {
+    let _env = broker_env(None, None).await;
+    let secret = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(secret.path(), "mcp-token").unwrap();
+    let compose = compose(&UNREADABLE_MCP_CREDENTIAL.replace(
+        "/nonexistent/qontain-mcp-key",
+        &secret.path().display().to_string(),
+    ));
+    let session = BrokerSession::start(&compose, None).await.unwrap();
+    let spec = compose.agents["keyed"].to_agent_spec("keyed").unwrap();
+    let policy = session.agent_policy("keyed", &spec, &[]).unwrap();
+    assert_eq!(policy.mcp.len(), 1);
+    let unreadable = compose.agents["keyed"].to_agent_spec("keyed").unwrap();
+    std::fs::remove_file(secret.path()).unwrap();
+    let err = format!(
+        "{:#}",
+        session.agent_policy("keyed", &unreadable, &[]).unwrap_err()
+    );
+    assert!(err.contains("agent keyed"), "{err}");
+}
