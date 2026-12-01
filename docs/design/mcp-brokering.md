@@ -1,6 +1,7 @@
 # Brokering MCP
 
-Status: proposal. Nothing in this document is implemented. The protocol
+Status: accepted; not implemented yet. The decisions are under
+[Decisions](#decisions). The protocol
 references are to the Model Context Protocol specification, revision
 **2026-07-28** (the current revision when this was written), and to
 revision **2025-11-25**, the last revision with an `initialize` handshake,
@@ -470,7 +471,7 @@ say) are ordinary arguments and results, recorded and replayed as such.
   response stream cut before any byte arrived releases it. A cancelled call
   after bytes arrived is committed.
 - `resources/read`, `prompts/get` and list methods do not count against
-  `max_tool_calls` (see Decisions needed, 2).
+  `max_tool_calls` (decision 2).
 - Shared budgets work unchanged: tool calls already go through
   `BudgetStore` (`src/state/budget_store/`), leased as whole numbers.
 - Tokens and cost: an MCP response is not a model call and is not priced.
@@ -594,8 +595,13 @@ at least as strict as an agent's, and is started at `run`/`compose up`
 rather than on demand. It also needs lifecycle handling (crash, restart,
 shutdown) that the broker does not have today.
 
-Proposal: v1 does option 3 for `command:` and documents option 1; option 2
-is rollout phase 4 (see Decisions needed, 3).
+Decision: option 2, in v1 (rollout phase 2, decision 3). The command and
+its arguments come only from operator configuration (a Qontainfile's
+`permissions.mcp`, never from an image's embedded spec, and the broker
+config), the server runs in a sandbox at least as strict as an agent's, it
+starts and stops with the run, and a server that exits is reported and not
+restarted on its own. Option 1 keeps working for servers an operator does
+not declare.
 
 ## Recorder events and replay
 
@@ -855,59 +861,39 @@ Following docs/engineering-standards.md:
    destination guard, legacy sessions; server requests always refused;
    `mcp` events and strict replay of JSON and SSE responses. Resources and
    prompts methods are refused.
-2. **Resources and prompts.** Allowlists for `resources` and `prompts`,
+2. **stdio servers launched by qontain**, each in its own sandbox, behind
+   the same route and checks as Streamable HTTP servers (see
+   [stdio servers](#stdio-servers); decision 3).
+3. **Resources and prompts.** Allowlists for `resources` and `prompts`,
    `completion/complete`, `subscriptions/listen` and the legacy GET
    stream with notification filtering.
-3. **Pinning and server requests.** Tool definition pins and `qontain mcp
+4. **Pinning and server requests.** Tool definition pins and `qontain mcp
    pin`; `server_requests` opt-in for sampling, elicitation and roots,
    with MRTR relay and legacy request forwarding.
-4. **stdio servers launched by qontain** in their own sandbox, if the
-   owner chooses it (Decisions needed, 3).
 5. **OAuth client credentials** for servers that support it.
 
-Each phase is documented in docs/operations.md and docs/features.md as it
-ships.
+Phases 1 and 2 make up v1. Each phase is documented in docs/operations.md
+and docs/features.md as it ships.
 
-## Decisions needed
+## Decisions
 
-1. **How refusals reach the agent's MCP client.**
-   (a) JSON-RPC error with HTTP `200` and the qontain denial in
-   `error.data.qontain`; (b) HTTP status and the existing denial body, as
-   `/tools`; (c) a `CallToolResult` with `isError: true` and the reason as
-   text, which the model reads.
-   Recommended: (a). MCP clients treat non-2xx as a transport failure, so
-   (b) breaks them, and (c) puts broker text into the model's context and
-   makes a refusal look like a tool's answer.
-2. **What counts against `max_tool_calls`.**
-   (a) `tools/call` only; (b) `tools/call`, `resources/read` and
-   `prompts/get`; (c) `tools/call` only, plus a separate optional
-   `max_mcp_reads`.
-   Recommended: (a) for phase 1, so the field keeps meaning "tool calls"
-   across `/tools` and MCP; revisit (c) in phase 2 if resource reads need
-   a ceiling of their own.
-3. **stdio MCP servers.**
-   (a) Not supported by the broker in v1; document running them inside the
-   agent's sandbox; (b) launched by qontain in their own sandbox in v1;
-   (c) never supported.
-   Recommended: (a) now, with (b) as phase 4. (b) is the only option that
-   gives stdio servers every guarantee, but it makes the broker launch host
-   processes and needs lifecycle handling that does not exist yet.
-4. **Tool definition pinning.**
-   (a) Record definition digests only; (b) optional `sha256` pins, a
-   changed pinned tool hidden and refused; (c) pins required for every
-   tool.
-   Recommended: (b). It stops a silent replacement of a reviewed
-   definition where the operator asks for it, without making every
-   server upgrade a spec change. (c) would be the default for a
-   locked-down profile later.
-5. **Protocol eras.**
-   (a) Relay both modern (2026-07-28) and legacy (2025-06-18, 2025-11-25)
-   requests in the era the agent chose, without translation; (b) modern
-   only; (c) translate between eras.
-   Recommended: (a). Most client SDKs and servers deployed today speak the
-   legacy era, so (b) would leave most agents without brokering, and (c)
-   is a large state machine for a gap both eras' clients already handle by
-   falling back.
+1. **Refusals** reach the agent's MCP client as a JSON-RPC error with HTTP
+   `200`, the qontain denial in `error.data.qontain`. MCP clients treat a
+   non-2xx response as a transport failure, and a `CallToolResult` with
+   `isError` would put broker text into the model's context as if a tool
+   had said it.
+2. **`max_tool_calls`** counts `tools/call` only, so it means the same
+   across `/tools` and MCP. A separate ceiling for resource reads can be
+   added with phase 3 if one is needed.
+3. **stdio servers** are launched by qontain in their own sandbox in v1
+   (phase 2). It is the only option that gives a stdio server every
+   guarantee a Streamable HTTP server gets.
+4. **Tool definitions** may carry an optional `sha256` pin; a pinned tool
+   whose definition changes is hidden and refused, and every definition's
+   digest is recorded.
+5. **Protocol eras:** the broker relays the modern (2026-07-28) and legacy
+   (2025-06-18, 2025-11-25) eras in whichever the agent chose, without
+   translating between them.
 
 ## References
 
