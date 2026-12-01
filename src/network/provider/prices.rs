@@ -3,7 +3,7 @@
 //! dollars per million tokens. An override wins over the compiled-in
 //! prices; the config's map wins over the file's.
 
-use super::{TOKENS_PER_PRICE_UNIT, TokenCounts, known_prices, normalize_model};
+use super::{TOKENS_PER_PRICE_UNIT, TokenCounts, fallback_price, known_prices, normalize_model};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
@@ -191,15 +191,11 @@ impl Prices {
     /// The highest input and output rates of any model, compiled in or
     /// overridden.
     fn fallback(&self) -> Rates {
-        let (input, output) = known_prices().fold((0.0f64, 0.0f64), |(i, o), p| {
-            let long = p.long_context.map_or((0.0, 0.0), |l| (l.input, l.output));
-            (i.max(p.input).max(long.0), o.max(p.output).max(long.1))
-        });
         let (input, output) = self
             .exact
             .values()
             .chain(self.prefixes.iter().map(|(_, p)| p))
-            .fold((input, output), |(i, o), p| {
+            .fold(fallback_price(), |(i, o), p| {
                 (i.max(p.input_per_mtok), o.max(p.output_per_mtok))
             });
         Rates::from_input(input, output, PriceSource::Fallback)
