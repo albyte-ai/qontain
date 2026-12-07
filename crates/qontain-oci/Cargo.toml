@@ -26,5 +26,5 @@ tracing = "0.1"
 
 [dev-dependencies]
 axum = "0.8"
-rstest = "0.28.0"
+rstest = "0.29.1"
 tokio-stream = "0.1"

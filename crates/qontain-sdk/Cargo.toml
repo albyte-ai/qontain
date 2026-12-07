@@ -21,4 +21,4 @@ ring = "0.17"
 
 [dev-dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
-rstest = "0.28.0"
+rstest = "0.29.1"

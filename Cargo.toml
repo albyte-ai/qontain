@@ -91,7 +91,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 proptest = "1"
 # Snapshots live in tests/snapshots; review changes with `cargo insta review`.
 insta = "1"
-rstest = "0.28.0"
+rstest = "0.29.1"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 qontain-native = { version = "0.1.0", path = "crates/qontain-native" }
