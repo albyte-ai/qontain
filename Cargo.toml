@@ -85,7 +85,7 @@ futures-util = "0.3"
 # Wire deliveries are tested end to end against the SDK's verifier.
 qontain-sdk = { version = "0.1.0", path = "crates/qontain-sdk" }
 # The docker integration tests build containers qontain did not create.
-bollard = "0.21"
+bollard = "0.22"
 # A local TLS upstream for the extra-CA test; ring as reqwest uses.
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 proptest = "1"
